@@ -113,8 +113,9 @@ def smoke(library: Path, fixture: Path, output: Path | None = None, device: str 
 
 
 def hardware_decode_probe(lib, fixture: Path, device: str) -> None:
-    """Sonde du décodage Vulkan Video : jamais « différent du logiciel » pour un flux sans RPU (HDR10) ni pour
-    des images DV sans RPU propre (métadonnées héritées), quel que soit le mode.
+    """Sonde du décodage Vulkan Video : un flux sans RPU (HDR10) ou des images DV sans RPU propre (métadonnées
+    héritées) ne sont jamais refusés pour une absence de données Dolby (défaut de la 0.6.2), quel que soit le
+    mode. Un vrai écart de pixels reste un refus légitime (décodeur Vulkan Video non déterministe sur Pascal).
 
     Sans Vulkan Video (CI, CPU) : décodage CPU avec un motif explicite. MVO_FEL_REQUIRE_VULKAN_VIDEO=1
     (attestation sur une configuration compatible) : le décodage Vulkan Video doit être vérifié pour la
@@ -127,6 +128,10 @@ def hardware_decode_probe(lib, fixture: Path, device: str) -> None:
     lib.mvo_fel_set_frame_statistics.argtypes = [c.c_void_p, c.c_char_p]
     lib.mvo_fel_set_frame_statistics.restype = c.c_int
     required = os.environ.get("MVO_FEL_REQUIRE_VULKAN_VIDEO") == "1"
+
+    def absence_refused(text: str) -> bool:
+        return "différent du logiciel" in text and (
+            text.endswith("différent du logiciel)") or "présent d'un seul côté" in text or "Dolby absentes" in text)
 
     def backend(path: Path, layer: str, stats: Path) -> str:
         handle = lib.mvo_fel_create(str(path).encode(), 0, 2, 24000, 1001)
@@ -149,7 +154,7 @@ def hardware_decode_probe(lib, fixture: Path, device: str) -> None:
         for path, layer in ((plain, "base"), (inherited, "base"), (inherited, "mapped"),
                             (fixture.resolve(), "reconstructed"), (inherited, "reconstructed")):
             text = backend(path, layer, folder / "probe.jsonl")
-            assert "différent du logiciel" not in text, (path.name, layer, text)
+            assert not absence_refused(text), (path.name, layer, text)
             if text.startswith("vulkan"):
                 assert "décodage" in text, (path.name, layer, text)  # motif toujours donné en rendu GPU
             if required and layer != "reconstructed":
@@ -205,7 +210,7 @@ def hardware_decode_probe(lib, fixture: Path, device: str) -> None:
                 text = (lib.mvo_fel_backend(handle) or b"").decode()
             finally:
                 lib.mvo_fel_destroy(handle)
-            assert "différent du logiciel" not in text, (sampling, start_us, text)
+            assert not absence_refused(text), (sampling, start_us, text)
             if required:
                 # La sonde compare les images que le job livre : images clés seules, ou à partir du départ.
                 delivered = sum('"frame"' in line for line in (folder / "clip.jsonl").read_text().splitlines())
