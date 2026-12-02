@@ -415,8 +415,9 @@ struct mvo_fel_context {
     static std::string file_identity(const std::string &path) {
         try {
             const auto file = std::filesystem::u8path(path);
-            return std::to_string(std::filesystem::file_size(file)) + ":"
-                 + std::to_string(std::filesystem::last_write_time(file).time_since_epoch().count());
+            // Compteur de la date : entier 128 bits sous libc++ (macOS), ramené en 64 bits.
+            return std::to_string(static_cast<unsigned long long>(std::filesystem::file_size(file))) + ":"
+                 + std::to_string(static_cast<long long>(std::filesystem::last_write_time(file).time_since_epoch().count()));
         } catch (const std::exception &) {
             return {};
         }
