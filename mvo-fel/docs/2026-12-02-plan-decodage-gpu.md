@@ -152,7 +152,7 @@ Sans correspondance certaine, le décodeur natif n'est pas utilisé pour ce pér
 - **Sonde**.
   - Les trois sorties doivent avoir la même longueur à la fin du flux ; un extrait plus court que 48 images est accepté seulement s'il est comparé jusqu'au bout.
   - Comptage sur les **images admissibles**, celles que le job livrera, après l'écart des images de tête (RASL / RADL d'un GOP ouvert, images avant la cible), après le repositionnement de l'EL (`LayerStart`, reculs) et au rang demandé en HEVC brut. Le préroulage n'est pas compté, pour que les 48 comparaisons ne tombent pas toutes avant la cible.
-  - Même configuration que le décodeur de production : images clés seules en mesure rapide ; nouvelle sonde à chaque repositionnement d'une session de capture (et G1+ : chaque image livrée comparée).
+  - Même configuration que le décodeur de production : images clés seules en mesure rapide. La nouvelle sonde à chaque repositionnement d'une session de capture est portée par G1+ (D2) : une sonde de 2 × 48 images à chaque demande coûterait trop cher au FEL Analyzer (des centaines de captures).
   - `mapped` : le changement de plan effectif (qui dépend de la présence du RPU propre, en plus du champ hérité) fait partie de la comparaison.
 - **`decode_note` toujours renseigné**, avec des raisons distinctes :
   - rendu demandé impossible ;
@@ -319,3 +319,10 @@ Rappels : le transfert existant de `ffmpeg-fel` va de Vulkan vers CUDA, pas l'in
 2. **Niveaux de garantie par usage**, en particulier G0 ou G1 pour l'intégration FEL en précision Lent ; G2 (échantillons pendant le job) à concevoir plus tard ou abandonné.
 3. **Réglage « Décodage : Auto / CPU »** visible dans l'interface, ou diagnostic seulement.
 4. **Plate-forme prioritaire pour D3** : Windows (Pascal, Intel Gen9 via D3D11VA) ou Linux (NVDEC pour le rendu CPU, VAAPI pour les iGPU sans Vulkan Video).
+
+## Avancement
+
+| Lot | État |
+|---|---|
+| D1 | Fait (0.6.3) : comparateur `src/hw_compare.h` (test `fel_compare` sans GPU), sonde sur images admissibles et à la configuration de production, longueurs égales en fin de flux, motifs explicites, test natif `smoke.py:hardware_decode_probe` (mires HDR10 sans RPU et DV à métadonnées héritées ; `MVO_FEL_REQUIRE_VULKAN_VIDEO=1` exige le décodage matériel), attestation `validate_producer.py` avec la même exigence. Mesure rapide de Frozen HDR10 (RTX 4070 Ti SUPER) : 42,1 s en décodage CPU → 7,5 s en Vulkan Video, statistiques identiques à l'octet près ; extrait FEL réel : base, mapped et reconstructed vérifiés en Vulkan Video. EL de la mire (128 × 72) refusée par le décodeur NVIDIA (dimensions minimales) : motif « indisponible » explicite. Sonde : recul de la production reproduit (y compris après la vidange de fin de flux), EL comptée aux rangs livrés, BL seule si aucune EL ne commence ; cache des sondes supprimé (sonde à chaque contexte, ≈ 1 s : une fois par mesure ou par session de capture), identité du fichier (taille, date) relevée avant et après chaque ouverture (job, sonde) — limite acceptée par l'utilisateur : remplacement par un fichier de même taille et de même date, ou échange A → B → A pendant l'ouverture de la sonde ; test du remplacement de fichier. Limite : le recul après vidange n'est couvert que par la relecture et le CPU (EL de la mire non décodable en Vulkan Video sur NVIDIA) ; reconstruction en précision exacte sur l'extrait FEL réel aux départs 0 / 0,5 / 1,5 / 2,5 s : statistiques identiques au CPU |
+| D2–D5 | À faire, après les décisions 2 à 4 |

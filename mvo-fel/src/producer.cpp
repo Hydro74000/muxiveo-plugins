@@ -4,6 +4,7 @@
 #include "reconstruction.hpp"
 #include "output_format.h"
 #include "frame_stats.h"
+#include "hw_compare.h"
 #include <algorithm>
 #include <atomic>
 #include <array>
@@ -18,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -406,6 +408,19 @@ struct mvo_fel_context {
     AVBufferRef *hw_device = nullptr;
     bool hw_decode = false;
     std::string decode_note;
+    // Rendu Vulkan sans périphérique FFmpeg (création ou import refusés) : motif du décodage CPU.
+    std::string decode_unavailable;
+    // Identité du fichier source à l'ouverture (taille, date de modification ; vide : illisible).
+    std::string source_identity;
+    static std::string file_identity(const std::string &path) {
+        try {
+            const auto file = std::filesystem::u8path(path);
+            return std::to_string(std::filesystem::file_size(file)) + ":"
+                 + std::to_string(std::filesystem::last_write_time(file).time_since_epoch().count());
+        } catch (const std::exception &) {
+            return {};
+        }
+    }
     // emitted : images appariées (décodage) ; frames : images écrites ou rendues à l'appelant.
     int64_t frames = 0, emitted = 0, last_pts = AV_NOPTS_VALUE;
     bool output_closed = false, raw = false, started = false;
@@ -500,7 +515,10 @@ struct mvo_fel_context {
         input = avformat_alloc_context();
         if (!input) throw std::bad_alloc();
         input->interrupt_callback = {interrupt, this};
+        // Identité relevée avant et après l'ouverture : un remplacement pendant l'ouverture la rend inconnue.
+        const std::string before = file_identity(source);
         check(avformat_open_input(&input, source.c_str(), nullptr, nullptr), "Ouverture source", MVO_FEL_INPUT_ERROR);
+        source_identity = file_identity(source) == before ? before : std::string();
         if (stream_index < 0 || static_cast<unsigned>(stream_index) >= input->nb_streams)
             throw Failure("Piste source absente");
         // Seule la piste reconstruite est analysée puis lue : ni audio ni sous-titres décodés.
@@ -520,27 +538,16 @@ struct mvo_fel_context {
         if (!pulling && device != "cpu") prepare_gpu();
 #endif
         if (hw_device && !hw_decode) {
-            // Même GPU, même source, même piste : résultat réutilisé (passes, captures d'aperçu).
-            static std::mutex cache_mutex;
-            static std::map<std::string, std::pair<bool, std::string>> cache;
-            // GPU désigné par UUID uniquement : « auto » peut changer de carte d'un appel à l'autre.
-            const std::string key = device + "|" + source + "|" + std::to_string(stream_index) + "|"
-                                  + std::to_string(layer != LAYER_RECONSTRUCTED);
-            const bool cacheable = device.size() == 32;
-            if (cacheable) {
-                std::lock_guard lock(cache_mutex);
-                const auto found = cache.find(key);
-                if (found != cache.end()) std::tie(hw_decode, decode_note) = found->second;
-            }
-            if (decode_note.empty()) {
-                hw_decode = verify_hw_decode();
-                if (cacheable) {
-                    std::lock_guard lock(cache_mutex);
-                    cache[key] = {hw_decode, decode_note};
-                }
-            }
+            // Sonde à chaque contexte (mesure, production, session de capture), jamais réutilisée : un
+            // résultat mis en cache ne prouverait rien pour un autre fichier, ni après un changement.
+            hw_decode = verify_hw_decode();
             backend += (backend.empty() ? "" : ", ") + decode_note;
         }
+#ifdef MVO_FEL_VULKAN_PROTOTYPE
+        else if (gpu_prototype && !hw_device && !decode_unavailable.empty()) {
+            backend += ", décodage CPU (Vulkan Video indisponible : " + decode_unavailable + ")";
+        }
+#endif
         // Décodeurs et reconstruction partagent le budget, jamais chacun le total. Rendu CPU
         // (~2–6 i/s UHD) : décodage au plus juste, le reste des threads à la reconstruction.
         bool cpu_render = true;
@@ -601,7 +608,12 @@ struct mvo_fel_context {
                                        uuid.substr(16, 4) + "-" + uuid.substr(20);
             if (av_hwdevice_ctx_create(&hw_device, AV_HWDEVICE_TYPE_VULKAN, dashed.c_str(), nullptr, 0) >= 0) {
                 gpu_prototype = fel_gpu_import(hw_device->data, w, h);
-                if (!gpu_prototype) av_buffer_unref(&hw_device);
+                if (!gpu_prototype) {
+                    av_buffer_unref(&hw_device);
+                    decode_unavailable = "périphérique Vulkan de FFmpeg refusé par le rendu";
+                }
+            } else {
+                decode_unavailable = "périphérique Vulkan de FFmpeg non créé";
             }
         }
         if (!gpu_prototype) gpu_prototype = fel_gpu_create(w, h, uuid.size() == 32 ? uuid.c_str() : device.c_str());
@@ -634,108 +646,214 @@ struct mvo_fel_context {
         }
     }
 #endif
-    // Contrôle du décodage Vulkan Video sur les premières images (même départ) : deux décodages
-    // Vulkan indépendants comparés au logiciel, codes BL/EL et RPU. Un décodeur instable (ex.
-    // Pascal sous Windows) diverge d'un passage à l'autre : décodage CPU pour tout le job.
+    // Contrôle du décodage Vulkan Video sur les images que le job livrera (même départ, même
+    // échantillonnage) : deux décodages Vulkan indépendants comparés au logiciel, pixels, RPU propre,
+    // métadonnées Dolby effectives (héritées comprises), horodatages, durée et position chroma. Les
+    // images de tête (avant la cible, RASL d'un GOP ouvert, rang demandé d'un flux brut) sont comparées
+    // sans compter. Reconstruction : si l'EL commence après la cible, la sonde recule à l'image clé BL
+    // précédente comme la production (reseek), et ne compte l'EL qu'aux rangs livrés. Un extrait plus
+    // court est comparé jusqu'au bout, longueurs égales exigées. Un décodeur instable (ex. Pascal sous
+    // Windows) diverge d'un passage à l'autre : décodage CPU pour tout le job.
     bool verify_hw_decode() {
         constexpr int needed = 48;  // environ deux GOP UHD
         AVFormatContext *probe = avformat_alloc_context();
         if (!probe) throw std::bad_alloc();
         probe->interrupt_callback = {interrupt, this};
         struct Close { AVFormatContext *&p; ~Close() { avformat_close_input(&p); } } close{probe};
-        if (avformat_open_input(&probe, source.c_str(), nullptr, nullptr) < 0) return false;
+        const auto unreadable = [&](const char *what) {
+            decode_note = std::string("décodage CPU (sonde Vulkan Video : ") + what + ")";
+            return false;
+        };
+        // Fichier remplacé pendant l'ouverture du job, entre les deux ouvertures ou pendant celle de la
+        // sonde (identité relevée avant et après) : la sonde ne vaudrait pas pour le fichier du job.
+        // Limite acceptée (hors modèle de menace) : un remplacement par un fichier de même taille et de même
+        // date, ou un échange A → B → A pendant les quelques millisecondes de l'ouverture de la sonde.
+        const bool same_before = !source_identity.empty() && file_identity(source) == source_identity;
+        if (avformat_open_input(&probe, source.c_str(), nullptr, nullptr) < 0)
+            return unreadable("ouverture de la source impossible");
+        if (!same_before || file_identity(source) != source_identity)
+            return unreadable("source modifiée ou illisible pendant l'ouverture");
         for (unsigned i = 0; i < probe->nb_streams; ++i)
             if (static_cast<int>(i) != stream_index) probe->streams[i]->discard = AVDISCARD_ALL;
-        if (avformat_find_stream_info(probe, nullptr) < 0) return false;
+        if (avformat_find_stream_info(probe, nullptr) < 0) return unreadable("inspection de la source impossible");
         AVStream *track = probe->streams[stream_index];
         if (target != AV_NOPTS_VALUE) av_seek_frame(probe, stream_index, target, AVSEEK_FLAG_BACKWARD);
         // Par couche : logiciel, Vulkan, Vulkan (second décodage indépendant). Mesure de la BL :
         // couche de base seule (flux sans EL : P8, HDR10).
         const int layer_count = layer != LAYER_RECONSTRUCTED ? 1 : 2;
+        // Mode « base » : flux sans Dolby Vision admis ; sinon les métadonnées Dolby sont exigées.
+        const auto base_kind = layer == LAYER_BASE ? muxiveo::fel::DecodedLayer::Base
+                                                   : muxiveo::fel::DecodedLayer::Mapped;
         std::array<Layer, 6> layers;
-        int compared[2] = {0, 0};
-        bool same = true, available = true;
+        std::array<LayerStart, 2> starts;  // chaque couche à partir de sa propre IRAP
+        int64_t index = 0;                 // unités d'accès lues depuis le dernier positionnement
+        int compared[2] = {0, 0};          // images comparées par couche
+        int64_t admitted[2] = {0, 0};      // dont images que le job livrera
+        int64_t bl_rank = 0;               // rang de présentation des images BL comparées
+        // Images BL avant la première image livrée (production : leading) ; inconnu (-1) tant que la
+        // première image livrable n'est pas comparée. Flux brut : rang demandé.
+        int64_t leading_probe = raw ? skip : target == AV_NOPTS_VALUE ? 0 : -1;
+        int64_t reseek_floor_probe = AV_NOPTS_VALUE;
+        bool exhausted = raw || target == AV_NOPTS_VALUE;
+        std::string difference, failure_reason;
+        int difference_layer = 0, current_layer = 0;
+        bool eof = false, transient = false, failure_started = false;
+        // Rang de la première image EL moins celui de la première image BL (production : rank_offset).
+        const auto offset = [&] {
+            return ((starts[1].started ? starts[1].index : index) - starts[0].index) + starts[1].rasl - starts[0].rasl;
+        };
+        const auto admissible = [&](const AVFrame &f) {
+            if (raw) return bl_rank >= skip;
+            return target == AV_NOPTS_VALUE || (f.pts != AV_NOPTS_VALUE && f.pts >= target);
+        };
         try {
             for (int layer = 0; layer < layer_count; ++layer) {
+                current_layer = layer;
                 const char *mode = layer ? "el" : "bl_rpu";
                 layers[3*layer].init(track, mode, std::max(1, threads/3));
                 layers[3*layer + 1].init(track, mode, 1, hw_device);
                 layers[3*layer + 2].init(track, mode, 1, hw_device);
             }
+            // Mesure rapide : mêmes images que le décodeur de production (images clés seules).
+            if (keyframes_only)
+                for (int i = 0; i < 3; ++i) layers[i].decoder->skip_frame = AVDISCARD_NONKEY;
             auto p = packet();
             auto drain = [&] {
-                for (int layer = 0; layer < layer_count && same; ++layer) {
+                for (int layer = 0; layer < layer_count && difference.empty(); ++layer) {
                     auto &sw = layers[3*layer], &first = layers[3*layer + 1], &second = layers[3*layer + 2];
-                    while (same && !sw.ready.empty() && !first.ready.empty() && !second.ready.empty()) {
-                        same = same_frame(*sw.ready.front(), *first.ready.front(), layer == 0) &&
-                               same_frame(*sw.ready.front(), *second.ready.front(), layer == 0);
+                    const auto kind = layer ? muxiveo::fel::DecodedLayer::Enhancement : base_kind;
+                    while (difference.empty() && !sw.ready.empty() && !first.ready.empty() && !second.ready.empty()) {
+                        const AVFrame &reference = *sw.ready.front();
+                        bool fault = false;
+                        difference = compare_hw(reference, *first.ready.front(), kind, fault);
+                        if (difference.empty()) difference = compare_hw(reference, *second.ready.front(), kind, fault);
+                        if (!difference.empty()) { difference_layer = layer; transient = fault; break; }
+                        if (layer == 0) {
+                            if (admissible(reference)) {
+                                if (leading_probe < 0) leading_probe = bl_rank;
+                                ++admitted[0];
+                            }
+                            ++bl_rank;
+                        } else if (leading_probe >= 0 && starts[1].settled &&
+                                   compared[1] + offset() >= leading_probe) {
+                            ++admitted[1];  // EL d'un rang livré
+                        }
                         sw.ready.pop_front(); first.ready.pop_front(); second.ready.pop_front();
                         ++compared[layer];
                     }
                 }
             };
-            bool eof = false;
-            // Chaque couche comparée à partir de sa propre image IRAP (positionnement en milieu de GOP EL).
-            std::array<LayerStart, 2> starts;
-            int64_t index = 0;
-            while (same && (compared[0] < needed || (layer_count > 1 && compared[1] < needed)) && !eof) {
+            // EL commencée après la première image livrée : lecture reprise à l'image clé BL précédente
+            // (production : pair → reseek), files et décodeurs vidés, rangs repris à zéro.
+            const auto reseek_probe = [&] {
+                const int64_t from = starts[0].pts;
+                for (auto &item : layers) {
+                    item.ready.clear();
+                    if (item.decoder) { avcodec_flush_buffers(item.decoder); av_bsf_flush(item.split); }
+                }
+                starts = {};
+                index = bl_rank = 0;
+                compared[0] = compared[1] = 0;
+                admitted[0] = admitted[1] = 0;
+                leading_probe = -1;
+                reseek_floor_probe = from;
+                if (av_seek_frame(probe, stream_index, from - 1, AVSEEK_FLAG_BACKWARD) < 0) {
+                    exhausted = true;
+                    av_seek_frame(probe, stream_index, from, AVSEEK_FLAG_BACKWARD);
+                }
+            };
+            while (difference.empty() && (admitted[0] < needed || (layer_count > 1 && admitted[1] < needed)) && !eof) {
                 check_cancelled();
                 const int ret = av_read_frame(probe, p.get());
                 if (ret == AVERROR_EOF) {
-                    for (int i = 0; i < 3*layer_count; ++i) layers[i].send(nullptr);
+                    for (int i = 0; i < 3*layer_count; ++i) { current_layer = i / 3; layers[i].send(nullptr); }
                     eof = true;
+                    // Fin du flux : images de tête des couches commencées toutes lues (decode_all).
+                    for (auto &start : starts) start.settled = start.settled || start.started;
                 } else if (ret < 0) {
-                    return false;
+                    return unreadable("lecture de la source impossible");
                 } else if (p->stream_index == stream_index) {
                     const auto au = access_unit_layers(*p, nal_length_size);
+                    const bool bl_was_started = starts[0].started;
                     for (int layer = 0; layer < layer_count; ++layer) {
                         if (!au.parsed) starts[layer].accept_all(index, p->pts);
                         else if (!au.picture ? !starts[layer].started
                                  : !starts[layer].admit(layer ? au.el : au.bl, index, p->pts)) continue;
+                        current_layer = layer;
                         for (int i = 3*layer; i < 3*layer + 3; ++i) layers[i].send(p.get());
                     }
+                    // Reprise retombée sur la même image clé BL : aucune image clé antérieure.
+                    if (!bl_was_started && starts[0].started && reseek_floor_probe != AV_NOPTS_VALUE &&
+                        p->pts >= reseek_floor_probe)
+                        exhausted = true;
                     if (!au.parsed || au.picture) ++index;
                 }
                 av_packet_unref(p.get());
                 drain();
+                // Recul aussi après la vidange de fin de flux, comme la production (images BL livrables
+                // parfois rendues seulement à la vidange).
+                if (difference.empty() && layer_count > 1 && !exhausted && leading_probe >= 0 &&
+                    starts[0].settled && starts[0].pts != AV_NOPTS_VALUE && offset() > leading_probe) {
+                    reseek_probe();
+                    eof = false;
+                }
+            }
+            // Fin du flux atteinte : mêmes longueurs exigées (images restantes d'un seul côté).
+            for (int layer = 0; layer < layer_count && eof && difference.empty(); ++layer) {
+                const size_t left[3] = {layers[3*layer].ready.size(), layers[3*layer + 1].ready.size(),
+                                        layers[3*layer + 2].ready.size()};
+                if (left[0] || left[1] || left[2]) {
+                    difference = "nombre d'images différent (" + std::to_string(left[0]) + " logicielle(s), " +
+                                 std::to_string(left[1]) + " et " + std::to_string(left[2]) +
+                                 " matérielle(s) en trop)";
+                    difference_layer = layer;
+                }
             }
         } catch (const Failure &failure) {
             if (failure.status == MVO_FEL_CANCELLED) throw;
-            // Profil ou extension non pris en charge par le pilote : aucune image comparée.
-            same = false;
-            available = compared[0] > 0;
+            // Avant toute image comparée de la couche : décodeur refusé (profil, dimensions, extension),
+            // « indisponible » ; après : erreur du décodage en cours de sonde.
+            failure_reason = std::string("couche ") + (current_layer ? "EL" : "BL") + " : " + failure.what();
+            failure_started = compared[current_layer] > 0;
+            transient = true;
         }
-        const bool ok = same && compared[0] > 0 && (layer_count == 1 || compared[0] == compared[1]);
-        decode_note = ok ? "décodage Vulkan Video vérifié (2 × " + std::to_string(compared[0]) + " images)"
-                    : available && compared[0] > 0 ? "décodage CPU (Vulkan Video différent du logiciel)"
-                    : "décodage CPU (Vulkan Video indisponible)";
+        // Aucune EL commencée (extrait sans IRAP de l'EL) : la production livre la BL sans résiduel, la BL
+        // vérifiée suffit.
+        const bool layers_compared = admitted[0] > 0 && (layer_count == 1 || compared[1] > 0 || !starts[1].started);
+        const bool ok = difference.empty() && failure_reason.empty() && layers_compared;
+        if (ok) {
+            decode_note = "décodage Vulkan Video vérifié (2 × " + std::to_string(admitted[0])
+                        + (admitted[0] > 1 ? " images)" : " image)");
+        } else if (!difference.empty() && transient) {
+            decode_note = "décodage CPU (" + difference + ", couche " + (difference_layer ? "EL" : "BL") + ")";
+        } else if (!difference.empty()) {
+            decode_note = "décodage CPU (Vulkan Video différent du logiciel : " + difference + ", couche "
+                        + (difference_layer ? "EL" : "BL") + ", image " + std::to_string(compared[difference_layer] + 1)
+                        + ")";
+        } else if (!failure_reason.empty()) {
+            decode_note = (failure_started ? "décodage CPU (erreur du décodage Vulkan Video, "
+                                           : "décodage CPU (Vulkan Video indisponible, ") + failure_reason + ")";
+        } else {
+            decode_note = std::string("décodage CPU (sonde Vulkan Video : ")
+                        + (compared[0] ? "aucune image livrable avant la fin du flux" : "aucune image comparée") + ")";
+        }
         return ok;
     }
-    // Codes 10 bits identiques (P010 en poids fort face à yuv420p10le) et, pour le BL, même RPU.
-    static bool same_frame(const AVFrame &sw, const AVFrame &hw, bool base) {
-        if (sw.format != AV_PIX_FMT_YUV420P10LE || hw.format != AV_PIX_FMT_VULKAN ||
-            sw.width != hw.width || sw.height != hw.height || sw.pts != hw.pts) return false;
-        if (base) {
-            const auto *a = av_frame_get_side_data(&sw, AV_FRAME_DATA_DOVI_RPU_BUFFER);
-            const auto *b = av_frame_get_side_data(&hw, AV_FRAME_DATA_DOVI_RPU_BUFFER);
-            if (!a || !b || a->size != b->size || std::memcmp(a->data, b->data, a->size) ||
-                !av_frame_get_side_data(&hw, AV_FRAME_DATA_DOVI_METADATA)) return false;
-        }
+    // Image matérielle rapatriée (P010) avec ses propriétés (horodatages, données Dolby), puis comparée
+    // à l'image logicielle. Chaîne vide : identiques.
+    // fault : échec du rapatriement (mémoire, transfert), pas un écart de décodage.
+    static std::string compare_hw(const AVFrame &sw, const AVFrame &hw, muxiveo::fel::DecodedLayer kind, bool &fault) {
+        if (hw.format != AV_PIX_FMT_VULKAN) return "image matérielle hors Vulkan";
         Frame host = frame();
-        if (av_hwframe_transfer_data(host.get(), &hw, 0) < 0 || host->format != AV_PIX_FMT_P010LE) return false;
-        for (int y = 0; y < sw.height; ++y) {
-            const auto *a = reinterpret_cast<const uint16_t *>(sw.data[0] + y*sw.linesize[0]);
-            const auto *b = reinterpret_cast<const uint16_t *>(host->data[0] + y*host->linesize[0]);
-            for (int x = 0; x < sw.width; ++x) if (b[x] != a[x] << 6) return false;
+        if (av_hwframe_transfer_data(host.get(), &hw, 0) < 0) {
+            fault = true;
+            return "rapatriement de l'image matérielle impossible";
         }
-        for (int y = 0; y < (sw.height + 1)/2; ++y) {
-            const auto *u = reinterpret_cast<const uint16_t *>(sw.data[1] + y*sw.linesize[1]);
-            const auto *v = reinterpret_cast<const uint16_t *>(sw.data[2] + y*sw.linesize[2]);
-            const auto *b = reinterpret_cast<const uint16_t *>(host->data[1] + y*host->linesize[1]);
-            for (int x = 0; x < (sw.width + 1)/2; ++x)
-                if (b[2*x] != u[x] << 6 || b[2*x + 1] != v[x] << 6) return false;
+        if (av_frame_copy_props(host.get(), &hw) < 0) {
+            fault = true;
+            return "propriétés de l'image matérielle illisibles";
         }
-        return true;
+        return muxiveo::fel::compare_decoded(sw, *host, kind);
     }
     void seek() {
         if (raw) {

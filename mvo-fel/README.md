@@ -4,13 +4,25 @@ Extension facultative de Muxiveo. Le moteur reconstruit l'apport de la couche FE
 dans les pixels avant les filtres, le tone mapping, l'interpolation et l'encodage,
 indépendamment de la conservation du RPU en sortie.
 
-**Préversion `mvo-fel-v0.6.2`.** Trois précisions : Lent (exact certifié, identique au CPU au bit
+**Préversion `mvo-fel-v0.6.3`.** Trois précisions : Lent (exact certifié, identique au CPU au bit
 près), Standard (≤ 1 code 16 bits) et Rapide (float32). Le Lent en virgule fixe utilise une
 [EOTF à deux niveaux](docs/2026-10-16-eotf-deux-niveaux.md) et une sortie Y'CbCr exacte en
 entiers ; deux images sont en vol par défaut. Paquets : Linux x86_64 GPU (Vulkan, transport direct
 NVIDIA), Windows x86_64 GPU (Vulkan), macOS arm64 CPU. Attestations de schéma 5 sur RTX 4070 Ti
 SUPER, iGPU AMD Raphael, GTX 1070 et Intel UHD 630. L'épinglage dans Muxiveo attend l'accord du
 mainteneur. La lecture sur matériel Dolby Vision reste à valider avant une release générale.
+
+Correctif en 0.6.3 : décodage Vulkan Video des flux sans Dolby Vision. La vérification au départ du job
+(deux décodages GPU comparés au logiciel) exigeait un RPU sur chaque image de la couche de base : un flux
+HDR10 ou HDR10+ était toujours déclaré « différent du logiciel » et décodé sur CPU (mesure rapide d'un
+film HDR10 UHD : 42 s, contre 7,5 s en Vulkan Video sur RTX 4070 Ti SUPER). La comparaison porte maintenant sur ce que le rendu utilise
+selon le mode : RPU propre et métadonnées Dolby effectives (héritées comprises) présents des deux côtés
+ou absents des deux côtés, pixels, horodatages, durée et position chroma. Elle est comptée sur les
+images que le job livre (images de tête écartées, images clés seules en mesure rapide), avec des
+longueurs égales exigées jusqu'à la fin pour un extrait court. Le compte rendu donne toujours la raison
+d'un décodage CPU : périphérique Vulkan de FFmpeg non créé ou refusé, décodeur indisponible (avec le
+motif du pilote), écart précis (couche, image, plan, position). Statistiques identiques à l'octet près
+au décodage CPU.
 
 Correctif en 0.6.2 : NAL à en-tête invalide (bit interdit à 1, `nuh_temporal_id_plus1` nul) et types
 VCL réservés ignorés pour reconnaître l'image de chaque couche, comme le décodeur. Un rip dont la

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(mvo-fel VERSION 0.6.2 LANGUAGES C CXX)
+project(mvo-fel VERSION 0.6.3 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -93,6 +93,11 @@ if(BUILD_TESTING)
   add_executable(fel_fixed_test tests/fixed_point_test.cpp)
   target_link_libraries(fel_fixed_test PRIVATE fel_math)
   add_test(NAME fel_fixed COMMAND fel_fixed_test)
+  # Comparateur du décodage matériel (src/hw_compare.h) : libavutil seule, sans GPU.
+  add_executable(fel_compare_test tests/compare_test.cpp)
+  target_include_directories(fel_compare_test PRIVATE src)
+  target_link_libraries(fel_compare_test PRIVATE PkgConfig::AV)
+  add_test(NAME fel_compare COMMAND fel_compare_test)
   if(NOT MVO_FEL_MATH_ONLY)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     add_test(NAME fel_producer COMMAND ${Python3_EXECUTABLE}

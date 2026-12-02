@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import os
 import subprocess
 import tempfile
 import threading
@@ -144,8 +145,12 @@ def producer_frames(lib: ctypes.CDLL, clip: Path, uuid: str, frame_bytes: int, p
                 process.wait()
                 reader.join()
             vulkan = uuid != "cpu"
+            # Attestation sur une configuration compatible : décodage Vulkan Video exigé (un rendu Vulkan
+            # alimenté par le décodage CPU ne vaut pas attestation du décodage matériel).
+            decode_required = vulkan and os.environ.get("MVO_FEL_REQUIRE_VULKAN_VIDEO") == "1"
             if (expired.is_set() or code or status not in {0, 2} or errors or len(frames) != 3
-                    or backend.startswith("vulkan:") != vulkan):
+                    or backend.startswith("vulkan:") != vulkan
+                    or (decode_required and "décodage Vulkan Video vérifié" not in backend)):
                 diagnostics.seek(0)
                 detail = diagnostics.read().decode("utf-8", errors="replace")
                 raise RuntimeError(f"Rendu de validation incomplet : statut={status}, ffmpeg={code}, "

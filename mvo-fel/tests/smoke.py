@@ -105,10 +105,112 @@ def smoke(library: Path, fixture: Path, output: Path | None = None, device: str 
     invalid_nals(lib, fixture, device)
     frame_statistics(lib, fixture, device)
     measure(lib, fixture, device)
+    hardware_decode_probe(lib, fixture, device)
     capture(lib, fixture, device)
     print("ABI, NUT, 12 images/B-frames, seek, descripteur, Y'CbCr, précisions, AU sans RPU ni EL, NAL invalides, "
-          "statistiques, mesure, "
+          "statistiques, mesure, sonde du décodage matériel, "
           "capture, fermeture aval, annulation, piste invalide et erreur de lecture : OK")
+
+
+def hardware_decode_probe(lib, fixture: Path, device: str) -> None:
+    """Sonde du décodage Vulkan Video : jamais « différent du logiciel » pour un flux sans RPU (HDR10) ni pour
+    des images DV sans RPU propre (métadonnées héritées), quel que soit le mode.
+
+    Sans Vulkan Video (CI, CPU) : décodage CPU avec un motif explicite. MVO_FEL_REQUIRE_VULKAN_VIDEO=1
+    (attestation sur une configuration compatible) : le décodage Vulkan Video doit être vérifié pour la
+    couche de base (256 × 144). L'EL de la mire (128 × 72) peut être sous les dimensions minimales du
+    décodeur (NVIDIA) : refus attendu, motif « indisponible » explicite.
+    """
+    for name in ("mvo_fel_set_measure", "mvo_fel_set_layer"):
+        getattr(lib, name).argtypes = [c.c_void_p, c.c_char_p]
+        getattr(lib, name).restype = c.c_int
+    lib.mvo_fel_set_frame_statistics.argtypes = [c.c_void_p, c.c_char_p]
+    lib.mvo_fel_set_frame_statistics.restype = c.c_int
+    required = os.environ.get("MVO_FEL_REQUIRE_VULKAN_VIDEO") == "1"
+
+    def backend(path: Path, layer: str, stats: Path) -> str:
+        handle = lib.mvo_fel_create(str(path).encode(), 0, 2, 24000, 1001)
+        assert handle
+        try:
+            assert lib.mvo_fel_set_device(handle, device.encode("ascii")) == 0
+            assert lib.mvo_fel_set_frame_statistics(handle, str(stats).encode()) == 0
+            assert lib.mvo_fel_set_measure(handle, layer.encode()) == 0
+            result = lib.mvo_fel_run(handle, c.cast(None, WRITE), PROGRESS(lambda *_: None), None)
+            assert result == 0, (path.name, layer, lib.mvo_fel_error(handle))
+            return (lib.mvo_fel_backend(handle) or b"").decode()
+        finally:
+            lib.mvo_fel_destroy(handle)
+
+    with tempfile.TemporaryDirectory(prefix="fel-probe-") as temporary:
+        folder = Path(temporary)
+        plain, inherited = folder / "plain.hevc", folder / "inherited.hevc"
+        strip_layers(fixture, plain, {unit: {62, 63} for unit in range(12)})  # HDR10 sans Dolby Vision
+        strip_layers(fixture, inherited, {3: {62, 63}})  # image sans RPU propre : métadonnées héritées
+        for path, layer in ((plain, "base"), (inherited, "base"), (inherited, "mapped"),
+                            (fixture.resolve(), "reconstructed"), (inherited, "reconstructed")):
+            text = backend(path, layer, folder / "probe.jsonl")
+            assert "différent du logiciel" not in text, (path.name, layer, text)
+            if text.startswith("vulkan"):
+                assert "décodage" in text, (path.name, layer, text)  # motif toujours donné en rendu GPU
+            if required and layer != "reconstructed":
+                assert "décodage Vulkan Video vérifié" in text, (path.name, layer, text)
+            elif required:
+                assert "décodage Vulkan Video vérifié" in text or "Vulkan Video indisponible, couche EL :" in text, \
+                    (path.name, layer, text)
+        # GPU désigné par UUID (seul cas jadis mis en cache) : un fichier remplacé au même chemin est sondé à
+        # nouveau, jamais réutilisé.
+        if required:
+            uuid = device
+            if not re.fullmatch(r"[0-9a-fA-F]{32}", uuid):
+                lib.mvo_fel_devices_features.argtypes = [c.c_char_p, c.c_size_t]
+                lib.mvo_fel_devices_features.restype = c.c_size_t
+                size = lib.mvo_fel_devices_features(None, 0) + 1
+                text = c.create_string_buffer(size)
+                lib.mvo_fel_devices_features(text, size)
+                devices = json.loads(text.value)
+                uuid = next((d for d in devices if d.get("kind") == "discrete"), devices[0])["uuid"]
+            replaced = folder / "replaced.hevc"
+            for content, frames in ((plain.read_bytes(), 12), (plain.read_bytes() * 2, 24)):
+                replaced.write_bytes(content)
+                handle = lib.mvo_fel_create(str(replaced).encode(), 0, 2, 24000, 1001)
+                assert handle
+                try:
+                    assert lib.mvo_fel_set_device(handle, uuid.encode("ascii")) == 0
+                    assert lib.mvo_fel_set_frame_statistics(handle, str(folder / "replaced.jsonl").encode()) == 0
+                    assert lib.mvo_fel_set_measure(handle, b"base") == 0
+                    assert lib.mvo_fel_run(handle, c.cast(None, WRITE), PROGRESS(lambda *_: None), None) == 0
+                    text = (lib.mvo_fel_backend(handle) or b"").decode()
+                finally:
+                    lib.mvo_fel_destroy(handle)
+                assert f"décodage Vulkan Video vérifié (2 × {frames} images)" in text, (frames, text)
+        # Conteneur : mesure rapide (images clés seules, même échantillonnage que la production) et départ
+        # décalé (images de tête comparées sans compter) : mêmes règles.
+        lib.mvo_fel_set_measure_sampling.argtypes = [c.c_void_p, c.c_char_p]
+        lib.mvo_fel_set_measure_sampling.restype = c.c_int
+        lib.mvo_fel_set_start.argtypes = [c.c_void_p, c.c_int64]
+        lib.mvo_fel_set_start.restype = c.c_int
+        clip = fixture.with_name("synthetic-fel-shifted-irap.mkv")
+        for sampling, start_us in ((b"keyframes", 0), (b"all", 400000)):
+            handle = lib.mvo_fel_create(str(clip.resolve()).encode(), 0, 2, 24000, 1001)
+            assert handle
+            try:
+                assert lib.mvo_fel_set_device(handle, device.encode("ascii")) == 0
+                assert lib.mvo_fel_set_frame_statistics(handle, str(folder / "clip.jsonl").encode()) == 0
+                assert lib.mvo_fel_set_measure(handle, b"base") == 0
+                assert lib.mvo_fel_set_measure_sampling(handle, sampling) == 0
+                if start_us:
+                    assert lib.mvo_fel_set_start(handle, start_us) == 0
+                assert lib.mvo_fel_run(handle, c.cast(None, WRITE), PROGRESS(lambda *_: None), None) == 0, \
+                    lib.mvo_fel_error(handle)
+                text = (lib.mvo_fel_backend(handle) or b"").decode()
+            finally:
+                lib.mvo_fel_destroy(handle)
+            assert "différent du logiciel" not in text, (sampling, start_us, text)
+            if required:
+                # La sonde compare les images que le job livre : images clés seules, ou à partir du départ.
+                delivered = sum('"frame"' in line for line in (folder / "clip.jsonl").read_text().splitlines())
+                expected = min(48, delivered)
+                assert f"décodage Vulkan Video vérifié (2 × {expected} image" in text, (sampling, start_us, delivered, text)
 
 
 def capture(lib, fixture: Path, device: str) -> None:
