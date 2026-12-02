@@ -214,40 +214,48 @@ static void reduce(int64_t& num, int64_t& den)
 typedef std::vector<uint32_t> Words;
 typedef std::shared_ptr<Words> FrameBuffer;
 
+// État partagé avec chaque tampon : un tampon rendu après la destruction du pool (calcul NVOF lancé en avance
+// et jamais consommé, détruit avec son std::future à la sortie de run) retrouve une liste encore vivante.
 class BufferPool
 {
 public:
-    explicit BufferPool(size_t _words) : words(_words) {}
-
-    ~BufferPool()
-    {
-        for (Words* w : free_list)
-            delete w;
-    }
+    explicit BufferPool(size_t _words) : words(_words), shared(std::make_shared<Shared>()) {}
 
     FrameBuffer acquire()
     {
         Words* buf = 0;
         {
-            std::lock_guard<std::mutex> lock(mutex);
-            if (!free_list.empty())
+            std::lock_guard<std::mutex> lock(shared->mutex);
+            if (!shared->free_list.empty())
             {
-                buf = free_list.back();
-                free_list.pop_back();
+                buf = shared->free_list.back();
+                shared->free_list.pop_back();
             }
         }
         if (!buf)
             buf = new Words(words, 0u);
-        return FrameBuffer(buf, [this](Words* p) {
-            std::lock_guard<std::mutex> lock(mutex);
-            free_list.push_back(p);
+        std::shared_ptr<Shared> state = shared;
+        return FrameBuffer(buf, [state](Words* p) {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->free_list.push_back(p);
         });
     }
 
 private:
+    struct Shared
+    {
+        std::mutex mutex;
+        std::vector<Words*> free_list;
+
+        ~Shared()
+        {
+            for (Words* w : free_list)
+                delete w;
+        }
+    };
+
     size_t words;
-    std::mutex mutex;
-    std::vector<Words*> free_list;
+    std::shared_ptr<Shared> shared;
 };
 
 template <typename T>

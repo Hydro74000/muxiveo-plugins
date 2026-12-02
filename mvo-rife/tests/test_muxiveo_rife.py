@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -408,6 +409,32 @@ def test_hybrid_reports_optical_flow_status() -> None:
         )
         assert proc.returncode == 0, proc.stderr.decode()
         assert f"moteur hybrid | flux optique NVIDIA : {expected}" in proc.stderr.decode()
+
+
+@needs_hybrid
+def test_hybrid_exits_cleanly_with_unconsumed_nvof_job() -> None:
+    """Flux NVOF lancé en avance pour une paire finale figée (jamais consommé) : sortie propre.
+
+    Ses tampons étaient rendus à un pool déjà détruit (double free, SIGABRT après « done », 1.15.0).
+    """
+    if not _tested_gpu().get("nvof"):
+        pytest.skip("flux optique NVIDIA indisponible")
+    base = parse_y4m(make_y4m("testsrc2=size=640x360:rate=24", frames=4, pix_fmt="yuv420p10le"))
+    header = make_y4m("testsrc2=size=640x360:rate=24", frames=1, pix_fmt="yuv420p10le").split(b"\n", 1)[0] + b"\n"
+    frames = base.frames + [base.frames[-1]] * 3
+    data = header + b"".join(b"FRAME\n" + f for f in frames)
+    proc = subprocess.run(
+        [RIFE_BIN, "-g", str(_test_gpu()), "--engine", "hybrid", "--nvof", "auto", "--factor", "5/2", "--matrix", "bt2020nc"],
+        input=data, capture_output=True, timeout=600, check=False,
+    )
+    err = proc.stderr.decode()
+    assert proc.returncode == 0, err
+    # flux NVIDIA réellement calculé (pas de repli silencieux) : la paire finale figée a reçu un calcul anticipé
+    assert "flux optique NVIDIA : actif" in err and "flux optique NVIDIA désactivé" not in err
+    selected = re.search(r"sélecteur : (\d+) image\(s\) avec le candidat flux NVIDIA", err)
+    assert selected and int(selected.group(1)) > 0, err
+    assert "static=3" in err
+    assert len(parse_y4m(proc.stdout).frames) == 18  # ceil(7 × 2,5)
 
 
 @needs_hybrid
