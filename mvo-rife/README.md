@@ -10,6 +10,14 @@ Extension de Muxiveo : installée, mise à jour et supprimée par l'application 
 utilisateur. Le moteur, ses modèles, les poids de son sélecteur et ses préréglages évoluent sans release de
 Muxiveo : l'application retient la version la plus récente dont le contrat (`--capabilities`) lui est connu.
 
+## Nouveautés 1.15.1
+
+Correctif : plantage à la sortie (`free(): double free detected`, SIGABRT) **après** la fin du traitement, avec
+l'interpolation hybride et le flux optique NVIDIA actif, quand la dernière paire du flux est figée (fin de film sur
+une image fixe) : le flux optique de cette paire, calculé en avance et jamais utilisé, rendait ses tampons à une
+réserve déjà détruite. Toutes les images étaient livrées, mais le code de sortie faisait échouer l'encodage.
+Calculs et sorties inchangés.
+
 ## Nouveautés 1.15.0
 
 Débruitage MVO-R2 : un peu moins de grain gardé en Auto et en Moyen, et un peu plus rapide en Vulkan.
