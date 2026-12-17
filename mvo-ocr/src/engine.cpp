@@ -283,6 +283,7 @@ MVO_OCR_EXPORT mvo_ocr_engine *mvo_ocr_open(const char *data_dir, int threads) {
         engine = std::make_unique<mvo_ocr_engine>();
         static std::once_flag quiet;
         std::call_once(quiet, [] { setMsgSeverity(L_SEVERITY_NONE); });
+        quiet_tesseract();  // paramètre global, avant tout fil de reconnaissance
         unsigned hardware = std::max(1u, std::thread::hardware_concurrency());
         engine->threads = threads > 0 ? threads : static_cast<int>(std::min(6u, hardware));
         engine->tess.resize(static_cast<size_t>(engine->threads));

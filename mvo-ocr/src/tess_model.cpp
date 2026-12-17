@@ -5,6 +5,7 @@
 #include <tesseract/resultiterator.h>
 
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 
 #include "recognizer.hpp"
@@ -40,11 +41,19 @@ struct TessLine::State {
     std::vector<uint8_t> canvas;
 };
 
+void quiet_tesseract() {
+    // ``debug_file`` est un paramètre global de Tesseract : fixé une seule fois pour tout le processus, avant toute
+    // instance (une écriture par instance, concurrente entre fils, serait une course sur la même chaîne).
+    static std::once_flag once;
+    std::call_once(once, [] {
+        tesseract::TessBaseAPI api;
+        api.SetVariable("debug_file", kNullDevice);
+    });
+}
+
 TessLine::TessLine(const std::string &traineddata, const std::string &language) : state_(std::make_unique<State>()) {
-    std::vector<std::string> names{"debug_file"};
-    std::vector<std::string> values{kNullDevice};
     if (state_->api.Init(traineddata.data(), static_cast<int>(traineddata.size()), language.c_str(),
-                         tesseract::OEM_LSTM_ONLY, nullptr, 0, &names, &values, false, nullptr) != 0)
+                         tesseract::OEM_LSTM_ONLY, nullptr, 0, nullptr, nullptr, false, nullptr) != 0)
         throw std::runtime_error("modèle Tesseract « " + language + " » illisible");
     state_->api.SetPageSegMode(tesseract::PSM_SINGLE_LINE);
 }

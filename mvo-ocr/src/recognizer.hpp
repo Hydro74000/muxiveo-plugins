@@ -59,6 +59,9 @@ private:
     std::unique_ptr<State> state_;
 };
 
+// Paramètres globaux de Tesseract fixés une fois (avant toute instance, depuis un seul fil).
+void quiet_tesseract();
+
 // Instance Tesseract d'un fil (non partageable).
 class TessLine {
 public:

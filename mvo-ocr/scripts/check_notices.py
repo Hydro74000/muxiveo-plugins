@@ -2,12 +2,14 @@
 
 --sources : chaque composant de licenses.json a ses textes dans LICENSES/ et figure dans NOTICES.md ; chaque
 source, modèle et révision de dependencies.json y est cité. <dossier> : en plus, chaque fichier du paquet est
-couvert par au moins un composant (sinon échec), et ses textes de licence et NOTICES.md sont livrés.
+couvert par au moins un composant (sinon échec), ses textes de licence et NOTICES.md sont livrés, et les modèles et
+tessdata sont exactement ceux épinglés (SHA-256 de dependencies.json, ni fichier en trop ni manquant).
 """
 from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -40,8 +42,35 @@ def check_sources() -> list[str]:
     return errors
 
 
+def _digest(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def pinned_data(deps: dict) -> dict[str, str]:
+    """Fichiers de données attendus (modèles convertis, tessdata) et leur SHA-256 épinglée."""
+    expected = {f"models/{name}.{suffix}": sha256 for name, spec in deps["models"].items()
+                for suffix, sha256 in spec["converted_sha256"].items()}
+    expected.update({f"tessdata/{language}.traineddata": sha256
+                     for language, sha256 in deps["tessdata"]["files"].items()})
+    return expected
+
+
 def check_package(package: Path) -> list[str]:
     errors = []
+    expected = pinned_data(json.loads((ROOT / "dependencies.json").read_text(encoding="utf-8")))
+    shipped = {p.relative_to(package).as_posix(): p for p in package.rglob("*") if p.is_file()
+               and p.relative_to(package).parts[0] in ("models", "tessdata")}
+    for name in sorted(set(shipped) - set(expected)):
+        errors.append(f"fichier de données non épinglé dans dependencies.json : {name}")
+    for name in sorted(set(expected) - set(shipped)):
+        errors.append(f"fichier de données épinglé absent du paquet : {name}")
+    for name in sorted(set(expected) & set(shipped)):
+        if _digest(shipped[name]) != expected[name]:
+            errors.append(f"SHA-256 différente de dependencies.json : {name}")
     components = json.loads((ROOT / "licenses.json").read_text(encoding="utf-8"))["components"]
     if not (package / "NOTICES.md").is_file():
         errors.append("NOTICES.md absent du paquet")

@@ -232,7 +232,12 @@ jobs:
               --title "Flux des extensions" --notes "Versions publiées de chaque extension, lues par Muxiveo."
           fi
           mkdir -p feed
-          gh release download extensions-feed --repo "$GITHUB_REPOSITORY" -p mvo-ocr.json -D feed || true
+          # Absence de l'actif tolérée seulement si elle est confirmée (première publication) : toute autre erreur
+          # échoue, sans quoi le flux republié perdrait les versions antérieures.
+          ASSETS=$(gh release view extensions-feed --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+          if grep -qx 'mvo-ocr.json' <<< "$ASSETS"; then
+            gh release download extensions-feed --repo "$GITHUB_REPOSITORY" -p mvo-ocr.json -D feed
+          fi
           python3 scripts/update_feed.py --name mvo-ocr --tag "$TAG" --assets assets --feed feed/mvo-ocr.json \
             --out feed/mvo-ocr.json
           gh release upload extensions-feed feed/mvo-ocr.json --repo "$GITHUB_REPOSITORY" --clobber
