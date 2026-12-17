@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "json.hpp"
 
+#include <cmath>
 #include <cstdio>
-#include <cstdlib>
 
 namespace mvo_ocr {
 namespace {
@@ -95,6 +95,29 @@ struct Parser {
             }
         }
     }
+    // Nombre JSON lu chiffre à chiffre : indépendant de la locale du processus (strtod lirait « 1,5 » en français).
+    double number() {
+        auto digit = [&] { return pos < text.size() && text[pos] >= '0' && text[pos] <= '9'; };
+        double sign = 1;
+        if (pos < text.size() && text[pos] == '-') sign = -1, ++pos;
+        if (!digit()) fail("valeur inconnue");
+        double value = 0;
+        while (digit()) value = value * 10 + (text[pos++] - '0');
+        if (pos < text.size() && text[pos] == '.') {
+            ++pos;
+            if (!digit()) fail("nombre invalide");
+            for (double scale = 0.1; digit(); scale /= 10) value += (text[pos++] - '0') * scale;
+        }
+        if (pos < text.size() && (text[pos] == 'e' || text[pos] == 'E')) {
+            ++pos;
+            int exponent_sign = 1, exponent = 0;
+            if (pos < text.size() && (text[pos] == '+' || text[pos] == '-')) exponent_sign = text[pos++] == '-' ? -1 : 1;
+            if (!digit()) fail("nombre invalide");
+            while (digit() && exponent < 10000) exponent = exponent * 10 + (text[pos++] - '0');
+            value *= std::pow(10.0, exponent_sign * exponent);
+        }
+        return sign * value;
+    }
     Json value() {
         if (++depth > 64) fail("imbrication trop profonde");
         skip();
@@ -148,12 +171,8 @@ struct Parser {
         } else if (take("null")) {
             out.kind = Json::Kind::Null;
         } else {
-            const char *start = text.c_str() + pos;
-            char *end = nullptr;
-            out.number = std::strtod(start, &end);
-            if (end == start) fail("valeur inconnue");
+            out.number = number();
             out.kind = Json::Kind::Number;
-            pos += static_cast<size_t>(end - start);
         }
         --depth;
         return out;

@@ -159,55 +159,19 @@ struct mvo_ocr_engine {
     }
 };
 
-extern "C" {
 
-MVO_OCR_EXPORT uint32_t mvo_ocr_abi_version(void) {
-    return MVO_OCR_ABI;
-}
+namespace {
 
-MVO_OCR_EXPORT const char *mvo_ocr_capabilities(void) {
-    static const std::string value = capabilities_json();
-    return value.c_str();
-}
-
-MVO_OCR_EXPORT mvo_ocr_engine *mvo_ocr_open(const char *data_dir, int threads) {
-    mvo_ocr_engine *engine;
+void set_error(mvo_ocr_engine *engine, const char *message) noexcept {
     try {
-        engine = new mvo_ocr_engine();
+        engine->error = message;
     } catch (...) {
-        return nullptr;
+        engine->error.clear();
     }
-    static std::once_flag quiet;
-    std::call_once(quiet, [] { setMsgSeverity(L_SEVERITY_NONE); });
-    unsigned hardware = std::max(1u, std::thread::hardware_concurrency());
-    engine->threads = threads > 0 ? threads : static_cast<int>(std::min(6u, hardware));
-    engine->tess.resize(static_cast<size_t>(engine->threads));
-    engine->scratch.resize(static_cast<size_t>(engine->threads));
-    try {
-        if (!data_dir || !*data_dir) throw std::runtime_error("dossier du paquet non indiqué");
-        engine->root = data_dir;
-        engine->read_routes();
-    } catch (const std::exception &exc) {
-        engine->error = exc.what();
-    }
-    return engine;
 }
 
-MVO_OCR_EXPORT const char *mvo_ocr_routes(const mvo_ocr_engine *engine) {
-    return engine ? engine->routes_json.c_str() : "{}";
-}
-
-MVO_OCR_EXPORT int mvo_ocr_recognize(mvo_ocr_engine *engine, const char *language, int count,
-                                     const uint8_t *const *lines, const int32_t *widths, int32_t height) {
-    if (!engine) return MVO_OCR_INPUT_ERROR;
-    if (engine->busy.exchange(true)) {
-        engine->error = "appel concurrent sur le même moteur";
-        return MVO_OCR_ERROR;
-    }
-    struct Release {
-        std::atomic<bool> &flag;
-        ~Release() { flag.store(false); }
-    } release{engine->busy};
+int recognize_batch(mvo_ocr_engine *engine, const char *language, int count, const uint8_t *const *lines,
+                    const int32_t *widths, int32_t height) {
     engine->cancel.store(false);
     engine->error.clear();
     if (count < 1 || count > MVO_OCR_MAX_BATCH || !lines || !widths || height != CtcModel::kHeight) {
@@ -232,6 +196,16 @@ MVO_OCR_EXPORT int mvo_ocr_recognize(mvo_ocr_engine *engine, const char *languag
     std::mutex failure;
     std::string message;
     int status = MVO_OCR_OK;
+    auto fail = [&](int code, const char *what) noexcept {  // jamais d'exception hors d'un fil
+        std::lock_guard<std::mutex> guard(failure);
+        if (status != MVO_OCR_OK) return;
+        status = code;
+        try {
+            message = what;
+        } catch (...) {
+            message.clear();
+        }
+    };
     auto work = [&](size_t worker) {
         try {
             while (!engine->cancel.load()) {
@@ -244,24 +218,24 @@ MVO_OCR_EXPORT int mvo_ocr_recognize(mvo_ocr_engine *engine, const char *languag
                     : engine->tess_line(worker, name, spec).recognize(line);
             }
         } catch (const UnavailableError &exc) {
-            std::lock_guard<std::mutex> guard(failure);
-            if (status == MVO_OCR_OK) status = MVO_OCR_UNAVAILABLE, message = exc.what();
+            fail(MVO_OCR_UNAVAILABLE, exc.what());
         } catch (const std::exception &exc) {
-            std::lock_guard<std::mutex> guard(failure);
-            if (status == MVO_OCR_OK) status = MVO_OCR_ERROR, message = exc.what();
+            fail(MVO_OCR_ERROR, exc.what());
+        } catch (...) {
+            fail(MVO_OCR_ERROR, "échec interne de mvo-ocr");
         }
         next.store(count);
     };
     size_t workers = std::min(static_cast<size_t>(engine->threads), static_cast<size_t>(count));
+    std::vector<std::thread> pool;
     try {
-        std::vector<std::thread> pool;
+        pool.reserve(workers);
         for (size_t w = 1; w < workers; ++w) pool.emplace_back(work, w);
-        work(0);
-        for (auto &thread : pool) thread.join();
-    } catch (const std::exception &exc) {
-        engine->error = exc.what();
-        return MVO_OCR_ERROR;
+    } catch (const std::exception &) {
+        // Fil refusé par le système : les fils déjà lancés et l'appelant se partagent le lot.
     }
+    work(0);
+    for (auto &thread : pool) thread.join();
     if (status != MVO_OCR_OK) {
         engine->error = message;
         return status;
@@ -284,6 +258,74 @@ MVO_OCR_EXPORT int mvo_ocr_recognize(mvo_ocr_engine *engine, const char *languag
     }
     engine->result = out + "]";
     return MVO_OCR_OK;
+}
+
+}  // namespace
+
+extern "C" {
+
+MVO_OCR_EXPORT uint32_t mvo_ocr_abi_version(void) {
+    return MVO_OCR_ABI;
+}
+
+MVO_OCR_EXPORT const char *mvo_ocr_capabilities(void) {
+    try {
+        static const std::string value = capabilities_json();
+        return value.c_str();
+    } catch (...) {
+        return "{}";  // mémoire épuisée : capacités inconnues, refusées par Muxiveo
+    }
+}
+
+MVO_OCR_EXPORT mvo_ocr_engine *mvo_ocr_open(const char *data_dir, int threads) {
+    std::unique_ptr<mvo_ocr_engine> engine;
+    try {
+        engine = std::make_unique<mvo_ocr_engine>();
+        static std::once_flag quiet;
+        std::call_once(quiet, [] { setMsgSeverity(L_SEVERITY_NONE); });
+        unsigned hardware = std::max(1u, std::thread::hardware_concurrency());
+        engine->threads = threads > 0 ? threads : static_cast<int>(std::min(6u, hardware));
+        engine->tess.resize(static_cast<size_t>(engine->threads));
+        engine->scratch.resize(static_cast<size_t>(engine->threads));
+    } catch (...) {
+        return nullptr;
+    }
+    try {
+        if (!data_dir || !*data_dir) throw std::runtime_error("dossier du paquet non indiqué");
+        engine->root = data_dir;
+        engine->read_routes();
+    } catch (const std::exception &exc) {
+        engine->routes.clear();
+        engine->routes_json = "{}";
+        set_error(engine.get(), exc.what());
+    } catch (...) {
+        engine->routes.clear();
+        engine->routes_json = "{}";
+        set_error(engine.get(), "échec interne de mvo-ocr");
+    }
+    return engine.release();
+}
+
+MVO_OCR_EXPORT const char *mvo_ocr_routes(const mvo_ocr_engine *engine) {
+    return engine ? engine->routes_json.c_str() : "{}";
+}
+
+MVO_OCR_EXPORT int mvo_ocr_recognize(mvo_ocr_engine *engine, const char *language, int count,
+                                     const uint8_t *const *lines, const int32_t *widths, int32_t height) {
+    if (!engine) return MVO_OCR_INPUT_ERROR;
+    if (engine->busy.exchange(true)) return MVO_OCR_ERROR;  // hors contrat : rien d'écrit (l'autre appel s'en sert)
+    struct Release {
+        std::atomic<bool> &flag;
+        ~Release() { flag.store(false); }
+    } release{engine->busy};
+    try {
+        return recognize_batch(engine, language, count, lines, widths, height);
+    } catch (const std::exception &exc) {
+        set_error(engine, exc.what());
+    } catch (...) {
+        set_error(engine, "échec interne de mvo-ocr");
+    }
+    return MVO_OCR_ERROR;
 }
 
 MVO_OCR_EXPORT const char *mvo_ocr_result(const mvo_ocr_engine *engine) {

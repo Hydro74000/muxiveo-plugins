@@ -45,7 +45,8 @@ jusqu'à `mvo_ocr_close`.
 
 ## Fils
 
-- Un moteur traite un appel à la fois. Muxiveo sérialise les appels d'une session.
+- Un moteur traite un appel à la fois. Muxiveo sérialise les appels d'une session. Un appel concurrent rend
+  `MVO_OCR_ERROR` sans toucher au message ni au résultat de l'appel en cours.
 - Les lignes d'un lot sont réparties sur `threads` fils internes. En automatique, 6 au plus : sur un Ryzen 9
   9950X3D2 et des lignes de 650 px, ≈ 250 Mo et ≈ 240 lignes/s.
 - Chaque fil a son propre extracteur ncnn, avec sa mémoire de travail en pool, et sa propre instance Tesseract.

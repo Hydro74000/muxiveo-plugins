@@ -176,10 +176,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          EXTRA=()
-          if [ "$RUNNER_OS" = "Linux" ]; then EXTRA=(--max-glibc 2.28); fi
-          python mvo-ocr/scripts/package.py ${{ matrix.platform }} "build/ocr/${{ matrix.library }}" data build/dist \
-            "${EXTRA[@]}"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            python mvo-ocr/scripts/package.py ${{ matrix.platform }} "build/ocr/${{ matrix.library }}" data build/dist \
+              --max-glibc 2.28
+          else
+            python mvo-ocr/scripts/package.py ${{ matrix.platform }} "build/ocr/${{ matrix.library }}" data build/dist
+          fi
 
       - name: Package (Windows)
         if: runner.os == 'Windows'

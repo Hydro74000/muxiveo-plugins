@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import locale
 import os
 import sys
 import threading
@@ -218,6 +219,21 @@ def main() -> None:
     worker.join()
     assert outcome[0] in (OK, CANCELLED), outcome
     assert engine.recognize("fra", [sample])[0] == OK
+
+    # Locale à virgule décimale (comme après setlocale de Qt) : routes lues, nombres du résultat en JSON.
+    try:
+        locale.setlocale(locale.LC_NUMERIC, "fr_FR.UTF-8")
+    except locale.Error:
+        print("[sauté] locale fr_FR.UTF-8 absente")
+    else:
+        try:
+            french = Engine(lib, data)
+            assert french.error() == "" and "fra" in json.loads(lib.mvo_ocr_routes(french.handle))
+            status, read = french.recognize("fra", [sample])
+            assert status == OK and 0 < read[0]["confidence"] <= 1
+            french.close()
+        finally:
+            locale.setlocale(locale.LC_NUMERIC, "C")
 
     # Mémoire stable sur des lots répétés (Linux).
     before = None

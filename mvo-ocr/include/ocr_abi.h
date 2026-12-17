@@ -27,7 +27,8 @@ MVO_OCR_EXPORT mvo_ocr_engine *mvo_ocr_open(const char *data_dir, int threads);
 /* Langues reconnues (clé ISO 639-2/T → modèle), JSON valide jusqu'à close. */
 MVO_OCR_EXPORT const char *mvo_ocr_routes(const mvo_ocr_engine *);
 /* count lignes (1 à MVO_OCR_MAX_BATCH) de height lignes de pixels, widths[i] colonnes (1 à MVO_OCR_MAX_WIDTH),
- * niveaux de gris 8 bits contigus, texte clair sur fond noir. Un appel à la fois par moteur. */
+ * niveaux de gris 8 bits contigus, texte clair sur fond noir. Un appel à la fois par moteur (sinon MVO_OCR_ERROR
+ * sans message). */
 MVO_OCR_EXPORT int mvo_ocr_recognize(mvo_ocr_engine *, const char *language, int count,
     const uint8_t *const *lines, const int32_t *widths, int32_t height);
 /* Résultat du dernier appel réussi : tableau JSON, valide jusqu'à l'appel suivant ou close. */

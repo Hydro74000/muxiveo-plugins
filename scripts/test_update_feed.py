@@ -14,11 +14,13 @@ class FeedTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.assets = Path(self.temp.name)
 
-    def archive(self, platform, *, name="mvo-fel", abi=1, gpu=False, suffix=""):
+    def archive(self, platform, *, name="mvo-fel", abi=1, gpu=False, suffix="", licenses=None):
         manifest = {"name": name, "version": "0.1.0", "abi": abi, "platform": platform,
                     "library": "library", "files": {"library": "0"*64},
                     "dependencies": {"ffmpeg": {"revision": "pinned"}},
                     "capabilities": {"cpu": True, "gpu": gpu}}
+        if licenses is not None:
+            manifest["licenses"] = licenses
         if gpu:
             manifest["direct_ffmpeg"] = "ffmpeg-fel"
         with zipfile.ZipFile(self.assets/f"{platform}{suffix}.zip", "w") as archive:
@@ -52,6 +54,16 @@ class FeedTests(unittest.TestCase):
         self.archive("windows-x86_64", name="mvo-rife")
         with self.assertRaisesRegex(ValueError, "manifeste différent"):
             build_entry("mvo-rife", "mvo-rife-v0.1.0", self.assets)
+
+    def test_licenses_follow_the_files_of_each_platform(self):
+        self.archive("linux-x86_64", name="mvo-ocr", licenses=["Apache-2.0", "GPL-3.0-or-later WITH GCC-exception-3.1"])
+        self.archive("windows-x86_64", name="mvo-ocr", licenses=["Apache-2.0", "ZPL-2.1"])
+        self.archive("macos-arm64", name="mvo-ocr", licenses=["Apache-2.0"])
+        entry = build_entry("mvo-ocr", "mvo-ocr-v0.1.0", self.assets)
+        self.assertNotIn("licenses", entry)
+        by_platform = {p["platform"]: p for p in entry["platforms"]}
+        self.assertEqual(by_platform["windows-x86_64"]["licenses"], ["Apache-2.0", "ZPL-2.1"])
+        self.assertEqual(by_platform["macos-arm64"]["licenses"], ["Apache-2.0"])
 
 
 if __name__ == "__main__":

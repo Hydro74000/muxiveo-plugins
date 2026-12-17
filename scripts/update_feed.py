@@ -57,7 +57,8 @@ def build_entry(name: str, tag: str, assets: Path, published: str | None = None)
         manifest = read_manifest(archive)
         if manifest.get("name") != name:
             raise ValueError(f"{archive.name} : extension {manifest.get('name')} au lieu de {name}")
-        per_platform = ("capabilities", "direct_ffmpeg") if name == "mvo-fel" else ()
+        # Licences propres aux fichiers livrés sur chaque plate-forme (runtimes GCC, winpthreads…).
+        per_platform = ("licenses", *(("capabilities", "direct_ffmpeg") if name == "mvo-fel" else ()))
         fields = {k: v for k, v in manifest.items()
                   if k not in ("files", "platform", "executable", "library", *per_platform)}
         if common is None:
