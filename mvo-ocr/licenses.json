@@ -1,0 +1,102 @@
+{
+  "components": [
+    {
+      "name": "MVO-OCR",
+      "license": "MIT",
+      "texts": [
+        "MIT-mvo-ocr.txt"
+      ],
+      "files": [
+        "libmvo_ocr.so",
+        "mvo_ocr.dll",
+        "libmvo_ocr.dylib",
+        "routes.json"
+      ]
+    },
+    {
+      "name": "ncnn",
+      "license": "BSD-3-Clause AND Zlib",
+      "texts": [
+        "ncnn.txt"
+      ],
+      "files": [
+        "libmvo_ocr.so",
+        "mvo_ocr.dll",
+        "libmvo_ocr.dylib"
+      ],
+      "source": "ncnn"
+    },
+    {
+      "name": "Tesseract",
+      "license": "Apache-2.0",
+      "texts": [
+        "Apache-2.0.txt"
+      ],
+      "files": [
+        "libmvo_ocr.so",
+        "mvo_ocr.dll",
+        "libmvo_ocr.dylib"
+      ],
+      "source": "tesseract"
+    },
+    {
+      "name": "Leptonica",
+      "license": "BSD-2-Clause",
+      "texts": [
+        "Leptonica.txt"
+      ],
+      "files": [
+        "libmvo_ocr.so",
+        "mvo_ocr.dll",
+        "libmvo_ocr.dylib"
+      ],
+      "source": "leptonica"
+    },
+    {
+      "name": "Runtimes GCC",
+      "license": "GPL-3.0-or-later WITH GCC-exception-3.1",
+      "texts": [
+        "GPL-3.0.txt",
+        "GCC-RUNTIME-EXCEPTION.txt"
+      ],
+      "files": [
+        "libmvo_ocr.so",
+        "mvo_ocr.dll"
+      ]
+    },
+    {
+      "name": "winpthreads",
+      "license": "MIT AND BSD-3-Clause",
+      "texts": [
+        "MinGW-winpthreads.txt"
+      ],
+      "files": [
+        "mvo_ocr.dll"
+      ]
+    },
+    {
+      "name": "Modèles PP-OCR",
+      "license": "Apache-2.0",
+      "texts": [
+        "Apache-2.0.txt"
+      ],
+      "files": [
+        "models/*.ncnn.param",
+        "models/*.ncnn.bin",
+        "models/*.dict.txt"
+      ],
+      "models": true
+    },
+    {
+      "name": "tessdata_best",
+      "license": "Apache-2.0",
+      "texts": [
+        "Apache-2.0.txt"
+      ],
+      "files": [
+        "tessdata/*.traineddata"
+      ],
+      "tessdata": true
+    }
+  ]
+}

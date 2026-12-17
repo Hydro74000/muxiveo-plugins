@@ -1,0 +1,182 @@
+{
+  "version": 1,
+  "models": {
+    "ppocr-v6-small": {
+      "engine": "ncnn",
+      "files": "models/ppocr-v6-small",
+      "reverse": false
+    },
+    "ppocr-v5-mobile": {
+      "engine": "ncnn",
+      "files": "models/ppocr-v5-mobile",
+      "reverse": false
+    },
+    "ppocr-v5-cyrillic": {
+      "engine": "ncnn",
+      "files": "models/ppocr-v5-cyrillic",
+      "reverse": false
+    },
+    "ppocr-v5-el": {
+      "engine": "ncnn",
+      "files": "models/ppocr-v5-el",
+      "reverse": false
+    },
+    "ppocr-v5-korean": {
+      "engine": "ncnn",
+      "files": "models/ppocr-v5-korean",
+      "reverse": false
+    },
+    "ppocr-v5-th": {
+      "engine": "ncnn",
+      "files": "models/ppocr-v5-th",
+      "reverse": false
+    },
+    "ppocr-v5-arabic": {
+      "engine": "ncnn",
+      "files": "models/ppocr-v5-arabic",
+      "reverse": true
+    },
+    "tesseract-heb": {
+      "engine": "tesseract",
+      "language": "heb"
+    },
+    "tesseract-vie": {
+      "engine": "tesseract",
+      "language": "vie"
+    },
+    "tesseract-hin": {
+      "engine": "tesseract",
+      "language": "hin"
+    },
+    "tesseract-isl": {
+      "engine": "tesseract",
+      "language": "isl"
+    },
+    "tesseract-tur": {
+      "engine": "tesseract",
+      "language": "tur"
+    },
+    "tesseract-ron": {
+      "engine": "tesseract",
+      "language": "ron"
+    }
+  },
+  "languages": {
+    "abk": "ppocr-v5-cyrillic",
+    "ady": "ppocr-v5-cyrillic",
+    "afr": "ppocr-v6-small",
+    "ara": "ppocr-v5-arabic",
+    "ava": "ppocr-v5-cyrillic",
+    "aze": "ppocr-v6-small",
+    "bak": "ppocr-v5-cyrillic",
+    "bal": "ppocr-v5-arabic",
+    "bel": "ppocr-v5-cyrillic",
+    "bos": "ppocr-v6-small",
+    "bua": "ppocr-v5-cyrillic",
+    "bul": "ppocr-v5-cyrillic",
+    "cat": "ppocr-v6-small",
+    "ces": "ppocr-v6-small",
+    "che": "ppocr-v5-cyrillic",
+    "chv": "ppocr-v5-cyrillic",
+    "cym": "ppocr-v6-small",
+    "dan": "ppocr-v6-small",
+    "dar": "ppocr-v5-cyrillic",
+    "deu": "ppocr-v6-small",
+    "ell": "ppocr-v5-el",
+    "eng": "ppocr-v6-small",
+    "est": "ppocr-v6-small",
+    "eus": "ppocr-v6-small",
+    "fas": "ppocr-v5-arabic",
+    "fil": "ppocr-v6-small",
+    "fin": "ppocr-v6-small",
+    "fra": "ppocr-v6-small",
+    "gle": "ppocr-v6-small",
+    "glg": "ppocr-v6-small",
+    "heb": "tesseract-heb",
+    "hin": "tesseract-hin",
+    "hrv": "ppocr-v6-small",
+    "hun": "ppocr-v6-small",
+    "ind": "ppocr-v6-small",
+    "inh": "ppocr-v5-cyrillic",
+    "isl": "tesseract-isl",
+    "ita": "ppocr-v6-small",
+    "jpn": "ppocr-v5-mobile",
+    "kaz": "ppocr-v5-cyrillic",
+    "kbd": "ppocr-v5-cyrillic",
+    "kir": "ppocr-v5-cyrillic",
+    "kom": "ppocr-v5-cyrillic",
+    "kor": "ppocr-v5-korean",
+    "lat": "ppocr-v6-small",
+    "lav": "ppocr-v6-small",
+    "lbe": "ppocr-v5-cyrillic",
+    "lez": "ppocr-v5-cyrillic",
+    "lit": "ppocr-v6-small",
+    "ltz": "ppocr-v6-small",
+    "mkd": "ppocr-v5-cyrillic",
+    "mlt": "ppocr-v6-small",
+    "mon": "ppocr-v5-cyrillic",
+    "mri": "ppocr-v6-small",
+    "msa": "ppocr-v6-small",
+    "nld": "ppocr-v6-small",
+    "nno": "ppocr-v6-small",
+    "nob": "ppocr-v6-small",
+    "nor": "ppocr-v6-small",
+    "oci": "ppocr-v6-small",
+    "oss": "ppocr-v5-cyrillic",
+    "pol": "ppocr-v6-small",
+    "por": "ppocr-v6-small",
+    "pus": "ppocr-v5-arabic",
+    "que": "ppocr-v6-small",
+    "roh": "ppocr-v6-small",
+    "ron": "tesseract-ron",
+    "rus": "ppocr-v5-cyrillic",
+    "sah": "ppocr-v5-cyrillic",
+    "slk": "ppocr-v6-small",
+    "slv": "ppocr-v6-small",
+    "snd": "ppocr-v5-arabic",
+    "spa": "ppocr-v6-small",
+    "sqi": "ppocr-v6-small",
+    "swa": "ppocr-v6-small",
+    "swe": "ppocr-v6-small",
+    "tab": "ppocr-v5-cyrillic",
+    "tat": "ppocr-v5-cyrillic",
+    "tgk": "ppocr-v5-cyrillic",
+    "tgl": "ppocr-v6-small",
+    "tha": "ppocr-v5-th",
+    "tur": "tesseract-tur",
+    "tyv": "ppocr-v5-cyrillic",
+    "udm": "ppocr-v5-cyrillic",
+    "uig": "ppocr-v5-arabic",
+    "ukr": "ppocr-v5-cyrillic",
+    "urd": "ppocr-v5-arabic",
+    "vie": "tesseract-vie",
+    "xal": "ppocr-v5-cyrillic",
+    "yue": "ppocr-v6-small",
+    "zho": "ppocr-v6-small"
+  },
+  "measured": [
+    "ara",
+    "deu",
+    "ell",
+    "eng",
+    "fra",
+    "heb",
+    "hin",
+    "hrv",
+    "hun",
+    "ind",
+    "isl",
+    "jpn",
+    "kor",
+    "pol",
+    "ron",
+    "rus",
+    "spa",
+    "tha",
+    "tur",
+    "ukr",
+    "vie",
+    "yue",
+    "zho"
+  ]
+}

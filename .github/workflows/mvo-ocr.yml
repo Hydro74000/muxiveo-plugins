@@ -1,0 +1,236 @@
+name: mvo-ocr
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "mvo-ocr/**"
+      - "scripts/update_feed.py"
+      - ".github/workflows/mvo-ocr.yml"
+    tags:
+      - "mvo-ocr-v*"
+  pull_request:
+    paths:
+      - "mvo-ocr/**"
+      - "scripts/update_feed.py"
+      - ".github/workflows/mvo-ocr.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mvo-ocr-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Polices OFL des tests natifs (Liberation 2.1.5), installées hors Linux.
+  LIBERATION_URL: https://github.com/liberationfonts/liberation-fonts/files/7261482/liberation-fonts-ttf-2.1.5.tar.gz
+  LIBERATION_SHA256: 7191c669bf38899f73a2094ed00f7b800553364f90e2637010a69c0e268f25d0
+
+jobs:
+  data:
+    name: Modèles convertis et licences
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^project(mvo-ocr VERSION \([0-9.]*\).*/\1/p' mvo-ocr/CMakeLists.txt)
+          if [[ "${GITHUB_REF_TYPE}" = "tag" && "${GITHUB_REF_NAME}" != "mvo-ocr-v${VERSION}" ]]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} différent de la version du CMakeLists (${VERSION})"
+            exit 1
+          fi
+      - name: Notices des sources
+        run: python mvo-ocr/scripts/check_notices.py --sources
+      - uses: actions/cache@v4
+        with:
+          path: cache
+          key: mvo-ocr-models-${{ hashFiles('mvo-ocr/dependencies.json') }}
+      - name: Conversion pnnx vérifiée (dependencies.json)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLS=$(python -c 'import json; t=json.load(open("mvo-ocr/dependencies.json"))["tools"]; print(t["pnnx"], t["pyyaml"])')
+          read -r PNNX PYYAML <<< "$TOOLS"
+          python -m pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --quiet "pnnx==${PNNX}" "pyyaml==${PYYAML}"
+          python mvo-ocr/scripts/fetch_models.py data --cache cache
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mvo-ocr-data
+          path: data
+          if-no-files-found: error
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: data
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux-x86_64
+            library: libmvo_ocr.so
+          - os: windows-2022
+            platform: windows-x86_64
+            library: mvo_ocr.dll
+          - os: macos-15
+            platform: macos-arm64
+            library: libmvo_ocr.dylib
+    runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mvo-ocr-data
+          path: data
+
+      - name: Build (Linux, manylinux_2_28)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/src" -w /src quay.io/pypa/manylinux_2_28_x86_64 bash -euo pipefail -c '
+            export PATH=/opt/python/cp312-cp312/bin:$PATH
+            python -m pip install --quiet cmake ninja
+            python mvo-ocr/scripts/build_deps.py build --jobs "$(nproc)"
+            cmake -S mvo-ocr -B build/ocr -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/src/build/prefix \
+              -DBUILD_TESTING=OFF
+            cmake --build build/ocr --parallel "$(nproc)"'
+          sudo chown -R "$(id -u):$(id -g)" build
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-liberation fonts-noto-core fonts-noto-cjk
+
+      - uses: msys2/setup-msys2@v2
+        if: runner.os == 'Windows'
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-python-pillow
+
+      - name: Build (Windows, MinGW UCRT64)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          python mvo-ocr/scripts/build_deps.py build --jobs "$(nproc)"
+          cmake -S mvo-ocr -B build/ocr -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/build/prefix" \
+            -DBUILD_TESTING=OFF
+          cmake --build build/ocr --parallel "$(nproc)"
+
+      - uses: actions/setup-python@v5
+        if: runner.os != 'Windows'
+        with:
+          python-version: "3.12"
+
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          brew install ninja
+          python mvo-ocr/scripts/build_deps.py build --jobs "$(sysctl -n hw.ncpu)"
+          cmake -S mvo-ocr -B build/ocr -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/build/prefix" \
+            -DBUILD_TESTING=OFF
+          cmake --build build/ocr --parallel
+
+      - name: Polices OFL (Windows, macOS)
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/fonts"
+          curl -fsSL "$LIBERATION_URL" -o "$RUNNER_TEMP/liberation.tgz"
+          echo "$LIBERATION_SHA256  $RUNNER_TEMP/liberation.tgz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/liberation.tgz" -C "$RUNNER_TEMP/fonts"
+
+      - name: Tests natifs (Linux, macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          MVO_OCR_REQUIRE_FONTS: ${{ runner.os == 'Linux' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet pillow
+          export MVO_OCR_FONTS="$RUNNER_TEMP/fonts"
+          python mvo-ocr/tests/test_engine.py "build/ocr/${{ matrix.library }}" data
+
+      - name: Tests natifs (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          export MVO_OCR_FONTS="$(cygpath -m "$RUNNER_TEMP/fonts")"
+          python mvo-ocr/tests/test_engine.py "build/ocr/${{ matrix.library }}" data
+
+      - name: Package (Linux, macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXTRA=()
+          if [ "$RUNNER_OS" = "Linux" ]; then EXTRA=(--max-glibc 2.28); fi
+          python mvo-ocr/scripts/package.py ${{ matrix.platform }} "build/ocr/${{ matrix.library }}" data build/dist \
+            "${EXTRA[@]}"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: python mvo-ocr/scripts/package.py ${{ matrix.platform }} "build/ocr/${{ matrix.library }}" data build/dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mvo-ocr-${{ matrix.platform }}
+          path: |
+            build/dist/*.tar.gz
+            build/dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/mvo-ocr-v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          pattern: mvo-ocr-*-*
+          merge-multiple: true
+      - name: Publier
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ls -la assets
+          (cd assets && sha256sum -- * > SHA256SUMS)
+          gh release create "$TAG" assets/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "mvo-ocr ${TAG#mvo-ocr-v} — Reconnaissance des sous-titres image pour Muxiveo" \
+            --notes-file mvo-ocr/README.md \
+            --latest=false
+      - name: Flux des extensions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if ! gh release view extensions-feed --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create extensions-feed --repo "$GITHUB_REPOSITORY" --prerelease --latest=false \
+              --title "Flux des extensions" --notes "Versions publiées de chaque extension, lues par Muxiveo."
+          fi
+          mkdir -p feed
+          gh release download extensions-feed --repo "$GITHUB_REPOSITORY" -p mvo-ocr.json -D feed || true
+          python3 scripts/update_feed.py --name mvo-ocr --tag "$TAG" --assets assets --feed feed/mvo-ocr.json \
+            --out feed/mvo-ocr.json
+          gh release upload extensions-feed feed/mvo-ocr.json --repo "$GITHUB_REPOSITORY" --clobber

@@ -1,0 +1,128 @@
+{
+  "sources": {
+    "ncnn": {
+      "revision": "7e36d25cb153092ba87a60530455c7376fedf452",
+      "tag": "20261020",
+      "url": "https://codeload.github.com/Tencent/ncnn/tar.gz/7e36d25cb153092ba87a60530455c7376fedf452",
+      "sha256": "5197a2ea772c97e8bc74547fe37f833d494476603a30bd5216371ea0c1751ba1",
+      "license": "BSD-3-Clause"
+    },
+    "leptonica": {
+      "revision": "13275a278eb55b5746e33f95fbf5a2c8f604b3ab",
+      "tag": "1.87.0",
+      "url": "https://codeload.github.com/DanBloomberg/leptonica/tar.gz/13275a278eb55b5746e33f95fbf5a2c8f604b3ab",
+      "sha256": "e72242133adf678e8584081a506ca3a665c8f6f6de8c3fe7b47d1d5fcf9a4ce4",
+      "license": "BSD-2-Clause"
+    },
+    "tesseract": {
+      "revision": "4292f6890aa86ef64eba32090358f40f69dd6d28",
+      "tag": "5.5.5",
+      "url": "https://codeload.github.com/tesseract-ocr/tesseract/tar.gz/4292f6890aa86ef64eba32090358f40f69dd6d28",
+      "sha256": "39c4bf5a786227d60177b5d347621ca8ba9939adcfa748346bbcc87239fbb22a",
+      "license": "Apache-2.0"
+    }
+  },
+  "models": {
+    "ppocr-v6-small": {
+      "repository": "PaddlePaddle/PP-OCRv6_small_rec_onnx",
+      "revision": "b8f84f0b80c529de40b4fbb3544b84fa7233a513",
+      "onnx_sha256": "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634",
+      "yml_sha256": "ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1",
+      "license": "Apache-2.0",
+      "converted_sha256": {
+        "ncnn.param": "70526085ef82c9998bb9f3367423c5aaf61fbf8f5cb834f3653399056a0bee38",
+        "ncnn.bin": "27129e0c68a8f70d381afecd5e2a1b5be39fa401bf64be3148d98e7786a0a66e",
+        "dict.txt": "d051391881962ec266c4b4ee7b6a493fa2aeabaa2cd9ee369148cf3f6980af99"
+      }
+    },
+    "ppocr-v5-mobile": {
+      "repository": "PaddlePaddle/PP-OCRv5_mobile_rec_onnx",
+      "revision": "ed152b8b495f84de93cda5709d768548a9127622",
+      "onnx_sha256": "da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092",
+      "yml_sha256": "5dfeb2777f6d0db8177d8128a8acfcf6e6276dc4ac73ea3bf0dc06d6a5e85d8e",
+      "license": "Apache-2.0",
+      "converted_sha256": {
+        "ncnn.param": "86f8c19a9b2ecf83143b0fdf0060ce07e092260ed5615fc5bb552900c3a5df91",
+        "ncnn.bin": "00f47fd50354e882005a56e8ae5307fbcde76ccd2fcfc3bd45eba53cfd40bce4",
+        "dict.txt": "e5f8ca61ba03d3a247d06b013119982fa6de2bd48a846018b67bca57ffc56de1"
+      }
+    },
+    "ppocr-v5-cyrillic": {
+      "repository": "PaddlePaddle/cyrillic_PP-OCRv5_mobile_rec_onnx",
+      "revision": "2cef88145434beb8afa9dd82d77d799eb1ad7b29",
+      "onnx_sha256": "5371ee1ddaa7983cc62d0818d99e982b6804638c85e4f960d59a574094e172e5",
+      "yml_sha256": "5c76cc91fa98410178a09f498db10050d0ec1634a660053d3005ab7be581f501",
+      "license": "Apache-2.0",
+      "converted_sha256": {
+        "ncnn.param": "d6fefa7a44a319f2a29c19f97914af952277c7684f0b522ac9d80e381b19780d",
+        "ncnn.bin": "c3b66e45baaf86bdec37c478d6ccadb54dfb2d5ee37d3389dbae70741f1de51c",
+        "dict.txt": "5fc393a91808ca21ba2e34596b40cbf51563fc2d76195d2d70c7053af496843f"
+      }
+    },
+    "ppocr-v5-el": {
+      "repository": "PaddlePaddle/el_PP-OCRv5_mobile_rec_onnx",
+      "revision": "8152b89d2ee0e1d4c92decab75fe75e5e3d836b6",
+      "onnx_sha256": "2acf17fcaea2bc81b878e311e6263b8885f48bb03796f75f9f30ed3242bbaa6d",
+      "yml_sha256": "17d85b2fe2d2f24cd4ab07bcbc33e0c126859b956ced36e281dc65e2d0c1f0bf",
+      "license": "Apache-2.0",
+      "converted_sha256": {
+        "ncnn.param": "76c812799202e09210a97873df75c62834fc5f5dc5d663bcbc2b5971c323aea2",
+        "ncnn.bin": "3fb3585a682f5e12d7f31845982861bb5905ff1a6af4a5aac2eae97f79e04717",
+        "dict.txt": "e1b4d3316673fee504b971fd3887a0a97541f628c048c02e89099428d1f4ade1"
+      }
+    },
+    "ppocr-v5-korean": {
+      "repository": "PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx",
+      "revision": "5c6f574b8e2230adf4287b33e736d71b9fabd28e",
+      "onnx_sha256": "92f0b7785e64fc9090106a241cf4c1eb97472824558272751b88a2a4476d3a08",
+      "yml_sha256": "f757fa1c40e99edcf27e9cce879b93eb2a51fa46f5ef39095689b8c37dd75998",
+      "license": "Apache-2.0",
+      "converted_sha256": {
+        "ncnn.param": "a95a5bb3adf3984d2b2ed83797ac195e4e74b91f15391c15bc1e39bff3f6b4d5",
+        "ncnn.bin": "a95e2121706c841ae636431a674cfc51cd7173c55b88279835882569930c92f9",
+        "dict.txt": "bced5f0a26181e5b728e7468d4ff17459824bab39798a952932edacf9ef6533a"
+      }
+    },
+    "ppocr-v5-th": {
+      "repository": "PaddlePaddle/th_PP-OCRv5_mobile_rec_onnx",
+      "revision": "1d4adbbafb1034a2fd6618498575b81ea7b69f69",
+      "onnx_sha256": "27618be66018f8598ac0a526a593f9f1cebf794e7eded93428e8fb016e537f5f",
+      "yml_sha256": "f6ba7fefc38ca1ff398ddafa75d67d16e0b3757c4e6c833adffee98a981766c9",
+      "license": "Apache-2.0",
+      "converted_sha256": {
+        "ncnn.param": "1bcba951839d4dc23c545e08e7bec6cd7e395a0847cc4adc3ef5db08b2281ea3",
+        "ncnn.bin": "a51d3079e1bd021e843e37158caa208f7faf8b03e5fd96a548d00589ef1a77db",
+        "dict.txt": "ff39ea2785d67dcf5f821e7696ce528f3788fb80615a7bfff11415090b85172c"
+      }
+    },
+    "ppocr-v5-arabic": {
+      "repository": "PaddlePaddle/arabic_PP-OCRv5_mobile_rec_onnx",
+      "revision": "14aaedcd75825982689ecf5cd64ab33ee083215a",
+      "onnx_sha256": "799113ebf267fbe742deb99eb36e8d42c9ddc5291ceacf92add41b4d52a59110",
+      "yml_sha256": "21368419e6c016c31db55d316d59e11c128e1913e6e6fe10287084710043d3a6",
+      "license": "Apache-2.0",
+      "converted_sha256": {
+        "ncnn.param": "63e4c617b974aa5e691b389dcf38e95f8b1103ffdab76ea10b634ffc0749c0da",
+        "ncnn.bin": "f99501f0d6b78b6727e94c1e6b27e8c4d0f8f737a5c7bf95ae25cc9cd4fcf755",
+        "dict.txt": "2a215ea5877f01b1f8c8803783cda73707222c39a84d4a6cfee9ef502c48248e"
+      }
+    }
+  },
+  "tessdata": {
+    "repository": "tesseract-ocr/tessdata_best",
+    "revision": "e12c65a915945e4c28e237a9b52bc4a8f39a0cec",
+    "license": "Apache-2.0",
+    "files": {
+      "heb": "dbaa827aea6bc21215638447f17783a1004987c2d0bf5573d111fee397abdae5",
+      "vie": "b6b49293d95d0b6dbd8780174627e82c75be957b6f4ed9862155540d6b00bb45",
+      "hin": "bd2e65a2184af08a167b0be2439e91fa5edbc4394399ca2f692b843ae26e78d6",
+      "isl": "b4bf195ce73fa9098ccdf7b8b25ffb7cfb1395346bb3fa1355c40d4bc9e6792a",
+      "tur": "e0c3338dc17503dc7d335a507c9ae01b2b46cfd07561171e1e1ac55d85e8e438",
+      "ron": "93588d7e59a28fad7920db07767345438ee5eeefa3c5f20541dfb9ad083a6d2e"
+    }
+  },
+  "tools": {
+    "pnnx": "20261020",
+    "pyyaml": "6.0.4"
+  }
+}
