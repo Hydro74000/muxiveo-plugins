@@ -171,11 +171,12 @@ def main() -> None:
 
     # Texte rendu, langue par langue (ncnn et Tesseract dans le même processus).
     rendered: dict[str, bytes] = {}
-    raqm = features.check("raqm")
+    # raqm sans FriBiDi (bibliothèque chargée à l'exécution) dessine l'hébreu dans l'ordre logique, à l'envers.
+    raqm = bool(features.check("raqm") and features.check_feature("fribidi"))
     for language, fonts, text, tolerance in CASES:
         if language in COMPLEX and not raqm:
-            assert not require_fonts, "Pillow sans raqm : rendu des écritures complexes impossible"
-            print(f"[sauté] {language} : Pillow sans raqm")
+            assert not require_fonts, "Pillow sans raqm ni FriBiDi : rendu des écritures complexes impossible"
+            print(f"[sauté] {language} : Pillow sans raqm ni FriBiDi")
             continue
         font = find_font(fonts)
         if font is None:
