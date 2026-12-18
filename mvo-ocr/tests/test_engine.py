@@ -132,6 +132,7 @@ def rss_mb() -> float | None:
 
 
 def main() -> None:
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")  # type: ignore[attr-defined]  # console cp1252
     lib = load(sys.argv[1])
     data = Path(sys.argv[2])
     require_fonts = os.environ.get("MVO_OCR_REQUIRE_FONTS") == "1"
