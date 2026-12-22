@@ -25,6 +25,7 @@ layout (push_constant) uniform parameter
     int out_cstep;
     int flow_pixel;     // écart entre deux pixels du flux
     int flow_component; // écart entre deux composantes d'un pixel
+    int mask_start;     // premier élément du masque
 } p;
 
 float flow_at(int pixel, int component)
@@ -107,7 +108,7 @@ void main()
         }
     }
 
-    const float m = 1.f / (1.f + exp(-float(buffer_ld1(mask_data, at))));
+    const float m = 1.f / (1.f + exp(-float(buffer_ld1(mask_data, p.mask_start + at))));
     const vec3 v = clamp(side0 * m + side1 * (1.f - m), lowest, highest);
     buffer_st1(top_data, at, afp(v.x));
     buffer_st1(top_data, p.out_cstep + at, afp(v.y));

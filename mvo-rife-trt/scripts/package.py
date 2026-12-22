@@ -52,6 +52,13 @@ def main() -> None:
         raise SystemExit("aucun modèle ONNX")
     for model in models:
         shutil.copy2(model, dest / "models" / model.name)
+    # Modèles à fin séparée : dossier à part, qu'un moteur antérieur à 1.16.0 n'ouvre pas (sortie à cinq canaux).
+    flow_models = sorted((models_dir / "flow").glob("*.onnx"))
+    if not flow_models:
+        raise SystemExit("aucun modèle ONNX à fin séparée (dossier flow)")
+    (dest / "models-flow").mkdir()
+    for model in flow_models:
+        shutil.copy2(model, dest / "models-flow" / model.name)
     for lic in sorted((HERE / "LICENSES").glob("*.txt")):
         shutil.copy2(lic, dest / "LICENSES" / lic.name)
     shutil.copy2(HERE.parent / "LICENSE", dest / "LICENSES" / "MIT-mvo-rife-trt.txt")
@@ -68,6 +75,7 @@ def main() -> None:
         "cuda": sdk["cuda"],
         "library": plugin_lib.name,
         "models": [m.stem for m in models],
+        "flow_models": [m.stem for m in flow_models],
         "files": files,
     }
     (dest / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

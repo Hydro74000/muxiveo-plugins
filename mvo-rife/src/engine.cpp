@@ -1357,6 +1357,15 @@ bool RifeEngine::record_network(ncnn::Net& net, ncnn::VkCompute& cmd, const ncnn
     return true;
 }
 
+// Couche mvo.WarpBlend du réseau chargé (modèles à fin séparée), nulle sinon.
+static const ncnn::Layer* final_blend(const ncnn::Net& net)
+{
+    for (const ncnn::Layer* layer : net.layers())
+        if (layer->type == "mvo.WarpBlend")
+            return layer;
+    return nullptr;
+}
+
 bool RifeEngine::infer_rife(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const ncnn::VkMat& in1, float t,
                             ncnn::VkMat& out, std::string& error, bool large, uint64_t a_id, uint64_t b_id, int flip)
 {
@@ -1412,9 +1421,26 @@ bool RifeEngine::infer_rife(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const 
         cached.flip = flip;
         std::string trt_error;
         // identités des images (caractéristiques réutilisées par le plugin) ; variantes en miroir : contenu transformé
-        if (backend->infer(t, trt_error, reverse, flip == 0 ? a_id : 0, flip == 0 ? b_id : 0))
+        const ncnn::Layer* ending = backend->flow_output() ? final_blend(large ? flownet_lm : flownet) : nullptr;
+        if (backend->flow_output() && !ending)
+            trt_error = "fin de réseau absente du modèle";
+        else if (backend->infer(t, trt_error, reverse, flip == 0 ? a_id : 0, flip == 0 ? b_id : 0))
         {
             out = backend->output();
+            if (ending)
+            {
+                // même couche et mêmes images que l'inférence Vulkan : seuls le flux et le masque viennent de TensorRT
+                ncnn::Option o = opt;
+                o.blob_vkallocator = o.workspace_vkallocator = blob_vkallocator;
+                o.staging_vkallocator = staging_vkallocator;
+                std::vector<ncnn::VkMat> tops(1);
+                if (ending->forward({in0, in1, backend->output()}, tops, cmd, o) != 0)
+                {
+                    error = "échec de la fin de réseau (TensorRT)";
+                    return false;
+                }
+                out = tops[0];
+            }
             if (trace.trt++ == 0)
                 trace.first_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
             return true;
@@ -1962,7 +1988,7 @@ bool RifeEngine::interpolate_selector(const GpuFrame& a, const GpuFrame& b, floa
     ncnn::VkCompute cmd(vkdev);
     if (tta <= 1 && !infer_rife(cmd, a.rgb, b.rgb, t, r1, error, false, a.id, b.id))
         return false;
-    if (trt && ultra)
+    if (trt && !trt->flow_output() && ultra)
     {
         // sortie TensorRT : tampon unique de l'instance, écrasé par l'inférence inversée
         ncnn::VkMat own;

@@ -34,6 +34,8 @@ public:
     // Tampons partagés (fp16, planaires contigus, 3 canaux) : entrées à remplir, sortie lue après infer().
     const ncnn::VkMat& input(int index) const { return slots[index].mat; }
     const ncnn::VkMat& output() const { return slots[2].mat; }
+    // Sortie à cinq canaux (flux et masque) : la fin du réseau reste à calculer en Vulkan.
+    bool flow_output() const { return slots[2].mat.c == 5; }
     // Inférence synchrone (Vulkan doit avoir terminé d'écrire les entrées).
     // id0, id1 : identités des images (0 : inconnue), transmises au plugin pour réutiliser leurs caractéristiques
     bool infer(float t, std::string& error, bool reverse_inputs = false, uint64_t id0 = 0, uint64_t id1 = 0);

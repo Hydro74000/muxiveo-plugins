@@ -128,6 +128,16 @@ def test_source_peaks_survive_but_kernel_overshoot_does_not(tmp_path, device):
 
 
 @pytest.mark.parametrize('device,precision', [('cpu', 'fp32'), ('vulkan', 'fp32'), ('vulkan', 'fp16')])
+def test_flow_and_mask_in_one_tensor_give_the_same_image(tmp_path, device, precision):
+    """Forme rendue par TensorRT : cinq canaux planaires, flux puis masque."""
+    tensors = scene('fin', 37, 23)
+    joined = {k: tensors[k] for k in ('in0', 'in1')} | {'flowmask': np.concatenate([tensors['flow'], tensors['mask']])}
+    graph = ('7767517\n4 4\nInput a 0 1 in0\nInput b 0 1 in1\nInput f 0 1 flowmask\n'
+             'mvo.WarpBlend blend 3 1 in0 in1 flowmask out0 0=1\n')
+    assert np.array_equal(run(tmp_path, graph, joined, device, precision), run(tmp_path, BICUBIC, tensors, device, precision))
+
+
+@pytest.mark.parametrize('device,precision', [('cpu', 'fp32'), ('vulkan', 'fp32'), ('vulkan', 'fp16')])
 def test_network_input_is_bounded(tmp_path, device, precision):
     tensors = {'in0': scene('hors-plage', 37, 23)['in0']}
     out = run(tmp_path, '7767517\n2 2\nInput a 0 1 in0\nmvo.Clamp c 1 1 in0 out0\n', tensors, device, precision)

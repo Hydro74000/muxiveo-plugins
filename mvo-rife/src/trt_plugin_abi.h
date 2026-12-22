@@ -11,6 +11,10 @@
  * - infer() est synchrone : les écritures dans `out` sont terminées à son retour ;
  * - les chaînes sont en UTF-8 ; les fonctions ne lèvent pas d'exception.
  *
+ * Modèles à fin séparée (muxiveo-rife 1.16.0, extension 1.4.0) : les graphes du dossier « models-flow » de l'extension
+ * rendent out = [1, 5, height, width] : flux (4 canaux, pixels) puis logits du masque ; muxiveo-rife calcule la fin
+ * (mvo.WarpBlend). Mêmes fonctions : un moteur plus ancien ne cherche que dans « models » et reste en Vulkan.
+ *
  * Interface 2 (muxiveo-rife 1.12.0, Restauration) : mvo_trt_get_api(2) rend une MvoTrtApi2, qui commence par les
  * champs de l'interface 1 et ajoute des sessions de graphe génériques (entrées in0 … in{n − 1} [1, C, H, W], sortie
  * out0 [1, C', H, W], fp16, NCHW contigus, dimensions fixées à la création). Un plugin à l'interface 2 répond aussi à
@@ -53,6 +57,9 @@ typedef struct MvoTrtCreateParams
     int height;
     mvo_trt_log_fn log;     /* peut être nul */
     void* log_user;
+    /* Ajouté en muxiveo-rife 1.16.0 (même ABI : présent si struct_size le couvre). Canaux du tampon `out` fourni à
+     * infer() : la session est refusée si le modèle en écrit un autre nombre (0 ou absent : 3). */
+    int out_channels;
 } MvoTrtCreateParams;
 
 typedef struct MvoTrtInferParams

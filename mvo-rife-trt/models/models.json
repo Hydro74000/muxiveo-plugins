@@ -12,6 +12,11 @@
       "url": "https://github.com/Hydro74000/muxiveo-plugins/releases/download/mvo-rife-models-v1.0.0/rife-v4.15-mvo1.pkl",
       "sha256": "1de78fedd13737cd9454bc5cba0e7db9cd35d5f3694690db962cbc3c7b103fcb"
     },
+    "rife-v4.15-mvo2": {
+      "url": "https://github.com/Hydro74000/muxiveo-plugins/releases/download/mvo-rife-models-v1.1.0/rife-v4.15-mvo2.pkl",
+      "sha256": "574101dc6f7cb2c513d2408ef84336977e0e75feba0fbb4b70e8c8792ea9ee37",
+      "output": "flow"
+    },
     "rife-v4.15-lite": {
       "url": "https://github.com/HolyWu/vs-rife/releases/download/model/flownet_v4.15.lite.pkl",
       "sha256": "54fe3fb51efb880f64ffe2048a88220ad2b0b3d03f7cb800742e90821dcfb24f"

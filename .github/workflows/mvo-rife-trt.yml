@@ -51,7 +51,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: mvo-rife-trt-models
-          path: ${{ runner.temp }}/onnx/*.onnx
+          path: ${{ runner.temp }}/onnx/**/*.onnx
           if-no-files-found: error
 
   build-linux:

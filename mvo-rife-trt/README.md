@@ -8,6 +8,13 @@ le traitement est plus rapide.
 Muxiveo propose ce plugin uniquement sur les machines compatibles et l'installe, le met à jour et le supprime
 lui-même (page Extensions). Sans lui, ou au moindre problème, le traitement continue en Vulkan.
 
+## Nouveautés 1.4.0
+
+- Modèle `rife-v4.15-mvo2`, dans `models-flow/` : le réseau rend le flux et le masque, muxiveo-rife (1.16.0 ou plus
+  récent) calcule les déformations finales bicubiques et le mélange avec la même couche qu'en Vulkan.
+- Session refusée si le nombre de canaux produits diffère de celui du tampon annoncé par muxiveo-rife.
+- Un moteur plus ancien ne lit que `models/` : ses modèles sont inchangés, mvo2 lui est inconnu.
+
 ## Nouveautés 1.3.0
 
 - Débruitage MVO-R2 de Muxiveo par TensorRT (graphes `r2_flow` et `r2_body` livrés avec muxiveo-rife), avec
@@ -44,6 +51,7 @@ secondes) ; les utilisations suivantes démarrent immédiatement.
 | `libmvo_rife_trt.so` / `mvo_rife_trt.dll` | plugin (code de ce dépôt, MIT) |
 | `libtensorrt_rtx.so.1`, `libtensorrt_onnxparser_rtx.so.1` / `tensorrt_rtx_1_6.dll`, `tensorrt_onnxparser_rtx_1_6.dll` | NVIDIA TensorRT for RTX (licence NVIDIA) |
 | `models/*.onnx` | modèles RIFE exportés des poids officiels (Practical-RIFE, MIT) ; v4.15 : aussi encodeur et corps séparés |
+| `models-flow/*.onnx` | modèles à fin séparée (flux et masque), pour muxiveo-rife 1.16.0 ou plus récent |
 | `LICENSES/` | licences et mentions des composants |
 | `manifest.json` | version, interface, empreintes SHA-256 de chaque fichier |
 

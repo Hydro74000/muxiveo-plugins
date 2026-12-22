@@ -366,17 +366,26 @@ bool TrtBackend::open(const std::string& model, int width, int height, const fs:
         reason = "plugin non chargé";
         return false;
     }
-    const fs::path model_path = plugin_dir / "models" / (model + ".onnx");
     std::error_code ec;
+    fs::path model_path = plugin_dir / "models" / (model + ".onnx");
+    int out_channels = 3;
+    if (!fs::is_regular_file(model_path, ec))
+    {
+        // modèle à fin séparée : flux et masque seulement
+        model_path = plugin_dir / "models-flow" / (model + ".onnx");
+        out_channels = 5;
+    }
     if (!fs::is_regular_file(model_path, ec))
     {
         reason = "modèle " + model + " non fourni par le plugin";
         return false;
     }
-    const size_t bytes = (size_t)width * height * 3 * 2;
-    for (Slot& slot : slots)
-        if (!create_slot(slot, bytes, width, height, 3, reason))
+    for (int i = 0; i < 3; i++)
+    {
+        const int channels = i == 2 ? out_channels : 3;
+        if (!create_slot(slots[i], (size_t)width * height * channels * 2, width, height, channels, reason))
             return false;
+    }
 
     const std::string model_utf8 = model_path.u8string();
     const std::string cache_utf8 = cache_dir.u8string();
@@ -388,6 +397,7 @@ bool TrtBackend::open(const std::string& model, int width, int height, const fs:
     params.cache_dir = cache_utf8.c_str();
     params.width = width;
     params.height = height;
+    params.out_channels = out_channels;
     params.log = log_quiet ? nullptr : log_to_stderr;
     char err[512] = {0};
     const CudaDriver& cuda = CudaDriver::get();

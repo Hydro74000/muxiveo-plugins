@@ -1,5 +1,6 @@
 // mvo.WarpBlend : out = W(in0, flux[0:2]) · σ(m) + W(in1, flux[2:4]) · (1 − σ(m)).
-// Entrées : image 0, image 1, flux (4 canaux), logits du masque (1 canal).
+// Entrées : image 0, image 1, flux (4 canaux), logits du masque (1 canal) ; ou image 0, image 1 et un tenseur planaire
+// de cinq canaux (flux puis masque), forme rendue par l'inférence TensorRT.
 // Bicubique : sémantique de grid_sample(bicubic, border, align_corners=True), celle de l'apprentissage.
 // Sortie bornée à [0, 1], élargi aux quatre échantillons centraux des deux images : un sur-blanc ou une couleur hors
 // gamut de la source reste sur l'image interpolée, un dépassement du noyau jamais.
@@ -84,6 +85,7 @@ public:
     int forward(const std::vector<ncnn::Mat>& in, std::vector<ncnn::Mat>& out, const ncnn::Option& opt) const override
     {
         if (!valid(in)) return -1;
+        const ncnn::Mat mask = in.size() == 3 ? in[2].channel(4) : in[3].channel(0);
         const int w = in[0].w, h = in[0].h;
         out[0].create(w, h, 3, (size_t)4u, opt.blob_allocator);
         if (out[0].empty()) return -100;
@@ -117,7 +119,7 @@ public:
                             side[s][c] += wy[j] * line;
                         }
                 }
-                const float m = 1.f / (1.f + std::exp(-in[3].row(y)[x]));
+                const float m = 1.f / (1.f + std::exp(-mask.row(y)[x]));
                 for (int c = 0; c < 3; c++)
                     out[0].channel(c).row(y)[x] = bounded(side[0][c] * m + side[1][c] * (1.f - m), low[c], high[c]);
             }
@@ -128,16 +130,18 @@ public:
     int forward(const std::vector<ncnn::VkMat>& in, std::vector<ncnn::VkMat>& out, ncnn::VkCompute& cmd,
                 const ncnn::Option& opt) const override
     {
+        const bool joined = in.size() == 3;
         if (!pipeline || !valid(in)) return -1;
         const ncnn::VkMat& flow = in[2];
+        const ncnn::VkMat& mask = joined ? in[2] : in[3];
         const size_t scalar = in[0].elemsize;
         // Images de même pas ; flux et masque au même type que les images, le flux compacté ou non.
-        if (in[0].elempack != 1 || in[1].elempack != 1 || in[3].elempack != 1 || in[1].elemsize != scalar
-            || in[3].elemsize != scalar || in[1].cstep != in[0].cstep || flow.elemsize != scalar * flow.elempack
+        if (in[0].elempack != 1 || in[1].elempack != 1 || mask.elempack != 1 || in[1].elemsize != scalar
+            || mask.elemsize != scalar || in[1].cstep != in[0].cstep || flow.elemsize != scalar * flow.elempack
             || (flow.elempack != 1 && flow.elempack != 4)) return -1;
         out[0].create(in[0].w, in[0].h, 3, scalar, 1, opt.blob_vkallocator);
         if (out[0].empty()) return -100;
-        std::vector<ncnn::vk_constant_type> constants(6);
+        std::vector<ncnn::vk_constant_type> constants(7);
         constants[0].i = in[0].w;
         constants[1].i = in[0].h;
         constants[2].i = (int)in[0].cstep;
@@ -145,11 +149,12 @@ public:
         // Écart entre pixels voisins, puis entre composantes d'un même pixel du flux.
         constants[4].i = flow.elempack;
         constants[5].i = flow.elempack == 4 ? 1 : (int)flow.cstep;
+        constants[6].i = joined ? 4 * (int)flow.cstep : 0;
         ncnn::VkMat dispatch;
         dispatch.w = in[0].w;
         dispatch.h = in[0].h;
         dispatch.c = 1;
-        cmd.record_pipeline(pipeline, {in[0], in[1], flow, in[3], out[0]}, constants, dispatch);
+        cmd.record_pipeline(pipeline, {in[0], in[1], flow, mask, out[0]}, constants, dispatch);
         return 0;
     }
 
@@ -157,9 +162,9 @@ private:
     template<typename M>
     static bool valid(const std::vector<M>& in)
     {
-        if (in.size() != 4) return false;
-        const int channels[4] = {3, 3, 4, 1};
-        for (int i = 0; i < 4; i++)
+        if (in.size() != 3 && in.size() != 4) return false;
+        const int channels[4] = {3, 3, in.size() == 3 ? 5 : 4, 1};
+        for (size_t i = 0; i < in.size(); i++)
         {
             // Un masque à un seul canal peut arriver en deux dimensions.
             const bool flat = i == 3 && in[i].dims == 2;

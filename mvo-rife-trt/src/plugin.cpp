@@ -695,7 +695,7 @@ CUdeviceptr image_features(MvoTrtSession& s, uint64_t id, CUdeviceptr in, int sc
 
 MvoTrtSession* create(const MvoTrtCreateParams* p, char* error, size_t error_size)
 {
-    if (!p || p->struct_size < sizeof(MvoTrtCreateParams) || !p->model_path || !p->cache_dir || p->width < kMinSide
+    if (!p || p->struct_size < offsetof(MvoTrtCreateParams, out_channels) || !p->model_path || !p->cache_dir || p->width < kMinSide
         || p->height < kMinSide || p->width > kMaxSide || p->height > kMaxSide)
     {
         set_error(error, error_size, "paramètres de session invalides");
@@ -765,6 +765,15 @@ MvoTrtSession* create(const MvoTrtCreateParams* p, char* error, size_t error_siz
         if (!s->features && !prepare_net(*s, s->full, s->model_path, err))
         {
             set_error(error, error_size, err);
+            return nullptr;
+        }
+        // Le tampon de sortie appartient à l'appelant : jamais un graphe qui écrirait au-delà.
+        const int expected = p->struct_size >= sizeof(MvoTrtCreateParams) && p->out_channels > 0 ? p->out_channels : 3;
+        const int produced = static_cast<int>((s->features ? s->body : s->full).engine->getTensorShape("out0").d[1]);
+        if (produced != expected)
+        {
+            set_error(error, error_size, "sortie du modèle : " + std::to_string(produced) + " canaux au lieu de "
+                                             + std::to_string(expected));
             return nullptr;
         }
         if (c.cuMemAlloc(&s->timestep, static_cast<size_t>(s->width) * s->height * 2) != 0)

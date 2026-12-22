@@ -8,6 +8,9 @@ Familles v4.15 (encodeur de caractéristiques) : aussi « <modèle>-head.onnx »
 et « <modèle>[-uhd]-body.onnx » (in0, in1, f0, f1, in2 → out0), pour que le plugin calcule l'encodeur une seule fois
 par image ; leur composition est vérifiée identique au modèle complet à l'export.
 
+Modèles à fin séparée (« output: flow » dans models.json, ex. rife-v4.15-mvo2), dans <dossier de sortie>/flow : out0 a
+cinq canaux, flux (4, pixels) puis logits du masque ; muxiveo-rife calcule les deux déformations finales et le mélange.
+
 Usage : python export_onnx.py <dossier des poids> <dossier de sortie>
 Les poids (models.json) sont vérifiés par SHA-256 avant usage.
 """
@@ -96,6 +99,7 @@ class Net415(nn.Module):
         self.block3 = IFBlock(8 + 4 + f, c[3])
         self.encode = Head(16, 4) if lite else Head()
         self.scales = scales
+        self.flow_only = False                     # fin séparée : flux et logits du masque, sans image
 
     def forward(self, in0, in1, in2):
         img0, img1, t = in0.clamp(0.0, 1.0), in1.clamp(0.0, 1.0), in2
@@ -110,6 +114,8 @@ class Net415(nn.Module):
                 fd, mask, _ = blocks[i](torch.cat((wi0, wi1, wf0, wf1, t, mask), 1), flow, self.scales[i])
                 flow = flow + fd
             wi0, wi1 = warp(img0, flow[:, :2]), warp(img1, flow[:, 2:4])
+        if self.flow_only:
+            return torch.cat((flow, mask), 1)
         mask = torch.sigmoid(mask)
         return wi0 * mask + wi1 * (1 - mask)
 
@@ -177,6 +183,7 @@ ARCHS = {
     "rife-v4.6": Net46,
     "rife-v4.15": Net415,
     "rife-v4.15-mvo1": Net415,              # RIFE v4.15 affiné par Muxiveo (même architecture)
+    "rife-v4.15-mvo2": Net415,              # mvo1 réappris pour une fin bicubique (fin séparée)
     "rife-v4.15-lite": lambda scales: Net415(scales, lite=True),
     "rife-v4.25": Net425,
     "rife-v4.25-heavy": lambda scales: Net425(scales, heavy=True),
@@ -205,6 +212,8 @@ class Body415(nn.Module):
                 fd, mask, _ = blocks[i](torch.cat((wi0, wi1, wf0, wf1, t, mask), 1), flow, n.scales[i])
                 flow = flow + fd
             wi0, wi1 = warp(img0, flow[:, :2]), warp(img1, flow[:, 2:4])
+        if n.flow_only:
+            return torch.cat((flow, mask), 1)
         mask = torch.sigmoid(mask)
         return wi0 * mask + wi1 * (1 - mask)
 
@@ -232,22 +241,25 @@ def fetch_weights(name: str, info: dict, weights_dir: Path) -> Path:
     return path
 
 
-def load_net(name: str, weights: Path, scales):
+def load_net(name: str, weights: Path, scales, flow_only: bool = False):
     net = ARCHS[name](scales).eval()
     ckpt = torch.load(weights, map_location="cpu")
     state = {k.replace("module.", ""): v for k, v in ckpt.items() if "teacher" not in k and "caltime" not in k}
     missing, unexpected = net.load_state_dict(state, strict=False)
     if missing:
         raise SystemExit(f"{name} : poids manquants {missing}")
+    if flow_only:
+        net.flow_only = True
     return net
 
 
-def export_split(name: str, weights: Path, uhd: bool, out_dir: Path, with_head: bool) -> None:
+def export_split(name: str, weights: Path, uhd: bool, out_dir: Path, with_head: bool,
+                 flow_only: bool = False) -> None:
     """Encodeur et corps séparés (familles v4.15) ; composition vérifiée identique au modèle complet (fp32)."""
     scales = SCALES.get(name, [8.0, 4.0, 2.0, 1.0])
     if uhd:
         scales = [2 * s for s in scales]
-    net = load_net(name, weights, scales)
+    net = load_net(name, weights, scales, flow_only)
     head, body = Head415(net), Body415(net)
     g = torch.Generator().manual_seed(0)
     a, b = torch.rand(1, 3, 128, 192, generator=g), torch.rand(1, 3, 128, 192, generator=g)
@@ -273,17 +285,11 @@ def export_split(name: str, weights: Path, uhd: bool, out_dir: Path, with_head: 
     print(f"{path.name} : {path.stat().st_size / 1e6:.1f} Mo", flush=True)
 
 
-def export(name: str, weights: Path, uhd: bool, out_path: Path) -> None:
+def export(name: str, weights: Path, uhd: bool, out_path: Path, flow_only: bool = False) -> None:
     scales = SCALES.get(name, [8.0, 4.0, 2.0, 1.0])
     if uhd:
         scales = [2 * s for s in scales]
-    net = ARCHS[name](scales).eval()
-    ckpt = torch.load(weights, map_location="cpu")
-    state = {k.replace("module.", ""): v for k, v in ckpt.items() if "teacher" not in k and "caltime" not in k}
-    missing, unexpected = net.load_state_dict(state, strict=False)
-    if missing:
-        raise SystemExit(f"{name} : poids manquants {missing}")
-    net = net.half()
+    net = load_net(name, weights, scales, flow_only).half()
     size = 256
     args = (torch.rand(1, 3, size, size).half(), torch.rand(1, 3, size, size).half(), torch.full((1, 1, size, size), 0.5).half())
     torch.onnx.export(net, args, str(out_path), input_names=["in0", "in1", "in2"], output_names=["out0"],
@@ -298,10 +304,13 @@ def main() -> None:
     manifest = json.loads((HERE / "models.json").read_text(encoding="utf-8"))
     for name, info in manifest["weights"].items():
         weights = fetch_weights(name, info, weights_dir)
+        flow_only = info.get("output") == "flow"
+        target = out_dir / "flow" if flow_only else out_dir
+        target.mkdir(exist_ok=True)
         for variant in manifest["variants"]:
-            export(name, weights, variant == "-uhd", out_dir / f"{name}{variant}.onnx")
+            export(name, weights, variant == "-uhd", target / f"{name}{variant}.onnx", flow_only)
             if ARCHS[name] is Net415 or name == "rife-v4.15-lite":
-                export_split(name, weights, variant == "-uhd", out_dir, with_head=variant == "")
+                export_split(name, weights, variant == "-uhd", target, with_head=variant == "", flow_only=flow_only)
 
 
 if __name__ == "__main__":
