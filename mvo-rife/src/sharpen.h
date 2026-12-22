@@ -43,7 +43,10 @@ private:
     ncnn::VkMat tmp, g1, tensor, maxrgb, hist, sigma;
 };
 
-// Réduction unique 10 → 8 bits d'une trame 4:2:0 (--output-depth 8), après tous les traitements. Un code issu d'une
-// montée 8 → 10 bits de FFmpeg est rendu exactement ; sinon bruit triangulaire ±1 code 8 bits et arrondi au plus proche,
-// déterministes (rang de la trame et de l'échantillon). Plage limitée : codes réservés 0 et 255 jamais créés.
-void reduce_to_8bit(const uint8_t* src, uint8_t* dst, const FrameFormat& fmt, bool full_range, int64_t frame);
+// Profondeur de travail (--work-depth 16) : trame 10 bits 4:2:0 montée en 16 bits sur place, avant tous les traitements.
+void raise_to_16bit(uint8_t* frame, const FrameFormat& from, bool full_range);
+
+// Réduction unique d'une trame 4:2:0 (16 ou 10 bits) à `depth` bits, après tous les traitements. Un code que la montée
+// peut produire est rendu exactement ; sinon arrondi tramé déterministe (rang de la trame et de l'échantillon) : bruit
+// triangulaire ±1 code en 8 bits, uniforme ±½ code en 10 bits. Plage limitée : codes réservés jamais créés.
+void reduce_depth(const uint8_t* src, uint8_t* dst, const FrameFormat& from, int depth, bool full_range, int64_t frame);

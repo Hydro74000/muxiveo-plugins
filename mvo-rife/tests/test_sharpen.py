@@ -1,4 +1,4 @@
-"""Netteté (``--sharpen``) et réduction unique à 8 bits (``--output-depth 8``), face à l'oracle ``sharpen_oracle``.
+"""Netteté (``--sharpen``) et réduction unique à l'écriture (``--output-depth 8``, ``--work-depth 16``), face à l'oracle ``sharpen_oracle``.
 
 GPU Vulkan (ou llvmpipe) requis. Binaire : ``MUXIVEO_RIFE_BIN`` ou ``muxiveo-rife`` dans le PATH ; ignorés sinon.
 """
@@ -156,14 +156,15 @@ def _grid(depth10: np.ndarray, full_luma: bool) -> np.ndarray:
 
 @pytest.mark.parametrize("full", [False, True])
 @pytest.mark.parametrize("siting,token", [("left", b"C420mpeg2"), ("center", b"C420jpeg"), ("topleft", b"C420paldv")])
-def test_output_depth_8_on_flat_codes(full, siting, token):
+@pytest.mark.parametrize("work", [(), ("--work-depth", "16")])
+def test_output_depth_8_on_flat_codes(full, siting, token, work):
     """Une colonne de 16 px par code : codes issus d'une montée 8 → 10 bits rendus exactement, moyenne des autres =
     espérance de l'arrondi tramé après saturation."""
     w, h, n = 1024 * 4, 128, 8
     y = np.tile(np.repeat(np.arange(1024), 4), (h, 1))
     c = np.tile(np.repeat(np.arange(1024), 2), (h // 2, 1))
     r = _run([(y, c, c)] * n, 10, "--factor", "1", "--output-depth", "8", "--range", "full" if full else "limited",
-             "--chroma-loc", siting)
+             "--chroma-loc", siting, *work)
     head, out = _frames(r.stdout, w, h, 8)
     assert token in head.split() and b"C420p10" not in head
     codes = np.arange(1024)
@@ -210,8 +211,46 @@ def test_output_depth_8_is_the_last_step(tmp_path):
     assert max(frames[0]["max_nits"]) == pytest.approx(10000 * (max(p - c1, 0) / (c2 - c3 * p)) ** (1 / m1), rel=2e-3)
 
 
+@pytest.mark.parametrize("full", [False, True])
+def test_work_depth_16_keeps_untouched_codes(full):
+    """Trames recopiées : les 1 024 codes traversent la montée en 16 bits et la réduction à l'identique."""
+    y = np.tile(np.repeat(np.arange(1024), 2), (64, 1))
+    c = np.tile(np.arange(1024), (32, 1))
+    frames = [(y, c, c[:, ::-1])] * 2
+    common = ("--factor", "2", "--range", "full" if full else "limited")
+    assert _run(frames, 10, *common, "--work-depth", "16").stdout == _run(frames, 10, *common).stdout
+
+
+@pytest.mark.parametrize("stages", [("--factor", "1", "--sharpen", "2"), ("--factor", "5/2", "--sharpen", "2")])
+def test_work_depth_16_rounds_once(stages):
+    """Même image que la chaîne alimentée en 16 bits, arrondie une seule fois : ±½ code de bruit, moyenne juste."""
+    w, h = 320, 192
+    common = (*stages, "--range", "limited", "--chroma-loc", "topleft")
+    clip = _clip()
+    _, deep = _frames(_run([tuple(p.astype(np.int64) << 6 for p in f) for f in clip], 16, *common).stdout, w, h, 16)
+    head, ten = _frames(_run(clip, 10, *common, "--work-depth", "16").stdout, w, h, 10)
+    assert b"C420p10" in head and len(deep) == len(ten)
+    errors, off_grid = [], 0.0
+    for a, b in zip(deep, ten):
+        for p, q in zip(a, b):
+            x = p / 64
+            assert (q == x)[p % 64 == 0].all()
+            inside = (x > 5) & (x < 1018)
+            errors.append((q - x)[inside].ravel())
+            off_grid = max(off_grid, float((p % 64 != 0).mean()))
+    error = np.concatenate(errors)
+    assert off_grid > 0.3
+    assert np.abs(error).max() <= 1.0
+    assert abs(error.mean()) < 0.003
+
+
 def test_refused_combinations():
     frame = _pattern(64, 64, 8, False)
     assert b"10 bits 4:2:0" in _run([frame], 8, "--factor", "1", "--output-depth", "8", code=1).stderr
     assert _run([frame], 8, "--factor", "1", "--output-depth", "10", code=1).stderr
     assert _run([frame], 8, "--factor", "1", "--sharpen", "5", code=1).stderr
+    assert b"10 bits 4:2:0" in _run([frame], 8, "--factor", "1", "--work-depth", "16", code=1).stderr
+    assert _run([frame], 8, "--factor", "1", "--work-depth", "12", code=1).stderr
+    ten = _pattern(64, 64, 10, False)
+    assert b"--output-depth 8" in _run([ten], 10, "--factor", "1", "--restore", "moyen", "--restore-dither", "8",
+                                       "--work-depth", "16", code=1).stderr

@@ -19,6 +19,9 @@ Muxiveo : l'application retient la version la plus récente dont le contrat (`--
 - **Sortie 8 bits unique** (`--output-depth 8`, entrée 10 bits 4:2:0) : tous les traitements restent en 10 bits, la
   réduction tramée est faite une seule fois, à l'écriture. Les codes venant d'une source 8 bits montée en 10 bits sont
   rendus exactement. Les statistiques de lumière portent sur les trames écrites.
+- **Traitement en 16 bits** (`--work-depth 16`, entrée 10 bits 4:2:0) : débruitage, interpolation et netteté s'enchaînent
+  sans arrondi intermédiaire ; la trame est arrondie une seule fois, à l'écriture (10 bits, ou 8 avec
+  `--output-depth 8`), avec un tramage de ±½ code en 10 bits. Les codes non modifiés sont rendus exactement.
 - Sans ces options, sorties identiques à la 1.15.1.
 
 ## Nouveautés 1.15.1

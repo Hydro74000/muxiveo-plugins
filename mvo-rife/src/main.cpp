@@ -390,6 +390,7 @@ struct Options
     double restore_sharpen = 0.0;          // contre-accentuage temporel après le dosage (0 : aucun)
     double sharpen = 0.0;                  // netteté de toutes les trames produites (0 : aucune)
     int output_depth = 0;                  // 8 : réduction unique à l'écriture (0 : profondeur d'entrée)
+    int work_depth = 0;                    // 16 : traitements en 16 bits (0 : profondeur d'entrée)
     std::string restore_dither = "auto";  // auto (±1 code) | off | 8 (±1 pas 8 bits : sortie 10 bits vers un encodeur 8 bits)
     std::string transfer;                 // sdr | pq | hlg : canal de transfert du réseau (PQ ou non)
     int restore_tile = 640;               // côté maximal des tuiles du réseau de restauration (tuiles égales)
@@ -452,6 +453,8 @@ static void print_usage(FILE* fp)
             "                          aucune) : contours accentués, grain épargné, pic HDR jamais dépassé ; possible seule avec\n"
             "                          --factor 1\n"
             "  --output-depth <n>      8 : trames 10 bits 4:2:0 réduites à 8 bits une seule fois, à l'écriture, avec tramage\n"
+            "  --work-depth <n>        16 : trames 10 bits 4:2:0 traitées en 16 bits d'un bout à l'autre (aucun arrondi entre\n"
+            "                          Restauration, interpolation et netteté), réduites une seule fois, à l'écriture\n"
             "  --frame-statistics <f>  statistiques de chaque trame produite (MaxCLL / MaxFALL, format mvo-fel-frame-\n"
             "                          statistics) ; exige --transfer pq\n"
             "  --source-statistics <f> mêmes statistiques des trames lues, avant la Restauration ; exige --transfer pq\n"
@@ -616,6 +619,10 @@ static bool parse_args(const std::vector<std::string>& args, Options& o, std::st
         else if (a == "--output-depth")
         {
             if (!value(v) || !parse_int_option(a, v, 8, 8, o.output_depth, error)) return false;
+        }
+        else if (a == "--work-depth")
+        {
+            if (!value(v) || !parse_int_option(a, v, 16, 16, o.work_depth, error)) return false;
         }
         else if (a == "--transfer")
         {
@@ -811,7 +818,7 @@ static int print_capabilities(const Options& o, const fs::path& exe_dir)
         "fp32", "feature-cache", "feature-cache-reserve", "tta", "engine", "trt-plugin", "trt-cache", "backend", "nvof", "large-motion", "selector",
         "selector-weights", "ultra", "padding", "threads", "allow-interlaced", "progress-interval", "quiet", "verbose",
         "list-gpus", "capabilities", "version", "restore", "restore-animation", "restore-fast", "restore-model",
-        "restore-dither", "transfer", "restore-tile", "frame-statistics", "source-statistics", "watchdog", "scene-marks", "restore-sharpen", "sharpen", "output-depth"};
+        "restore-dither", "transfer", "restore-tile", "frame-statistics", "source-statistics", "watchdog", "scene-marks", "restore-sharpen", "sharpen", "output-depth", "work-depth"};
     std::vector<std::string> models;
     std::error_code ec;
     for (fs::directory_iterator it(exe_dir / "rife-models", ec), end; !ec && it != end; it.increment(ec))
@@ -1085,7 +1092,18 @@ static int run(const Options& o, const fs::path& exe_dir)
         fprintf(stderr, "error: %s\n", error.c_str());
         return EXIT_INPUT;
     }
-    const FrameFormat fmt = reader.format();
+    const FrameFormat input_fmt = reader.format();
+    FrameFormat fmt = input_fmt;   // trames traitées
+    const bool deep = o.work_depth == 16;
+    if (deep)
+    {
+        if (fmt.bit_depth != 10 || fmt.sub_x != 2 || fmt.sub_y != 2)
+        {
+            fprintf(stderr, "error: --work-depth 16 exige une entrée 10 bits 4:2:0\n");
+            return EXIT_USAGE;
+        }
+        fmt.bit_depth = 16;
+    }
 
     if (!o.allow_interlaced && (fmt.interlace == 't' || fmt.interlace == 'b' || fmt.interlace == 'm'))
     {
@@ -1150,20 +1168,20 @@ static int run(const Options& o, const fs::path& exe_dir)
         return EXIT_USAGE;
     }
     // trames produites mesurées telles qu'elles sont écrites (8 bits après --output-depth 8)
-    const bool reducing = o.output_depth == 8;
-    if (reducing && (fmt.bit_depth != 10 || fmt.sub_x != 2 || fmt.sub_y != 2))
+    const bool reducing = deep || o.output_depth == 8;
+    if (o.output_depth == 8 && (input_fmt.bit_depth != 10 || fmt.sub_x != 2 || fmt.sub_y != 2))
     {
         fprintf(stderr, "error: --output-depth 8 exige une entrée 10 bits 4:2:0\n");
         return EXIT_USAGE;
     }
-    FrameFormat emitted_fmt = fmt;
-    if (reducing)
+    FrameFormat emitted_fmt = input_fmt;
+    if (o.output_depth == 8)
     {
         emitted_fmt.bit_depth = 8;
         emitted_fmt.bytes_per_sample = 1;
     }
     if ((measuring && !frame_stats.open(o.frame_statistics, emitted_fmt, color, error))
-        || (measuring_source && !source_stats.open(o.source_statistics, fmt, color, error)))
+        || (measuring_source && !source_stats.open(o.source_statistics, input_fmt, color, error)))
     {
         fprintf(stderr, "error: %s\n", error.c_str());
         return EXIT_IO;
@@ -1182,7 +1200,8 @@ static int run(const Options& o, const fs::path& exe_dir)
         }
         if (o.restore_dither == "8" && fmt.bit_depth != 10)
         {
-            fprintf(stderr, "error: --restore-dither 8 exige une entrée 10 bits\n");
+            fprintf(stderr, deep ? "error: --restore-dither 8 est incompatible avec --work-depth 16 (employer --output-depth 8)\n"
+                                 : "error: --restore-dither 8 exige une entrée 10 bits\n");
             return EXIT_USAGE;
         }
         const fs::path rdir = o.restore_model.empty() ? exe_dir / "restore-models" / (o.restore_fast ? "r2q" : "r2")
@@ -1211,7 +1230,7 @@ static int run(const Options& o, const fs::path& exe_dir)
         RestoreOptions ro;
         ro.level = restore_auto::level_of(o.restore);
         ro.animation = o.restore == "auto" && o.restore_animation;
-        ro.dither_step = o.restore_dither == "off" ? 0 : (o.restore_dither == "8" ? 4 : 1);
+        ro.dither_step = o.restore_dither == "off" || deep ? 0 : (o.restore_dither == "8" ? 4 : 1);
         ro.sharpen = o.restore_sharpen;
         if (!restore_net.init(rdev, ropt, rdir, rfs, error)
                 || !restore_net.configure(fmt, color, o.transfer == "pq", o.restore_tile, error)
@@ -1465,7 +1484,7 @@ static int run(const Options& o, const fs::path& exe_dir)
     Y4mWriter writer(out);
     writer.set_scene_marks(o.scene_marks);
     std::vector<std::string> out_tokens = reader.passthrough_tokens();
-    if (reducing)
+    if (o.output_depth == 8)
     {
         // en-tête 8 bits : position de chroma dans le jeton d'espace, comme FFmpeg
         const char* siting = color.siting == ChromaSiting::Center ? "jpeg" : (color.siting == ChromaSiting::TopLeft ? "paldv" : "mpeg2");
@@ -1590,6 +1609,8 @@ static int run(const Options& o, const fs::path& exe_dir)
                 }
                 if (!measure_source(r > 0 ? raw.data() : nullptr))
                     break;
+                if (deep && r > 0)
+                    raise_to_16bit(raw.data(), input_fmt, color.full_range);
                 if (!(r > 0 ? restore_stage.push(raw.data()) : restore_stage.finish()))
                 {
                     read_error = restore_stage.error();
@@ -1632,6 +1653,8 @@ static int run(const Options& o, const fs::path& exe_dir)
             }
             if (!measure_source((const uint8_t*)buf->data()))
                 break;
+            if (deep)
+                raise_to_16bit((uint8_t*)buf->data(), input_fmt, color.full_range);
             int slot = -1;
             if (async_in)
             {
@@ -1680,7 +1703,7 @@ static int run(const Options& o, const fs::path& exe_dir)
             const uint8_t* data = (const uint8_t*)frame.buf->data();
             if (reducing && !write_failed)
             {
-                reduce_to_8bit(data, reduced.data(), fmt, color.full_range, written_frames++);
+                reduce_depth(data, reduced.data(), fmt, emitted_fmt.bit_depth, color.full_range, written_frames++);
                 data = reduced.data();
             }
             if (measuring && !stats_failed && !frame_stats.add(data, frame.scene, stats_error))

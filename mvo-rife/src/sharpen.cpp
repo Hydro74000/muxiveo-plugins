@@ -275,28 +275,61 @@ bool SharpenStage::process(const uint8_t* src, uint8_t* dst, std::string& error)
     return true;
 }
 
-void reduce_to_8bit(const uint8_t* src, uint8_t* dst, const FrameFormat& fmt, bool full_range, int64_t frame)
+// Montée d'une valeur, réversible : zéros à droite, sauf la luma pleine plage étendue comme le fait FFmpeg (blanc = blanc).
+static inline unsigned raise_code(unsigned c, int from, int to, bool stretched)
 {
-    const size_t n = (size_t)fmt.total_samples(), luma = (size_t)fmt.luma_samples();
-    const float lo = full_range ? 0.f : 1.f, hi = full_range ? 255.f : 254.f;
+    if (from == 8 && to == 16)  // l'entrée du moteur est en 10 bits : même chemin qu'une source 8 bits montée par FFmpeg
+        return raise_code(raise_code(c, 8, 10, stretched), 10, 16, stretched);
+    return stretched ? (c << (to - from)) | (c >> (2 * from - to)) : c << (to - from);
+}
+
+void raise_to_16bit(uint8_t* frame, const FrameFormat& from, bool full_range)
+{
+    const size_t n = (size_t)from.total_samples(), luma = (size_t)from.luma_samples();
+    const size_t BLOCK = 65536;
+    uint16_t* s = reinterpret_cast<uint16_t*>(frame);
+    const unsigned top = (1u << from.bit_depth) - 1;
+    restore_auto::detail::for_rows((int)((n + BLOCK - 1) / BLOCK), [&](int b0, int b1) {
+        const size_t a = (size_t)b0 * BLOCK, b = std::min(n, (size_t)b1 * BLOCK), m = full_range ? std::clamp(luma, a, b) : a;
+        for (size_t i = a; i < m; i++)
+            s[i] = (uint16_t)raise_code(std::min<unsigned>(s[i], top), from.bit_depth, 16, true);
+        for (size_t i = m; i < b; i++)
+            s[i] = (uint16_t)raise_code(std::min<unsigned>(s[i], top), from.bit_depth, 16, false);
+    });
+}
+
+void reduce_depth(const uint8_t* src, uint8_t* dst, const FrameFormat& from, int depth, bool full_range, int64_t frame)
+{
+    const size_t n = (size_t)from.total_samples(), luma = (size_t)from.luma_samples();
+    const int shift = from.bit_depth - depth;
+    const unsigned top = (1u << depth) - 1, unit = 1u << (depth - 8);
+    const float lo = full_range ? 0.f : (float)unit, hi = full_range ? (float)top : (float)(255 * unit - 1);
+    const float step = 1.f / (float)(1 << shift), stretch = (float)top / (float)((1 << from.bit_depth) - 1);
     const size_t BLOCK = 65536;
     // sel : bruit indépendant de celui du dosage de MVO-R2 (même mélangeur, mêmes rangs)
     const uint64_t key = ((uint64_t)frame << 40) ^ 0xD1B54A32D192ED03ull;
     restore_auto::detail::for_rows((int)((n + BLOCK - 1) / BLOCK), [&](int b0, int b1) {
         for (size_t i = (size_t)b0 * BLOCK; i < std::min(n, (size_t)b1 * BLOCK); i++)
         {
-            const int v = src[2 * i] | (src[2 * i + 1] << 8);
-            const bool stretched = full_range && i < luma;  // montée FFmpeg : 4c + ⌊c / 64⌋ en luma pleine plage, 4c sinon
-            const int c = std::min(v >> 2, 255);
-            if (v == (stretched ? (c << 2) + (c >> 6) : c << 2))
+            const unsigned v = src[2 * i] | (src[2 * i + 1] << 8);
+            const bool stretched = full_range && i < luma;
+            unsigned c = std::min(v >> shift, top);
+            if (v != raise_code(c, depth, from.bit_depth, stretched))
             {
-                dst[i] = (uint8_t)c;
-                continue;
+                const float x = stretched ? (float)v * stretch : (float)v * step;
+                const uint64_t z = mix64(key ^ (uint64_t)i);
+                const float u = (float)((z >> 40) * (1.0 / 16777216.0));
+                // 8 bits : bruit triangulaire ±1 code ; au-delà : uniforme ±½ code (moyenne exacte, erreur moindre)
+                const float t = depth == 8 ? u + (float)((z & 0xFFFFFFull) * (1.0 / 16777216.0)) - 1.f : u - 0.5f;
+                c = (unsigned)std::clamp(std::nearbyint(x + t), lo, hi);
             }
-            const float x = stretched ? (float)v * (255.f / 1023.f) : (float)v * 0.25f;
-            const uint64_t z = mix64(key ^ (uint64_t)i);
-            const float t = (float)((z >> 40) * (1.0 / 16777216.0)) + (float)((z & 0xFFFFFFull) * (1.0 / 16777216.0)) - 1.f;
-            dst[i] = (uint8_t)std::clamp(std::nearbyint(x + t), lo, hi);
+            if (depth == 8)
+                dst[i] = (uint8_t)c;
+            else
+            {
+                dst[2 * i] = (uint8_t)c;
+                dst[2 * i + 1] = (uint8_t)(c >> 8);
+            }
         }
     });
 }
