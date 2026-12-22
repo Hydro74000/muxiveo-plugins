@@ -1,0 +1,41 @@
+// Muxiveo — Netteté : mode 0, remise à zéro de l'histogramme ; mode 1, écart type du grain σn d'après la médiane basse
+// de l'histogramme (m / 0,6745 / 6, plancher 0,5 · s). Une seule invocation.
+
+#version 450
+
+layout (binding = 0) buffer hist_blob { uint hist[]; };
+layout (binding = 1) buffer sigma_blob { float sigma[]; };
+
+layout (push_constant) uniform parameter
+{
+    int mode;
+    int count;        // pixels intérieurs
+    float bin_width;
+    float s;
+} p;
+
+void main()
+{
+    if (gl_GlobalInvocationID != uvec3(0u))
+        return;
+    if (p.mode == 0)
+    {
+        for (int b = 0; b < 512; b++)
+            hist[b] = 0u;
+        return;
+    }
+    float m = 0.0;
+    if (p.count > 0)
+    {
+        uint k = uint(p.count + 1) / 2u;
+        uint before = 0u;
+        int b = 0;
+        while (b < 511 && before + hist[b] < k)
+        {
+            before += hist[b];
+            b++;
+        }
+        m = float(b) * p.bin_width + p.bin_width * float(k - before) / float(max(hist[b], 1u));
+    }
+    sigma[0] = max(m / 0.6745 / 6.0, 0.5 * p.s);
+}

@@ -44,6 +44,7 @@
 #include "cuda_driver.h"
 #include "trt_backend.h"
 #include "restore_stage.h"
+#include "sharpen.h"
 #include "frame_stats.h"
 #include "numparse.h"
 #include <limits>
@@ -387,6 +388,8 @@ struct Options
     bool restore_fast = false;            // poids du mode rapide (flux au quart)
     std::string restore_model;            // dossier des graphes (défaut : <exe>/restore-models/r2 ou r2q)
     double restore_sharpen = 0.0;          // contre-accentuage temporel après le dosage (0 : aucun)
+    double sharpen = 0.0;                  // netteté de toutes les trames produites (0 : aucune)
+    int output_depth = 0;                  // 8 : réduction unique à l'écriture (0 : profondeur d'entrée)
     std::string restore_dither = "auto";  // auto (±1 code) | off | 8 (±1 pas 8 bits : sortie 10 bits vers un encodeur 8 bits)
     std::string transfer;                 // sdr | pq | hlg : canal de transfert du réseau (PQ ou non)
     int restore_tile = 640;               // côté maximal des tuiles du réseau de restauration (tuiles égales)
@@ -445,6 +448,10 @@ static void print_usage(FILE* fp)
             "  --transfer <t>          sdr | pq | hlg : fonction de transfert de la source (Restauration ; défaut : sdr)\n"
             "  --restore-tile <n>      côté maximal des tuiles du réseau de restauration, image découpée en tuiles\n"
             "                          égales (défaut : 640)\n"
+            "  --sharpen <k>           netteté de la luma de toutes les trames produites, après l'interpolation (]0 ; 4], défaut :\n"
+            "                          aucune) : contours accentués, grain épargné, pic HDR jamais dépassé ; possible seule avec\n"
+            "                          --factor 1\n"
+            "  --output-depth <n>      8 : trames 10 bits 4:2:0 réduites à 8 bits une seule fois, à l'écriture, avec tramage\n"
             "  --frame-statistics <f>  statistiques de chaque trame produite (MaxCLL / MaxFALL, format mvo-fel-frame-\n"
             "                          statistics) ; exige --transfer pq\n"
             "  --source-statistics <f> mêmes statistiques des trames lues, avant la Restauration ; exige --transfer pq\n"
@@ -601,6 +608,14 @@ static bool parse_args(const std::vector<std::string>& args, Options& o, std::st
                 return false;
             }
             o.restore_dither = v;
+        }
+        else if (a == "--sharpen")
+        {
+            if (!value(v) || !parse_double_option(a, v, 0.0, 4.0, o.sharpen, error)) return false;
+        }
+        else if (a == "--output-depth")
+        {
+            if (!value(v) || !parse_int_option(a, v, 8, 8, o.output_depth, error)) return false;
         }
         else if (a == "--transfer")
         {
@@ -796,7 +811,7 @@ static int print_capabilities(const Options& o, const fs::path& exe_dir)
         "fp32", "feature-cache", "feature-cache-reserve", "tta", "engine", "trt-plugin", "trt-cache", "backend", "nvof", "large-motion", "selector",
         "selector-weights", "ultra", "padding", "threads", "allow-interlaced", "progress-interval", "quiet", "verbose",
         "list-gpus", "capabilities", "version", "restore", "restore-animation", "restore-fast", "restore-model",
-        "restore-dither", "transfer", "restore-tile", "frame-statistics", "source-statistics", "watchdog", "scene-marks", "restore-sharpen"};
+        "restore-dither", "transfer", "restore-tile", "frame-statistics", "source-statistics", "watchdog", "scene-marks", "restore-sharpen", "sharpen", "output-depth"};
     std::vector<std::string> models;
     std::error_code ec;
     for (fs::directory_iterator it(exe_dir / "rife-models", ec), end; !ec && it != end; it.increment(ec))
@@ -1134,7 +1149,20 @@ static int run(const Options& o, const fs::path& exe_dir)
         fprintf(stderr, "error: --frame-statistics et --source-statistics exigent --transfer pq\n");
         return EXIT_USAGE;
     }
-    if ((measuring && !frame_stats.open(o.frame_statistics, fmt, color, error))
+    // trames produites mesurées telles qu'elles sont écrites (8 bits après --output-depth 8)
+    const bool reducing = o.output_depth == 8;
+    if (reducing && (fmt.bit_depth != 10 || fmt.sub_x != 2 || fmt.sub_y != 2))
+    {
+        fprintf(stderr, "error: --output-depth 8 exige une entrée 10 bits 4:2:0\n");
+        return EXIT_USAGE;
+    }
+    FrameFormat emitted_fmt = fmt;
+    if (reducing)
+    {
+        emitted_fmt.bit_depth = 8;
+        emitted_fmt.bytes_per_sample = 1;
+    }
+    if ((measuring && !frame_stats.open(o.frame_statistics, emitted_fmt, color, error))
         || (measuring_source && !source_stats.open(o.source_statistics, fmt, color, error)))
     {
         fprintf(stderr, "error: %s\n", error.c_str());
@@ -1217,6 +1245,37 @@ static int run(const Options& o, const fs::path& exe_dir)
                     ro.dither_step == 0 ? "non" : (ro.dither_step == 4 ? "±1 pas 8 bits" : "±1 code"),
                     restore_net.uses_trt() ? "image entière" : ("tuiles ≤ " + std::to_string(o.restore_tile)).c_str(),
                     o.transfer.empty() ? "sdr" : o.transfer.c_str(), rdev->info.device_name(), restore_backend.c_str());
+    }
+
+    // Netteté : dernier traitement de l'image, dans un fil dédié entre l'interpolation et l'écriture
+    const bool sharpening = o.sharpen > 0.0;
+    SharpenStage sharpen_stage;
+    if (sharpening)
+    {
+        if (o.roundtrip || fmt.interlace == 't' || fmt.interlace == 'b' || fmt.interlace == 'm')
+        {
+            fprintf(stderr, "error: --sharpen indisponible sur une entrée entrelacée\n");
+            return EXIT_USAGE;
+        }
+        const int gpu_index = o.gpu >= 0 ? o.gpu : ncnn::get_default_gpu_index();
+        if (ncnn::get_gpu_count() <= 0 || gpu_index >= ncnn::get_gpu_count())
+        {
+            fprintf(stderr, "error: aucun GPU Vulkan pour la netteté\n");
+            return EXIT_GPU;
+        }
+        std::string why;
+        if (gpu_unsupported(gpu_index, &why))
+        {
+            fprintf(stderr, "error: %s\n", why.c_str());
+            return EXIT_GPU;
+        }
+        if (!sharpen_stage.init(ncnn::get_gpu_device(gpu_index), fmt, color, o.sharpen, error))
+        {
+            fprintf(stderr, "error: %s\n", error.c_str());
+            return EXIT_GPU;
+        }
+        if (!o.quiet)
+            fprintf(stderr, "info: netteté : force %g | GPU %s\n", o.sharpen, ncnn::get_gpu_info(gpu_index).device_name());
     }
 
     FrameFormat out_fmt = fmt;
@@ -1405,7 +1464,21 @@ static int run(const Options& o, const fs::path& exe_dir)
 
     Y4mWriter writer(out);
     writer.set_scene_marks(o.scene_marks);
-    if (!writer.write_header(out_fmt, reader.passthrough_tokens()))
+    std::vector<std::string> out_tokens = reader.passthrough_tokens();
+    if (reducing)
+    {
+        // en-tête 8 bits : position de chroma dans le jeton d'espace, comme FFmpeg
+        const char* siting = color.siting == ChromaSiting::Center ? "jpeg" : (color.siting == ChromaSiting::TopLeft ? "paldv" : "mpeg2");
+        const char* upper = color.siting == ChromaSiting::Center ? "JPEG" : (color.siting == ChromaSiting::TopLeft ? "PALDV" : "MPEG2");
+        for (std::string& tok : out_tokens)
+        {
+            if (tok[0] == 'C')
+                tok = std::string("C420") + siting;
+            else if (tok.compare(0, 7, "XYSCSS=") == 0)
+                tok = std::string("XYSCSS=420") + upper;
+        }
+    }
+    if (!writer.write_header(out_fmt, out_tokens))
     {
         fprintf(stderr, "error: écriture de l'en-tête impossible\n");
         return EXIT_IO;
@@ -1422,6 +1495,10 @@ static int run(const Options& o, const fs::path& exe_dir)
     BoundedQueue<OutFrame> write_queue(4);
     std::atomic<bool> read_failed(false);
     std::atomic<bool> write_failed(false);
+    BoundedQueue<OutFrame> sharpen_queue(4);
+    BoundedQueue<OutFrame>& out_queue = sharpening ? sharpen_queue : write_queue;  // trames produites, dans l'ordre
+    std::atomic<bool> sharpen_failed(false);
+    std::string sharpen_error;
     std::string read_error;
 
     std::atomic<bool> restore_failed(false);
@@ -1463,6 +1540,8 @@ static int run(const Options& o, const fs::path& exe_dir)
     watchdog::start(o.watchdog, EXIT_GPU);
     if (needs_gpu)
         watchdog::watch_device(engine.device());
+    if (sharpening)
+        watchdog::watch_device(ncnn::get_gpu_device(o.gpu >= 0 ? o.gpu : ncnn::get_default_gpu_index()));
     if (restoring)
         watchdog::watch_device(ncnn::get_gpu_device(o.gpu >= 0 ? o.gpu : ncnn::get_default_gpu_index()));
     std::thread reader_thread([&] {
@@ -1567,11 +1646,43 @@ static int run(const Options& o, const fs::path& exe_dir)
         read_queue.close();
     });
 
+    std::thread sharpen_thread;
+    if (sharpening)
+        sharpen_thread = std::thread([&] {
+            OutFrame frame;
+            while (sharpen_queue.pop(frame))
+            {
+                FrameBuffer sharp = pool.acquire();
+                if (!sharpen_stage.process((const uint8_t*)frame.buf->data(), (uint8_t*)sharp->data(), sharpen_error))
+                {
+                    sharpen_failed = true;
+                    write_failed = true;
+                    sharpen_queue.close();
+                    watchdog::fatal(EXIT_GPU, nullptr);
+                    break;
+                }
+                if (!write_queue.push(OutFrame{sharp, frame.scene}))
+                {
+                    write_failed = true;
+                    sharpen_queue.close();
+                    break;
+                }
+                frame.buf.reset();
+            }
+        });
+
     std::thread writer_thread([&] {
         OutFrame frame;
+        std::vector<uint8_t> reduced(reducing ? emitted_fmt.frame_bytes() : 0);
+        int64_t written_frames = 0;
         while (write_queue.pop(frame))
         {
             const uint8_t* data = (const uint8_t*)frame.buf->data();
+            if (reducing && !write_failed)
+            {
+                reduce_to_8bit(data, reduced.data(), fmt, color.full_range, written_frames++);
+                data = reduced.data();
+            }
             if (measuring && !stats_failed && !frame_stats.add(data, frame.scene, stats_error))
             {
                 stats_failed = true;
@@ -1579,7 +1690,7 @@ static int run(const Options& o, const fs::path& exe_dir)
                 write_queue.close();
             }
             watchdog::io_begin();
-            const bool written = write_failed || writer.write_frame(data, frame_bytes, frame.scene);
+            const bool written = write_failed || writer.write_frame(data, emitted_fmt.frame_bytes(), frame.scene);
             watchdog::io_end();
             if (!written)
             {
@@ -1615,7 +1726,7 @@ static int run(const Options& o, const fs::path& exe_dir)
                 memcpy(task.buf->data(), engine.output_slot(task.slot), fmt.padded_frame_bytes());
                 free_slots.push(task.slot);
             }
-            if (write_failed || !write_queue.push(OutFrame{task.buf, task.scene}))
+            if (write_failed || !out_queue.push(OutFrame{task.buf, task.scene}))
                 write_failed = true;
             task.buf.reset();
         }
@@ -1717,7 +1828,7 @@ static int run(const Options& o, const fs::path& exe_dir)
     auto emit = [&](const FrameBuffer& buf, int slot = -1) -> bool {
         const bool scene = cur.cut && cur.index != emitted_source;  // première trame produite d'une coupe
         emitted_source = cur.index;
-        if (write_failed || !(async_out ? copy_queue.push(OutTask{buf, slot, scene}) : write_queue.push(OutFrame{buf, scene})))
+        if (write_failed || !(async_out ? copy_queue.push(OutTask{buf, slot, scene}) : out_queue.push(OutFrame{buf, scene})))
             return false;
         frames_out++;
         watchdog::progress();
@@ -1896,6 +2007,11 @@ static int run(const Options& o, const fs::path& exe_dir)
     {
         // le lecteur peut rester bloqué sur stdin : sortie immédiate ; écriture interrompue par les statistiques :
         // leur erreur (affectée avant le drapeau atomique)
+        if (sharpen_failed)
+        {
+            fprintf(stderr, "error: %s\n", sharpen_error.c_str());
+            exit_code = EXIT_GPU;
+        }
         if (stats_failed || source_stats_failed)
             fprintf(stderr, "error: %s\n", (stats_failed ? stats_error : source_stats_error).c_str());
         fprintf(stderr, "done in=%lld out=%lld interpolated=%lld scenes=%lld static=%lld exit=%d\n",
@@ -1909,6 +2025,9 @@ static int run(const Options& o, const fs::path& exe_dir)
     copy_thread.join();
     free_in.close();
     read_queue.close();
+    sharpen_queue.close();
+    if (sharpen_thread.joinable())
+        sharpen_thread.join();
     write_queue.close();
     reader_thread.join();
     writer_thread.join();
@@ -1924,6 +2043,11 @@ static int run(const Options& o, const fs::path& exe_dir)
     if (restore_failed)
     {
         fprintf(stderr, "error: %s\n", read_error.c_str());
+        exit_code = EXIT_GPU;
+    }
+    if (sharpen_failed)
+    {
+        fprintf(stderr, "error: %s\n", sharpen_error.c_str());
         exit_code = EXIT_GPU;
     }
     if (!o.quiet && restoring)

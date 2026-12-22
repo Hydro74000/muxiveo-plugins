@@ -1,0 +1,59 @@
+// Muxiveo — Netteté : histogramme de |N ∗ y| (noyau d'Immerkær 3×3, pixels intérieurs), 512 classes de largeur s / 8,
+// la dernière ouverte. Un groupe de 16 × 16 invocations traite 64 × 64 px (cumul partagé, puis ajout atomique entier).
+
+#version 450
+
+layout (binding = 0) readonly buffer raw_blob { uint raw_data[]; };
+layout (binding = 1) buffer hist_blob { uint hist[]; };
+
+layout (push_constant) uniform parameter
+{
+    int w;
+    int h;
+    int bytes_per_sample;
+    float bin_width;
+} p;
+
+shared uint local_hist[512];
+
+int fetch(int idx)
+{
+    if (p.bytes_per_sample == 2)
+    {
+        uint word = raw_data[idx >> 1];
+        return int((idx & 1) == 0 ? (word & 0xffffu) : (word >> 16));
+    }
+    uint word = raw_data[idx >> 2];
+    return int((word >> (8 * (idx & 3))) & 0xffu);
+}
+
+void main()
+{
+    // une seule invocation par groupe vide et reporte le cumul : indépendant de la taille de groupe fixée par ncnn
+    // (constante de spécialisation, que gl_WorkGroupSize ne rend pas toujours)
+    bool first = gl_LocalInvocationIndex == 0u;
+    if (first)
+        for (int b = 0; b < 512; b++)
+            local_hist[b] = 0u;
+    barrier();
+    int x0 = int(gl_GlobalInvocationID.x) * 4;
+    int y0 = int(gl_GlobalInvocationID.y) * 4;
+    for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 4; i++)
+        {
+            int x = x0 + i;
+            int y = y0 + j;
+            if (x < 1 || y < 1 || x > p.w - 2 || y > p.h - 2)
+                continue;
+            int o = y * p.w + x;
+            int a = fetch(o - p.w - 1) - 2 * fetch(o - p.w) + fetch(o - p.w + 1)
+                    - 2 * fetch(o - 1) + 4 * fetch(o) - 2 * fetch(o + 1)
+                    + fetch(o + p.w - 1) - 2 * fetch(o + p.w) + fetch(o + p.w + 1);
+            atomicAdd(local_hist[min(int(float(abs(a)) / p.bin_width), 511)], 1u);
+        }
+    barrier();
+    if (first)
+        for (int b = 0; b < 512; b++)
+            if (local_hist[b] != 0u)
+                atomicAdd(hist[b], local_hist[b]);
+}

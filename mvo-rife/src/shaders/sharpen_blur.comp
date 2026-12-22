@@ -1,0 +1,65 @@
+// Muxiveo — Netteté : G(y, σ 1,0) séparable, rayon 4, bords en miroir sans répétition.
+// dir 0 : luma brute (codes) -> lissage horizontal ; dir 1 : lissage vertical du résultat précédent.
+
+#version 450
+
+layout (binding = 0) readonly buffer raw_blob { uint raw_data[]; };
+layout (binding = 1) readonly buffer src_blob { float src_data[]; };
+layout (binding = 2) writeonly buffer dst_blob { float dst_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int w;
+    int h;
+    int bytes_per_sample;
+    int dir;
+    int src_row0;   // première ligne gardée dans src
+    int dst_row0;   // première ligne écrite
+    int dst_rows;
+} p;
+
+const float K[5] = float[5](0.39894345, 0.24197143, 0.053991124, 0.0044318615, 0.00013383062);
+
+float fetch(int idx)
+{
+    if (p.bytes_per_sample == 2)
+    {
+        uint word = raw_data[idx >> 1];
+        return float((idx & 1) == 0 ? (word & 0xffffu) : (word >> 16));
+    }
+    uint word = raw_data[idx >> 2];
+    return float((word >> (8 * (idx & 3))) & 0xffu);
+}
+
+int mirror(int i, int n)
+{
+    if (n == 1)
+        return 0;
+    int period = 2 * (n - 1);
+    i = abs(i) % period;   // % d'un entier négatif : résultat indéfini en GLSL
+    return i >= n ? period - i : i;
+}
+
+void main()
+{
+    int x = int(gl_GlobalInvocationID.x);
+    int r = int(gl_GlobalInvocationID.y);
+    if (x >= p.w || r >= p.dst_rows || gl_GlobalInvocationID.z >= 1)
+        return;
+    int y = p.dst_row0 + r;
+    float s;
+    if (p.dir == 0)
+    {
+        int row = y * p.w;
+        s = K[0] * fetch(row + x);
+        for (int i = 1; i <= 4; i++)
+            s += K[i] * (fetch(row + mirror(x - i, p.w)) + fetch(row + mirror(x + i, p.w)));
+    }
+    else
+    {
+        s = K[0] * src_data[(y - p.src_row0) * p.w + x];
+        for (int i = 1; i <= 4; i++)
+            s += K[i] * (src_data[(mirror(y - i, p.h) - p.src_row0) * p.w + x] + src_data[(mirror(y + i, p.h) - p.src_row0) * p.w + x]);
+    }
+    dst_data[r * p.w + x] = s;
+}

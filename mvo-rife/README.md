@@ -10,6 +10,17 @@ Extension de Muxiveo : installée, mise à jour et supprimée par l'application 
 utilisateur. Le moteur, ses modèles, les poids de son sélecteur et ses préréglages évoluent sans release de
 Muxiveo : l'application retient la version la plus récente dont le contrat (`--capabilities`) lui est connu.
 
+## Nouveautés 1.16.0
+
+- **Netteté** (`--sharpen <k>`, k ∈ ]0 ; 4], absente par défaut) : accentue la luma de toutes les trames produites, après
+  le débruitage et l'interpolation. Elle agit sur les contours et les textures orientées, reconnus par un tenseur de
+  structure, et épargne le grain isolé et les aplats ; elle ne dépasse jamais les valeurs extrêmes du voisinage 3 × 3
+  (pas de halo) ni, en HDR, le pic de ce voisinage. U et V inchangés. Utilisable seule (`--factor 1`), sans réseau.
+- **Sortie 8 bits unique** (`--output-depth 8`, entrée 10 bits 4:2:0) : tous les traitements restent en 10 bits, la
+  réduction tramée est faite une seule fois, à l'écriture. Les codes venant d'une source 8 bits montée en 10 bits sont
+  rendus exactement. Les statistiques de lumière portent sur les trames écrites.
+- Sans ces options, sorties identiques à la 1.15.1.
+
 ## Nouveautés 1.15.1
 
 Correctif : plantage à la sortie (`free(): double free detected`, SIGABRT) **après** la fin du traitement, avec

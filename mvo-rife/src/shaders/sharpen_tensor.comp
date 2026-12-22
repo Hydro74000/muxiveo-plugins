@@ -1,0 +1,54 @@
+// Muxiveo — Netteté : tenseur de structure (gx², gy², gx·gy) de G(y, σ 1,0), lissé horizontalement (σ 2,0, rayon 8).
+// Différences centrées, bords répliqués ; lissage à bords en miroir. Le lissage vertical est fait par sharpen_apply.
+
+#version 450
+
+layout (binding = 0) readonly buffer g_blob { float g_data[]; };
+layout (binding = 1) writeonly buffer dst_blob { float dst_data[]; };   // 3 valeurs par pixel
+
+layout (push_constant) uniform parameter
+{
+    int w;
+    int h;
+    int src_row0;
+    int dst_row0;
+    int dst_rows;
+} p;
+
+const float K[9] = float[9](0.19947465, 0.17603576, 0.12098749, 0.06475993, 0.026995959, 0.008764304, 0.002215963,
+                            0.00043634904, 0.00006691629);
+
+int mirror(int i, int n)
+{
+    if (n == 1)
+        return 0;
+    int period = 2 * (n - 1);
+    i = abs(i) % period;   // % d'un entier négatif : résultat indéfini en GLSL
+    return i >= n ? period - i : i;
+}
+
+vec3 products(int x, int row, int up, int down)
+{
+    float gx = (g_data[row + min(x + 1, p.w - 1)] - g_data[row + max(x - 1, 0)]) * 0.5;
+    float gy = (g_data[down + x] - g_data[up + x]) * 0.5;
+    return vec3(gx * gx, gy * gy, gx * gy);
+}
+
+void main()
+{
+    int x = int(gl_GlobalInvocationID.x);
+    int r = int(gl_GlobalInvocationID.y);
+    if (x >= p.w || r >= p.dst_rows || gl_GlobalInvocationID.z >= 1)
+        return;
+    int y = p.dst_row0 + r;
+    int row = (y - p.src_row0) * p.w;
+    int up = (max(y - 1, 0) - p.src_row0) * p.w;
+    int down = (min(y + 1, p.h - 1) - p.src_row0) * p.w;
+    vec3 s = K[0] * products(x, row, up, down);
+    for (int i = 1; i <= 8; i++)
+        s += K[i] * (products(mirror(x - i, p.w), row, up, down) + products(mirror(x + i, p.w), row, up, down));
+    int o = (r * p.w + x) * 3;
+    dst_data[o] = s.x;
+    dst_data[o + 1] = s.y;
+    dst_data[o + 2] = s.z;
+}

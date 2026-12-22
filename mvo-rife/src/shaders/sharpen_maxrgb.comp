@@ -1,0 +1,92 @@
+// Muxiveo — Netteté : maxRGB (code PQ 16 bits) de la trame sans Netteté, reconstruit comme FrameStatsWriter::measure.
+
+#version 450
+
+layout (binding = 0) readonly buffer raw_blob { uint raw_data[]; };
+layout (binding = 1) writeonly buffer dst_blob { uint dst_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int w;
+    int h;
+    int cw;
+    int ch;
+    int bytes_per_sample;
+    int mode_x;       // 0 : chroma pleine, 1 : co-située, 2 : centrée
+    int mode_y;
+    int dst_row0;
+    int dst_rows;
+    float y_off;
+    float y_scale;
+    float c_off;
+    float c_scale;
+    float kr;
+    float kb;
+} p;
+
+float fetch(int idx)
+{
+    if (p.bytes_per_sample == 2)
+    {
+        uint word = raw_data[idx >> 1];
+        return float((idx & 1) == 0 ? (word & 0xffffu) : (word >> 16));
+    }
+    uint word = raw_data[idx >> 2];
+    return float((word >> (8 * (idx & 3))) & 0xffu);
+}
+
+// voisins et poids d'un axe de chroma (frame_stats.cpp : taps)
+void tap(int x, int mode, int n, out int a, out int b, out float f)
+{
+    float pos = mode == 0 ? float(x) : (mode == 1 ? float(x) * 0.5 : (float(x) - 0.5) * 0.5);
+    if (pos <= 0.0)
+    {
+        a = 0;
+        b = 0;
+        f = 0.0;
+        return;
+    }
+    a = min(int(pos), n - 1);
+    b = min(a + 1, n - 1);
+    f = pos - floor(pos);
+}
+
+float chroma(int base, int xa, int xb, float fx, int ya, int yb, float fy)
+{
+    precise float ta = fetch(base + ya * p.cw + xa);
+    precise float tb = fetch(base + ya * p.cw + xb);
+    precise float ba = fetch(base + yb * p.cw + xa);
+    precise float bb = fetch(base + yb * p.cw + xb);
+    precise float l = ta + (ba - ta) * fy;
+    precise float r = tb + (bb - tb) * fy;
+    precise float v = l + (r - l) * fx;
+    return v;
+}
+
+uint to_code(float v)
+{
+    precise float c = clamp(v, 0.0, 1.0) * 65535.0 + 0.5;
+    return uint(c);
+}
+
+void main()
+{
+    int x = int(gl_GlobalInvocationID.x);
+    int row = int(gl_GlobalInvocationID.y);
+    if (x >= p.w || row >= p.dst_rows || gl_GlobalInvocationID.z >= 1)
+        return;
+    int y = p.dst_row0 + row;
+    int xa, xb, ya, yb;
+    float fx, fy;
+    tap(x, p.mode_x, p.cw, xa, xb, fx);
+    tap(y, p.mode_y, p.ch, ya, yb, fy);
+    int ub = p.w * p.h;
+    int vb = ub + p.cw * p.ch;
+    precise float cb = (chroma(ub, xa, xb, fx, ya, yb, fy) - p.c_off) * p.c_scale;
+    precise float cr = (chroma(vb, xa, xb, fx, ya, yb, fy) - p.c_off) * p.c_scale;
+    precise float yy = (fetch(y * p.w + x) - p.y_off) * p.y_scale;
+    precise float r = yy + (2.0 * (1.0 - p.kr)) * cr;
+    precise float b = yy + (2.0 * (1.0 - p.kb)) * cb;
+    precise float g = (yy - p.kr * r - p.kb * b) / (1.0 - p.kr - p.kb);
+    dst_data[row * p.w + x] = max(to_code(r), max(to_code(g), to_code(b)));
+}

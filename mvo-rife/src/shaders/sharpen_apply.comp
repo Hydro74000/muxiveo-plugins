@@ -1,0 +1,190 @@
+// Muxiveo — Netteté : y' = clamp(y + k · w · d, min 3×3, max 3×3), d = y − G(y, σ 1,0), w = cohérence × contraste du
+// tenseur de structure (lissage vertical σ 2,0 fait ici), puis garde HDR : le code retenu est le plus grand dont le
+// maxRGB reste sous le maximum 3×3 de la trame d'origine, moins un code PQ 16 bits. Un mot de 32 bits par invocation.
+
+#version 450
+
+layout (binding = 0) readonly buffer raw_blob { uint raw_data[]; };
+layout (binding = 1) readonly buffer g_blob { float g_data[]; };
+layout (binding = 2) readonly buffer t_blob { float t_data[]; };
+layout (binding = 3) readonly buffer m_blob { uint m_data[]; };
+layout (binding = 4) readonly buffer sigma_blob { float sigma[]; };
+layout (binding = 5) writeonly buffer dst_blob { uint dst_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int w;
+    int h;
+    int cw;
+    int ch;
+    int bytes_per_sample;
+    int mode_x;
+    int mode_y;
+    int row0;         // bande écrite
+    int rows;
+    int g_row0;
+    int t_row0;
+    int m_row0;
+    int dispatch_w;
+    float y_off;
+    float y_scale;
+    float c_off;
+    float c_scale;
+    float kr;
+    float kb;
+    float strength;
+    float s;
+    float maxcode;
+} p;
+
+const float K[9] = float[9](0.19947465, 0.17603576, 0.12098749, 0.06475993, 0.026995959, 0.008764304, 0.002215963,
+                            0.00043634904, 0.00006691629);
+
+int fetch(int idx)
+{
+    if (p.bytes_per_sample == 2)
+    {
+        uint word = raw_data[idx >> 1];
+        return int((idx & 1) == 0 ? (word & 0xffffu) : (word >> 16));
+    }
+    uint word = raw_data[idx >> 2];
+    return int((word >> (8 * (idx & 3))) & 0xffu);
+}
+
+int mirror(int i, int n)
+{
+    if (n == 1)
+        return 0;
+    int period = 2 * (n - 1);
+    i = abs(i) % period;   // % d'un entier négatif : résultat indéfini en GLSL
+    return i >= n ? period - i : i;
+}
+
+vec3 tensor(int x, int y)
+{
+    int o = ((y - p.t_row0) * p.w + x) * 3;
+    return vec3(t_data[o], t_data[o + 1], t_data[o + 2]);
+}
+
+void tap(int x, int mode, int n, out int a, out int b, out float f)
+{
+    float pos = mode == 0 ? float(x) : (mode == 1 ? float(x) * 0.5 : (float(x) - 0.5) * 0.5);
+    if (pos <= 0.0)
+    {
+        a = 0;
+        b = 0;
+        f = 0.0;
+        return;
+    }
+    a = min(int(pos), n - 1);
+    b = min(a + 1, n - 1);
+    f = pos - floor(pos);
+}
+
+float chroma(int base, int xa, int xb, float fx, int ya, int yb, float fy)
+{
+    precise float ta = float(fetch(base + ya * p.cw + xa));
+    precise float tb = float(fetch(base + ya * p.cw + xb));
+    precise float ba = float(fetch(base + yb * p.cw + xa));
+    precise float bb = float(fetch(base + yb * p.cw + xb));
+    precise float l = ta + (ba - ta) * fy;
+    precise float r = tb + (bb - tb) * fy;
+    precise float v = l + (r - l) * fx;
+    return v;
+}
+
+uint to_code(float v)
+{
+    precise float c = clamp(v, 0.0, 1.0) * 65535.0 + 0.5;
+    return uint(c);
+}
+
+uint max_rgb(int q, float cb, float cr)
+{
+    precise float yy = (float(q) - p.y_off) * p.y_scale;
+    precise float r = yy + (2.0 * (1.0 - p.kr)) * cr;
+    precise float b = yy + (2.0 * (1.0 - p.kb)) * cb;
+    precise float g = (yy - p.kr * r - p.kb * b) / (1.0 - p.kr - p.kb);
+    return max(to_code(r), max(to_code(g), to_code(b)));
+}
+
+// plus grand code ≤ qc admis par la garde ; aucun : q0
+int guard(int x, int y, int q0, int qc)
+{
+    int bound = 0;
+    for (int j = max(y - 1, 0); j <= min(y + 1, p.h - 1); j++)
+        for (int i = max(x - 1, 0); i <= min(x + 1, p.w - 1); i++)
+            bound = max(bound, int(m_data[(j - p.m_row0) * p.w + i]));
+    bound -= 1;
+    int xa, xb, ya, yb;
+    float fx, fy;
+    tap(x, p.mode_x, p.cw, xa, xb, fx);
+    tap(y, p.mode_y, p.ch, ya, yb, fy);
+    int ub = p.w * p.h;
+    precise float cb = (chroma(ub, xa, xb, fx, ya, yb, fy) - p.c_off) * p.c_scale;
+    precise float cr = (chroma(ub + p.cw * p.ch, xa, xb, fx, ya, yb, fy) - p.c_off) * p.c_scale;
+    if (int(max_rgb(qc, cb, cr)) <= bound)
+        return qc;
+    int lo = q0;
+    int hi = qc;
+    while (hi - lo > 1)
+    {
+        int mid = (lo + hi) / 2;
+        if (int(max_rgb(mid, cb, cr)) <= bound)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+uint sharpened(int idx)
+{
+    int q0 = fetch(idx);
+    if (idx >= p.w * p.h)
+        return uint(q0);
+    int y = idx / p.w;
+    int x = idx - y * p.w;
+    float d = float(q0) - g_data[(y - p.g_row0) * p.w + x];
+    vec3 j = K[0] * tensor(x, y);
+    for (int i = 1; i <= 8; i++)
+        j += K[i] * (tensor(x, mirror(y - i, p.h)) + tensor(x, mirror(y + i, p.h)));
+    float tr = j.x + j.y;
+    float half_diff = (j.x - j.y) * 0.5;
+    float dl = sqrt(half_diff * half_diff + j.z * j.z);
+    float coherence = 2.0 * dl / (tr + 1e-6 * p.s * p.s);
+    float contrast = sqrt(max(tr * 0.5 + dl, 0.0)) / sigma[0];
+    float weight = smoothstep(0.20, 0.55, coherence) * smoothstep(2.5, 6.0, contrast);
+    if (weight <= 0.0)
+        return uint(q0);
+    int lo = q0;
+    int hi = q0;
+    for (int b = max(y - 1, 0); b <= min(y + 1, p.h - 1); b++)
+        for (int a = max(x - 1, 0); a <= min(x + 1, p.w - 1); a++)
+        {
+            int v = fetch(b * p.w + a);
+            lo = min(lo, v);
+            hi = max(hi, v);
+        }
+    float ys = clamp(float(q0) + p.strength * (weight * d), float(lo), float(hi));
+    int qc = int(clamp(floor(ys + 0.5), 0.0, p.maxcode));
+    return uint(qc > q0 ? guard(x, y, q0, qc) : qc);
+}
+
+void main()
+{
+    int gx = int(gl_GlobalInvocationID.x);
+    int gy = int(gl_GlobalInvocationID.y);
+    if (gx >= p.dispatch_w || gl_GlobalInvocationID.z >= 1)
+        return;
+    int per_word = 4 / p.bytes_per_sample;
+    int first = p.row0 * p.w / per_word;                         // bande alignée sur un mot
+    int last = ((p.row0 + p.rows) * p.w + per_word - 1) / per_word;
+    int k = first + gy * p.dispatch_w + gx;
+    if (k >= last)
+        return;
+    uint word = 0u;
+    for (int i = 0; i < per_word; i++)
+        word |= sharpened(k * per_word + i) << (8 * p.bytes_per_sample * i);
+    dst_data[k] = word;
+}
