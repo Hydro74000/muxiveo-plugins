@@ -10,6 +10,7 @@ layout (binding = 2) readonly buffer t_blob { float t_data[]; };
 layout (binding = 3) readonly buffer m_blob { uint m_data[]; };
 layout (binding = 4) readonly buffer sigma_blob { float sigma[]; };
 layout (binding = 5) writeonly buffer dst_blob { uint dst_data[]; };
+layout (binding = 6) readonly buffer tile_blob { uint tile_data[]; };
 
 layout (push_constant) uniform parameter
 {
@@ -35,6 +36,8 @@ layout (push_constant) uniform parameter
     float strength;
     float s;
     float maxcode;
+    int t_rows;
+    int tiles_w;
 } p;
 
 const float K[9] = float[9](0.19947465, 0.17603576, 0.12098749, 0.06475993, 0.026995959, 0.008764304, 0.002215963,
@@ -53,6 +56,11 @@ int fetch(int idx)
 
 int mirror(int i, int n)
 {
+    if (n > 16)   // cas courant, sans division : |i| < 2 (n − 1), les rayons ne dépassant pas 8
+    {
+        i = abs(i);
+        return i >= n ? 2 * (n - 1) - i : i;
+    }
     if (n == 1)
         return 0;
     int period = 2 * (n - 1);
@@ -138,6 +146,17 @@ int guard(int x, int y, int q0, int qc)
     return lo;
 }
 
+// faux : gradient sous le seuil de contraste sur toute la colonne du lissage vertical, donc poids nul
+bool contrasted(int x, int y)
+{
+    int a = max(y - 8 - p.t_row0, 0) >> 3;
+    int b = min(y + 8 - p.t_row0, p.t_rows - 1) >> 3;
+    for (int t = a; t <= b; t++)
+        if (tile_data[t * p.tiles_w + (x >> 3)] != 0u)
+            return true;
+    return false;
+}
+
 uint sharpened(int idx)
 {
     int q0 = fetch(idx);
@@ -145,6 +164,8 @@ uint sharpened(int idx)
         return uint(q0);
     int y = idx / p.w;
     int x = idx - y * p.w;
+    if (!contrasted(x, y))
+        return uint(q0);
     float d = float(q0) - g_data[(y - p.g_row0) * p.w + x];
     vec3 j = K[0] * tensor(x, y);
     for (int i = 1; i <= 8; i++)

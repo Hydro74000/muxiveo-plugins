@@ -3,6 +3,7 @@
 // grain mesuré de l'image ; garde HDR sur le maxRGB (voir shaders/sharpen_apply.comp). U et V inchangés.
 #pragma once
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 #include "allocator.h"
@@ -25,9 +26,16 @@ public:
     // src et dst : trames complètes (padded_frame_bytes), distinctes ; src n'est jamais modifiée.
     bool process(const uint8_t* src, uint8_t* dst, std::string& error);
 
+    // Trame déjà sur ce GPU (image interpolée, trame source envoyée) : ajoute les passes à `cmd`, luma accentuée écrite dans `dst`, sans
+    // aller-retour par la mémoire centrale. Tampons de travail partagés avec process() : garder `lock()` de
+    // l'enregistrement jusqu'à la fin de l'exécution de `cmd`.
+    std::unique_lock<std::mutex> lock() { return std::unique_lock<std::mutex>(busy); }
+    void record(ncnn::VkCompute& cmd, const ncnn::VkMat& raw, const ncnn::VkMat& dst);
+
 private:
     ncnn::Pipeline* make_pipeline(const char* data, int size, int lx, int ly);
-    bool record(ncnn::VkCompute& cmd, const ncnn::VkMat& raw);
+
+    std::mutex busy;
 
     ncnn::VulkanDevice* vkdev = nullptr;
     ncnn::VkBlobAllocator* blobs = nullptr;
@@ -39,8 +47,8 @@ private:
     int band = 0;
     ncnn::Pipeline *p_blur = nullptr, *p_tensor = nullptr, *p_hist = nullptr, *p_sigma = nullptr, *p_maxrgb = nullptr,
                    *p_apply = nullptr;
-    ncnn::VkMat in_host, out_host;               // tampons visibles du CPU
-    ncnn::VkMat tmp, g1, tensor, maxrgb, hist, sigma;
+    ncnn::VkMat out_host;                        // tampon visible du CPU
+    ncnn::VkMat g1, tensor, tiles, maxrgb, hist, sigma;
 };
 
 // Profondeur de travail (--work-depth 16) : trame 10 bits 4:2:0 montée en 16 bits sur place, avant tous les traitements.

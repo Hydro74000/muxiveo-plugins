@@ -1043,6 +1043,7 @@ struct SourceFrame
     int64_t index = -1;
     int slot = -1;   // tampon de l'anneau d'entrée du moteur (copie de data), -1 : aucun
     bool cut = false;  // première trame d'un plan (coupes de la Restauration)
+    int sharp = -1;   // tampon de l'anneau de sortie qui contient déjà sa luma accentuée
 };
 
 // trame lue et son tampon d'entrée
@@ -1058,6 +1059,7 @@ struct OutFrame
 {
     FrameBuffer buf;
     bool scene = false;
+    bool sharpened = false;   // netteté déjà faite par le moteur, avant le rapatriement
 };
 
 static int run(const Options& o, const fs::path& exe_dir)
@@ -1349,7 +1351,7 @@ static int run(const Options& o, const fs::path& exe_dir)
     std::string large_motion_status = o.uhd ? "flux demi-résolution partout (--uhd)" : "désactivé";
     // sortie différée (anneau de tampons du moteur, copie dans un fil dédié) ; sinon copie synchrone
     bool async_out = false;
-    const int OUT_SLOTS = 3;
+    const int OUT_SLOTS = o.sharpen > 0.0 ? 4 : 3;   // un de plus : trame source accentuée d'avance
     bool async_in = false;
     const int IN_SLOTS = 8;   // file de lecture (3), trame d'avance, paire courante, trame en cours de lecture
     if (needs_gpu)
@@ -1371,6 +1373,8 @@ static int run(const Options& o, const fs::path& exe_dir)
         }
         std::string ring_error;
         async_out = !o.roundtrip && engine.enable_output_ring(OUT_SLOTS, ring_error);
+        if (sharpening && async_out)
+            engine.set_sharpen(&sharpen_stage);
         async_in = !o.roundtrip && engine.enable_input_ring(IN_SLOTS, ring_error);
         if (large_motion)
         {
@@ -1675,6 +1679,17 @@ static int run(const Options& o, const fs::path& exe_dir)
             OutFrame frame;
             while (sharpen_queue.pop(frame))
             {
+                if (frame.sharpened)
+                {
+                    if (!write_queue.push(frame))
+                    {
+                        write_failed = true;
+                        sharpen_queue.close();
+                        break;
+                    }
+                    frame.buf.reset();
+                    continue;
+                }
                 FrameBuffer sharp = pool.acquire();
                 if (!sharpen_stage.process((const uint8_t*)frame.buf->data(), (uint8_t*)sharp->data(), sharpen_error))
                 {
@@ -1735,6 +1750,7 @@ static int run(const Options& o, const fs::path& exe_dir)
         FrameBuffer buf;
         int slot;   // tampon de l'anneau à recopier dans buf, -1 : trame déjà prête
         bool scene = false;
+        FrameBuffer source;   // trame source dont l'anneau ne contient que la luma accentuée
     };
     BoundedQueue<OutTask> copy_queue(OUT_SLOTS + 1);
     BoundedQueue<int> free_slots(OUT_SLOTS);
@@ -1746,12 +1762,16 @@ static int run(const Options& o, const fs::path& exe_dir)
         {
             if (task.slot >= 0)
             {
-                memcpy(task.buf->data(), engine.output_slot(task.slot), fmt.padded_frame_bytes());
+                const size_t luma = task.source ? (size_t)fmt.luma_samples() * fmt.bytes_per_sample : fmt.padded_frame_bytes();
+                memcpy(task.buf->data(), engine.output_slot(task.slot), luma);
+                if (task.source)
+                    memcpy((uint8_t*)task.buf->data() + luma, (const uint8_t*)task.source->data() + luma, frame_bytes - luma);
                 free_slots.push(task.slot);
             }
-            if (write_failed || !out_queue.push(OutFrame{task.buf, task.scene}))
+            if (write_failed || !out_queue.push(OutFrame{task.buf, task.scene, sharpening && task.slot >= 0}))
                 write_failed = true;
             task.buf.reset();
+            task.source.reset();
         }
     });
 
@@ -1809,8 +1829,8 @@ static int run(const Options& o, const fs::path& exe_dir)
     auto upload_frame = [&](SourceFrame& f, std::string& err) -> bool {
         if (f.gpu.ready)
             return true;
-        const bool ok = f.slot >= 0 ? engine.upload_slot(f.slot, f.gpu, err)
-                                    : engine.upload((const uint8_t*)f.data->data(), f.gpu, err);
+        const bool ok = f.slot >= 0 ? engine.upload_slot(f.slot, f.gpu, err, f.sharp)
+                                    : engine.upload((const uint8_t*)f.data->data(), f.gpu, err, f.sharp);
         release_slot(f);
         return ok;
     };
@@ -1848,10 +1868,10 @@ static int run(const Options& o, const fs::path& exe_dir)
     };
 
     int64_t emitted_source = -1;  // trame source de la dernière trame produite
-    auto emit = [&](const FrameBuffer& buf, int slot = -1) -> bool {
+    auto emit = [&](const FrameBuffer& buf, int slot = -1, const FrameBuffer& source = FrameBuffer()) -> bool {
         const bool scene = cur.cut && cur.index != emitted_source;  // première trame produite d'une coupe
         emitted_source = cur.index;
-        if (write_failed || !(async_out ? copy_queue.push(OutTask{buf, slot, scene}) : out_queue.push(OutFrame{buf, scene})))
+        if (write_failed || !(async_out ? copy_queue.push(OutTask{buf, slot, scene, source}) : out_queue.push(OutFrame{buf, scene})))
             return false;
         frames_out++;
         watchdog::progress();
@@ -1934,7 +1954,13 @@ static int run(const Options& o, const fs::path& exe_dir)
             else if (rem == 0 || !has_next || pair_cut || pair_static)
             {
                 // trame d'origine, fin de flux, coupe ou trame figée : duplication exacte
-                ok = emit(cur.data);
+                if (cur.sharp >= 0)
+                {
+                    ok = emit(pool.acquire(), cur.sharp, cur.data);
+                    cur.sharp = -1;   // répétition éventuelle (coupe, fin de flux) : accentuée par son propre fil
+                }
+                else
+                    ok = emit(cur.data);
             }
             else
             {
@@ -1942,6 +1968,12 @@ static int run(const Options& o, const fs::path& exe_dir)
                 if (!upload_frame(cur, err))
                 {
                     gpu_failure(err);
+                    break;
+                }
+                // trame suivante produite telle quelle : accentuée par l'exécution qui l'envoie au GPU
+                if (sharpening && async_out && !nxt.gpu.ready && nxt.index * ra % rb == 0 && !free_slots.pop(nxt.sharp))
+                {
+                    exit_code = EXIT_IO;
                     break;
                 }
                 if (!upload_frame(nxt, err))

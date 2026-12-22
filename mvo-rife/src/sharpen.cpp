@@ -18,7 +18,6 @@ namespace
 {
 const int BAND_ROWS = 512;   // image traitée par bandes : mémoire de travail indépendante de la hauteur ; multiple de 4
                              // (bande alignée sur un mot de 32 bits, quelle que soit la largeur)
-const int BLUR_RADIUS = 4;   // σ 1,0
 const int TENSOR_RADIUS = 8; // σ 2,0
 
 ncnn::VkMat extent(int w, int h)
@@ -55,7 +54,7 @@ SharpenStage::~SharpenStage()
 {
     for (ncnn::Pipeline* p : {p_blur, p_tensor, p_hist, p_sigma, p_maxrgb, p_apply})
         delete p;
-    for (ncnn::VkMat* m : {&in_host, &out_host, &tmp, &g1, &tensor, &maxrgb, &hist, &sigma})
+    for (ncnn::VkMat* m : {&out_host, &g1, &tensor, &tiles, &maxrgb, &hist, &sigma})
         m->release();
     delete blobs;
     delete host;
@@ -105,21 +104,20 @@ bool SharpenStage::init(ncnn::VulkanDevice* device, const FrameFormat& f, const 
     const int w = fmt.width, h = fmt.height;
     band = std::min(BAND_ROWS, h);
     auto rows = [&](int margin) { return std::min(h, band + 2 * margin); };
-    in_host.create(words, (size_t)4u, 1, host);
     out_host.create(words, (size_t)4u, 1, host);
-    tmp.create(w * rows(TENSOR_RADIUS + 1 + BLUR_RADIUS), (size_t)4u, 1, blobs);
     g1.create(w * rows(TENSOR_RADIUS + 1), (size_t)4u, 1, blobs);
     tensor.create(w * rows(TENSOR_RADIUS) * 3, (size_t)4u, 1, blobs);
+    tiles.create((w + 7) / 8 * ((rows(TENSOR_RADIUS) + 7) / 8), (size_t)4u, 1, blobs);
     maxrgb.create(w * rows(1), (size_t)4u, 1, blobs);
     hist.create(512, (size_t)4u, 1, blobs);
     sigma.create(4, (size_t)4u, 1, blobs);
-    for (const ncnn::VkMat* m : {&in_host, &out_host, &tmp, &g1, &tensor, &maxrgb, &hist, &sigma})
+    for (const ncnn::VkMat* m : {&out_host, &g1, &tensor, &tiles, &maxrgb, &hist, &sigma})
         if (m->empty())
         {
             error = "mémoire GPU insuffisante pour la netteté";
             return false;
         }
-    if (!in_host.mapped_ptr() || !out_host.mapped_ptr())
+    if (!out_host.mapped_ptr())
     {
         error = "tampons de netteté inaccessibles au processeur";
         return false;
@@ -127,7 +125,7 @@ bool SharpenStage::init(ncnn::VulkanDevice* device, const FrameFormat& f, const 
     return true;
 }
 
-bool SharpenStage::record(ncnn::VkCompute& cmd, const ncnn::VkMat& raw)
+void SharpenStage::record(ncnn::VkCompute& cmd, const ncnn::VkMat& raw, const ncnn::VkMat& dst)
 {
     using Constants = std::vector<ncnn::vk_constant_type>;
     const int w = fmt.width, h = fmt.height;
@@ -166,29 +164,25 @@ bool SharpenStage::record(ncnn::VkCompute& cmd, const ncnn::VkMat& raw)
     {
         const Rows out{y, std::min(band, h - y)};
         const Rows rt = widen(out, TENSOR_RADIUS, h), rg = widen(out, TENSOR_RADIUS + 1, h),
-                   rb = widen(out, TENSOR_RADIUS + 1 + BLUR_RADIUS, h), rm = widen(out, 1, h);
-        for (int dir = 0; dir < 2; dir++)
+                   rm = widen(out, 1, h);
         {
-            const Rows& dst = dir == 0 ? rb : rg;
-            Constants k(7);
+            Constants k(5);
             k[0].i = w;
             k[1].i = h;
             k[2].i = bytes;
-            k[3].i = dir;
-            k[4].i = rb.first;
-            k[5].i = dst.first;
-            k[6].i = dst.count;
-            // premier passage : la source flottante n'est pas lue (tampon quelconque distinct de la destination)
-            cmd.record_pipeline(p_blur, {raw, dir == 0 ? g1 : tmp, dir == 0 ? tmp : g1}, k, extent(w, dst.count));
+            k[3].i = rg.first;
+            k[4].i = rg.count;
+            cmd.record_pipeline(p_blur, {raw, g1}, k, extent(w, rg.count));
         }
         {
-            Constants k(5);
+            Constants k(6);
             k[0].i = w;
             k[1].i = h;
             k[2].i = rg.first;
             k[3].i = rt.first;
             k[4].i = rt.count;
-            cmd.record_pipeline(p_tensor, {g1, tensor}, k, extent(w, rt.count));
+            k[5].i = (w + 7) / 8;
+            cmd.record_pipeline(p_tensor, {g1, tensor, sigma, tiles}, k, extent(w, rt.count));
         }
         {
             Constants k(15);
@@ -213,7 +207,7 @@ bool SharpenStage::record(ncnn::VkCompute& cmd, const ncnn::VkMat& raw)
         const int64_t first = (int64_t)out.first * w / per_word,
                       last = ((int64_t)(out.first + out.count) * w + per_word - 1) / per_word;
         const int dispatch_w = std::max(1, (w + per_word - 1) / per_word);
-        Constants k(22);
+        Constants k(24);
         k[0].i = w;
         k[1].i = h;
         k[2].i = fmt.chroma_width();
@@ -236,19 +230,20 @@ bool SharpenStage::record(ncnn::VkCompute& cmd, const ncnn::VkMat& raw)
         k[19].f = strength;
         k[20].f = s;
         k[21].f = maxcode;
-        cmd.record_pipeline(p_apply, {raw, g1, tensor, maxrgb, sigma, out_host}, k,
+        k[22].i = rt.count;
+        k[23].i = (w + 7) / 8;
+        cmd.record_pipeline(p_apply, {raw, g1, tensor, maxrgb, sigma, dst, tiles}, k,
                             extent(dispatch_w, (int)((last - first + dispatch_w - 1) / dispatch_w)));
     }
-    return true;
 }
 
 bool SharpenStage::process(const uint8_t* src, uint8_t* dst, std::string& error)
 {
-    std::memcpy(in_host.mapped_ptr(), src, fmt.frame_bytes());
-    host->flush(in_host.data);
-    ncnn::VkCompute cmd(vkdev);
+    const auto held = lock();
+    // file de transfert dédiée si le GPU en a une : la copie ne retient pas la file de calcul (interpolation en cours)
     ncnn::VkMat raw;
-    cmd.record_clone(in_host, raw, opt);
+    ncnn::VkTransfer upload(vkdev);
+    upload.record_upload(ncnn::Mat((int)(fmt.padded_frame_bytes() / 4), (void*)src, (size_t)4u, 1), raw, opt);
     if (raw.empty())
     {
         error = "mémoire GPU insuffisante pour la netteté";
@@ -256,13 +251,13 @@ bool SharpenStage::process(const uint8_t* src, uint8_t* dst, std::string& error)
     }
     // transfert soumis à part : dans la même soumission, l'histogramme de la toute première trame lisait des zéros
     // (pilote NVIDIA, malgré la barrière transfert → calcul de ncnn), d'où un résultat variable d'une exécution à l'autre
-    if (cmd.submit_and_wait() != 0)
+    if (upload.submit_and_wait() != 0)
     {
         error = "échec du transfert vers le GPU (netteté)";
         return false;
     }
-    cmd.reset();
-    record(cmd, raw);
+    ncnn::VkCompute cmd(vkdev);
+    record(cmd, raw, out_host);
     if (cmd.submit_and_wait() != 0)
     {
         error = "échec d'exécution GPU (netteté)";

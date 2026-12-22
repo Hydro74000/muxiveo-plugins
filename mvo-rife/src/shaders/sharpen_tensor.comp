@@ -1,10 +1,13 @@
 // Muxiveo — Netteté : tenseur de structure (gx², gy², gx·gy) de G(y, σ 1,0), lissé horizontalement (σ 2,0, rayon 8).
 // Différences centrées, bords répliqués ; lissage à bords en miroir. Le lissage vertical est fait par sharpen_apply.
+// Chaque groupe 8 × 8 note s'il contient une trace au-dessus du seuil de contraste : ailleurs, le poids est nul.
 
 #version 450
 
 layout (binding = 0) readonly buffer g_blob { float g_data[]; };
 layout (binding = 1) writeonly buffer dst_blob { float dst_data[]; };   // 3 valeurs par pixel
+layout (binding = 2) readonly buffer sigma_blob { float sigma[]; };
+layout (binding = 3) writeonly buffer tile_blob { uint tile_data[]; };  // un drapeau par groupe
 
 layout (push_constant) uniform parameter
 {
@@ -13,13 +16,23 @@ layout (push_constant) uniform parameter
     int src_row0;
     int dst_row0;
     int dst_rows;
+    int tiles_w;
 } p;
+
+shared uint above;
+shared float s_g[26 * 10];   // voisinage du groupe 8 × 8 : 9 colonnes de chaque côté, 1 ligne au-dessus et au-dessous
+shared vec3 s_q[24 * 8];    // produits, 8 colonnes de chaque côté
 
 const float K[9] = float[9](0.19947465, 0.17603576, 0.12098749, 0.06475993, 0.026995959, 0.008764304, 0.002215963,
                             0.00043634904, 0.00006691629);
 
 int mirror(int i, int n)
 {
+    if (n > 16)   // cas courant, sans division : |i| < 2 (n − 1), les rayons ne dépassant pas 8
+    {
+        i = abs(i);
+        return i >= n ? 2 * (n - 1) - i : i;
+    }
     if (n == 1)
         return 0;
     int period = 2 * (n - 1);
@@ -27,28 +40,59 @@ int mirror(int i, int n)
     return i >= n ? period - i : i;
 }
 
-vec3 products(int x, int row, int up, int down)
+// rang, dans les produits du groupe, du pixel x ramené à l'image
+int column(int x, int x0)
 {
-    float gx = (g_data[row + min(x + 1, p.w - 1)] - g_data[row + max(x - 1, 0)]) * 0.5;
-    float gy = (g_data[down + x] - g_data[up + x]) * 0.5;
-    return vec3(gx * gx, gy * gy, gx * gy);
+    return mirror(x, p.w) - x0 + 8;
 }
 
 void main()
 {
+    int n0 = int(gl_LocalInvocationIndex);
+    int x0 = int(gl_WorkGroupID.x) * 8;
+    int r0 = int(gl_WorkGroupID.y) * 8;
+    int y0 = p.dst_row0 + r0;
+    int rows = min(8, p.dst_rows - r0);
+    if (n0 == 0)
+        above = 0u;
+    for (int n = n0; n < 26 * 10; n += 64)
+    {
+        int col = n % 26, line = n / 26;
+        if (line >= rows + 2)
+            break;
+        s_g[n] = g_data[(clamp(y0 - 1 + line, 0, p.h - 1) - p.src_row0) * p.w + clamp(x0 - 9 + col, 0, p.w - 1)];
+    }
+    barrier();
+    for (int n = n0; n < 24 * 8; n += 64)
+    {
+        int col = n % 24, line = n / 24;
+        if (line >= rows)
+            break;
+        int c = (line + 1) * 26 + col + 1;
+        float gx = (s_g[c + 1] - s_g[c - 1]) * 0.5;
+        float gy = (s_g[c + 26] - s_g[c - 26]) * 0.5;
+        s_q[n] = vec3(gx * gx, gy * gy, gx * gy);
+    }
+    barrier();
     int x = int(gl_GlobalInvocationID.x);
     int r = int(gl_GlobalInvocationID.y);
-    if (x >= p.w || r >= p.dst_rows || gl_GlobalInvocationID.z >= 1)
-        return;
-    int y = p.dst_row0 + r;
-    int row = (y - p.src_row0) * p.w;
-    int up = (max(y - 1, 0) - p.src_row0) * p.w;
-    int down = (min(y + 1, p.h - 1) - p.src_row0) * p.w;
-    vec3 s = K[0] * products(x, row, up, down);
-    for (int i = 1; i <= 8; i++)
-        s += K[i] * (products(mirror(x - i, p.w), row, up, down) + products(mirror(x + i, p.w), row, up, down));
-    int o = (r * p.w + x) * 3;
-    dst_data[o] = s.x;
-    dst_data[o + 1] = s.y;
-    dst_data[o + 2] = s.z;
+    if (x < p.w && r < p.dst_rows)
+    {
+        int line = (r - r0) * 24;
+        int c = x - x0 + 8;
+        vec3 s = K[0] * s_q[line + c];
+        for (int i = 1; i <= 8; i++)
+            s += K[i] * (s_q[line + column(x - i, x0)] + s_q[line + column(x + i, x0)]);
+        int o = (r * p.w + x) * 3;
+        dst_data[o] = s.x;
+        dst_data[o + 1] = s.y;
+        dst_data[o + 2] = s.z;
+        // contraste² ≤ trace / σ², et la trace lissée ne dépasse pas son maximum sur la colonne ; marge d'arrondi 1 ‰
+        float limit = 2.5 * sigma[0];
+        if (s.x + s.y > limit * limit * 0.999)
+            atomicOr(above, 1u);
+    }
+    barrier();
+    if (n0 == 0)
+        tile_data[int(gl_WorkGroupID.y) * p.tiles_w + int(gl_WorkGroupID.x)] = above;
 }

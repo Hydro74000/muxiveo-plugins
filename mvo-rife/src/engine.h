@@ -83,6 +83,8 @@ struct GpuFrame
     }
 };
 
+class SharpenStage;
+
 class RifeEngine
 {
 public:
@@ -160,7 +162,8 @@ public:
     uint32_t vendor_id() const;
 
     // Envoie une trame brute (padded_frame_bytes() octets, alignée sur 16) et la convertit en RGB.
-    bool upload(const uint8_t* frame, GpuFrame& out, std::string& error);
+    // sharp_slot ≥ 0 : la même exécution écrit la luma accentuée de la trame dans ce tampon de l'anneau de sortie.
+    bool upload(const uint8_t* frame, GpuFrame& out, std::string& error, int sharp_slot = -1);
 
     // Génère la trame intermédiaire au temps t (0 < t < 1) et l'écrit, au format y4m, dans dst.
     // before_mc : appelé (moteurs MC / hybride) une fois RIFE soumis et terminé, juste avant la
@@ -174,12 +177,14 @@ public:
     bool enable_output_ring(int slots, std::string& error);
     void set_output_slot(int slot) { out_slot = slot; }
     const void* output_slot(int slot) const { return out_ring[slot].mapped_ptr(); }
+    // Netteté des images livrées par l'anneau de sortie, faite avant leur rapatriement (nul : aucune).
+    void set_sharpen(SharpenStage* stage) { sharpen = stage; }
 
     // Entrée symétrique : tampons visibles du GPU remplis par le fil de lecture ; upload_slot copie le tampon côté GPU
     // (la copie CPU vers la mémoire de transfert quitte le fil principal).
     bool enable_input_ring(int slots, std::string& error);
     void* input_slot(int slot) { return in_ring[slot].mapped_ptr(); }
-    bool upload_slot(int slot, GpuFrame& out, std::string& error);
+    bool upload_slot(int slot, GpuFrame& out, std::string& error, int sharp_slot = -1);
 
     // Diagnostic : conversion YUV -> RGB -> YUV sans réseau (mesure de la perte de conversion).
     bool roundtrip(const GpuFrame& a, uint8_t* dst, std::string& error);
@@ -193,9 +198,10 @@ private:
     ncnn::VkAllocator* out_alloc = nullptr;   // allocateur propre à l'anneau (aucune allocation pendant le traitement)
     std::vector<ncnn::VkMat> out_ring;
     int out_slot = -1;
+    SharpenStage* sharpen = nullptr;
     ncnn::VkAllocator* in_alloc = nullptr;
     std::vector<ncnn::VkMat> in_ring;
-    bool upload_impl(const uint8_t* frame, int slot, GpuFrame& out, std::string& error);
+    bool upload_impl(const uint8_t* frame, int slot, GpuFrame& out, std::string& error, int sharp_slot);
     bool convert_and_download(ncnn::VkCompute& cmd, const ncnn::VkMat& rgb, uint8_t* dst, std::string& error);
     bool record_timestep(ncnn::VkCompute& cmd, float t, ncnn::VkMat& timestep, std::string& error);
     bool record_network(ncnn::Net& net, ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const ncnn::VkMat& in1,

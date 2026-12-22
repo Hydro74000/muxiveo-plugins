@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "rife_ops.h"
+#include "sharpen.h"
 #include "uhd.h"
 
 #include "pack_samples.comp.hex.h"
@@ -181,9 +182,9 @@ bool RifeEngine::enable_input_ring(int slots, std::string& error)
     return true;
 }
 
-bool RifeEngine::upload_slot(int slot, GpuFrame& out, std::string& error)
+bool RifeEngine::upload_slot(int slot, GpuFrame& out, std::string& error, int sharp_slot)
 {
-    return upload_impl(nullptr, slot, out, error);
+    return upload_impl(nullptr, slot, out, error, sharp_slot);
 }
 
 bool RifeEngine::enable_output_ring(int slots, std::string& error)
@@ -1073,12 +1074,12 @@ static CodeScale code_scale(const FrameFormat& fmt, bool full_range)
     return s;
 }
 
-bool RifeEngine::upload(const uint8_t* frame, GpuFrame& out, std::string& error)
+bool RifeEngine::upload(const uint8_t* frame, GpuFrame& out, std::string& error, int sharp_slot)
 {
-    return upload_impl(frame, -1, out, error);
+    return upload_impl(frame, -1, out, error, sharp_slot);
 }
 
-bool RifeEngine::upload_impl(const uint8_t* frame, int slot, GpuFrame& out, std::string& error)
+bool RifeEngine::upload_impl(const uint8_t* frame, int slot, GpuFrame& out, std::string& error, int sharp_slot)
 {
     const size_t elemsize = opt.use_fp16_storage ? 2u : 4u;
 
@@ -1214,11 +1215,21 @@ bool RifeEngine::upload_impl(const uint8_t* frame, int slot, GpuFrame& out, std:
         }
     }
 
+    std::unique_lock<std::mutex> held;   // tampons de la netteté : jusqu'à la fin de l'exécution
+    const bool sharpening = sharpen && sharp_slot >= 0;
+    if (sharpening)
+    {
+        held = sharpen->lock();
+        sharpen->record(cmd, raw_gpu, out_ring[sharp_slot]);
+    }
+
     if (cmd.submit_and_wait() != 0)
     {
         error = "échec d'exécution GPU (conversion YUV -> RGB)";
         return false;
     }
+    if (sharpening)
+        out_alloc->invalidate(out_ring[sharp_slot].data);
     out.id = ++upload_seq;
     out.ready = true;
     return true;
@@ -2154,9 +2165,10 @@ bool RifeEngine::convert_and_download(ncnn::VkCompute& cmd, const ncnn::VkMat& o
     ncnn::VkMat yuvf;
     yuvf.create((int)fmt.total_samples(), (size_t)4u, 1, blob_vkallocator);
     ncnn::VkMat packed;
-    if (out_slot < 0)
+    const bool sharpening = sharpen && out_slot >= 0;
+    if (out_slot < 0 || sharpening)
         packed.create(words, (size_t)4u, 1, blob_vkallocator);
-    if (yuvf.empty() || (out_slot < 0 && packed.empty()))
+    if (yuvf.empty() || ((out_slot < 0 || sharpening) && packed.empty()))
     {
         error = "allocation mémoire GPU impossible (download)";
         return false;
@@ -2194,24 +2206,39 @@ bool RifeEngine::convert_and_download(ncnn::VkCompute& cmd, const ncnn::VkMat& o
     // sortie différée : empaquetage écrit directement dans le tampon de l'anneau (mémoire visible du CPU)
     const int slot = out_slot;
     out_slot = -1;
-    {
+    auto pack = [&](const ncnn::VkMat& target, int first_word) {
         std::vector<ncnn::VkMat> bindings(2);
         bindings[0] = yuvf;
-        bindings[1] = slot >= 0 ? out_ring[slot] : packed;
+        bindings[1] = target;
 
-        std::vector<ncnn::vk_constant_type> constants(5);
+        std::vector<ncnn::vk_constant_type> constants(6);
         constants[0].i = (int)fmt.total_samples();
         constants[1].i = words;
         constants[2].i = fmt.bytes_per_sample;
         constants[3].i = pack_dispatch_w;
         constants[4].f = (float)((1 << fmt.bit_depth) - 1);
+        constants[5].i = first_word;
 
         ncnn::VkMat dispatcher;
         dispatcher.w = pack_dispatch_w;
-        dispatcher.h = (words + pack_dispatch_w - 1) / pack_dispatch_w;
+        dispatcher.h = (words - first_word + pack_dispatch_w - 1) / pack_dispatch_w;
         dispatcher.c = 1;
         cmd.record_pipeline(pipeline_pack, bindings, constants, dispatcher);
+    };
+    std::unique_lock<std::mutex> held;   // tampons de la netteté : jusqu'à la fin de l'exécution
+    if (sharpening)
+    {
+        // luma accentuée écrite dans l'anneau par la netteté (dernier mot commun avec la chroma compris), chroma à part
+        const int per_word = 4 / fmt.bytes_per_sample;
+        const int luma_words = (int)((fmt.luma_samples() + per_word - 1) / per_word);
+        held = sharpen->lock();
+        pack(packed, 0);
+        sharpen->record(cmd, packed, out_ring[slot]);
+        if (luma_words < words)
+            pack(out_ring[slot], luma_words);
     }
+    else
+        pack(slot >= 0 ? out_ring[slot] : packed, 0);
 
     if (slot >= 0)
     {

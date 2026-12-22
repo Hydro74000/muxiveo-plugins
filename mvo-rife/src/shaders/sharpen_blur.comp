@@ -1,22 +1,22 @@
 // Muxiveo — Netteté : G(y, σ 1,0) séparable, rayon 4, bords en miroir sans répétition.
-// dir 0 : luma brute (codes) -> lissage horizontal ; dir 1 : lissage vertical du résultat précédent.
+// Chaque groupe 8 × 8 lit une fois ses 16 × 16 échantillons, puis lisse les lignes et les colonnes en mémoire partagée.
 
 #version 450
 
 layout (binding = 0) readonly buffer raw_blob { uint raw_data[]; };
-layout (binding = 1) readonly buffer src_blob { float src_data[]; };
-layout (binding = 2) writeonly buffer dst_blob { float dst_data[]; };
+layout (binding = 1) writeonly buffer dst_blob { float dst_data[]; };
 
 layout (push_constant) uniform parameter
 {
     int w;
     int h;
     int bytes_per_sample;
-    int dir;
-    int src_row0;   // première ligne gardée dans src
     int dst_row0;   // première ligne écrite
     int dst_rows;
 } p;
+
+shared float s_y[16 * 16];
+shared float s_h[8 * 16];
 
 const float K[5] = float[5](0.39894345, 0.24197143, 0.053991124, 0.0044318615, 0.00013383062);
 
@@ -33,6 +33,11 @@ float fetch(int idx)
 
 int mirror(int i, int n)
 {
+    if (n > 16)   // cas courant, sans division : |i| < 2 (n − 1), les rayons ne dépassant pas 8
+    {
+        i = abs(i);
+        return i >= n ? 2 * (n - 1) - i : i;
+    }
     if (n == 1)
         return 0;
     int period = 2 * (n - 1);
@@ -42,24 +47,30 @@ int mirror(int i, int n)
 
 void main()
 {
+    int n0 = int(gl_LocalInvocationIndex);
+    int x0 = int(gl_WorkGroupID.x) * 8;
+    int r0 = int(gl_WorkGroupID.y) * 8;
+    int y0 = p.dst_row0 + r0;
+    int lines = min(8, p.dst_rows - r0) + 8;
+    for (int n = n0; n < 16 * lines; n += 64)
+        s_y[n] = fetch(mirror(y0 - 4 + n / 16, p.h) * p.w + mirror(x0 - 4 + n % 16, p.w));
+    barrier();
+    for (int n = n0; n < 8 * lines; n += 64)
+    {
+        int c = (n / 8) * 16 + n % 8 + 4;
+        float s = K[0] * s_y[c];
+        for (int i = 1; i <= 4; i++)
+            s += K[i] * (s_y[c - i] + s_y[c + i]);
+        s_h[n] = s;
+    }
+    barrier();
     int x = int(gl_GlobalInvocationID.x);
     int r = int(gl_GlobalInvocationID.y);
-    if (x >= p.w || r >= p.dst_rows || gl_GlobalInvocationID.z >= 1)
+    if (x >= p.w || r >= p.dst_rows)
         return;
-    int y = p.dst_row0 + r;
-    float s;
-    if (p.dir == 0)
-    {
-        int row = y * p.w;
-        s = K[0] * fetch(row + x);
-        for (int i = 1; i <= 4; i++)
-            s += K[i] * (fetch(row + mirror(x - i, p.w)) + fetch(row + mirror(x + i, p.w)));
-    }
-    else
-    {
-        s = K[0] * src_data[(y - p.src_row0) * p.w + x];
-        for (int i = 1; i <= 4; i++)
-            s += K[i] * (src_data[(mirror(y - i, p.h) - p.src_row0) * p.w + x] + src_data[(mirror(y + i, p.h) - p.src_row0) * p.w + x]);
-    }
+    int c = (r - r0 + 4) * 8 + x - x0;
+    float s = K[0] * s_h[c];
+    for (int i = 1; i <= 4; i++)
+        s += K[i] * (s_h[c - 8 * i] + s_h[c + 8 * i]);
     dst_data[r * p.w + x] = s;
 }
