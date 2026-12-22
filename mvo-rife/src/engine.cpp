@@ -8,10 +8,12 @@
 #include "graph_fusion.h"
 #include "flow_pruning.h"
 #include "residual_add.h"
+#include "warp_blend.h"
 #include "datareader.h"
 #include "modelbin.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -266,16 +268,29 @@ private:
     mutable size_t cursor = 0;
 };
 
+// Couches propres au moteur : même table pour les réseaux et pour --capabilities.
+struct CustomLayer { const char* name; ncnn::layer_creator_func create; };
+static const CustomLayer CUSTOM_LAYERS[] = {
+    {"rife.Warp", Warp_layer_creator}, {"rife.AddRelu", AddRelu_layer_creator}, {"mvo.WarpBlend", WarpBlend_layer_creator}};
+
+std::vector<std::string> RifeEngine::custom_layers()
+{
+    std::vector<std::string> names;
+    for (const CustomLayer& layer : CUSTOM_LAYERS)
+        names.push_back(layer.name);
+    return names;
+}
+
 // Réseau RIFE v4 (param + poids) ; uhd : graphe réécrit pour un flux à demi-résolution.
 static bool load_flownet(ncnn::Net& net, const ncnn::Option& opt, ncnn::VulkanDevice* vkdev,
                          const std::filesystem::path& dir, bool uhd, bool check_shared,
-                         bool& shared_heads, std::string& error)
+                         bool& shared_heads, ModelFingerprint* fingerprint, std::string& error)
 {
     shared_heads = false;
     net.opt = opt;
     net.set_vulkan_device(vkdev);
-    net.register_custom_layer("rife.Warp", Warp_layer_creator);
-    net.register_custom_layer("rife.AddRelu", AddRelu_layer_creator);
+    for (const CustomLayer& layer : CUSTOM_LAYERS)
+        net.register_custom_layer(layer.name, layer.create);
 
     const std::filesystem::path param_path = dir / "flownet.param";
     const std::filesystem::path model_path = dir / "flownet.bin";
@@ -308,6 +323,8 @@ static bool load_flownet(ncnn::Net& net, const ncnn::Option& opt, ncnn::VulkanDe
         error = "lecture des poids impossible : " + model_path.u8string();
         return false;
     }
+    if (fingerprint)
+        *fingerprint = {sha256_hex(param.data(), param.size()), sha256_hex(bytes.data(), bytes.size())};
     // Le graphe et les poids restent ceux du fichier si la preuve de non-usage,
     // la disposition des poids ou la consommation complète du binaire échouent.
     std::string pruned_param;
@@ -377,7 +394,7 @@ bool RifeEngine::load_model(const std::filesystem::path& dir, int _padding, bool
 {
     padding = std::max(1, _padding);
     bool shared = false;
-    if (!load_flownet(flownet, opt, vkdev, dir, uhd, feature_cache_on, shared, error))
+    if (!load_flownet(flownet, opt, vkdev, dir, uhd, feature_cache_on, shared, fingerprints_on ? &fingerprints[0] : nullptr, error))
         return false;
     identify_head_blobs(flownet, 0);
     head_cache[0].shared = shared && head_cache[0].blob[0] >= 0 && head_cache[0].blob[1] >= 0;
@@ -387,7 +404,8 @@ bool RifeEngine::load_model(const std::filesystem::path& dir, int _padding, bool
 bool RifeEngine::load_large_motion_model(const std::filesystem::path& dir, std::string& error)
 {
     bool shared = false;
-    lm_loaded = load_flownet(flownet_lm, opt, vkdev, dir, true, feature_cache_on, shared, error);
+    lm_loaded = load_flownet(flownet_lm, opt, vkdev, dir, true, feature_cache_on, shared,
+                             fingerprints_on ? &fingerprints[1] : nullptr, error);
     if (!lm_loaded)
         flownet_lm.clear();
     else
@@ -1342,8 +1360,10 @@ bool RifeEngine::infer_rife(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const 
                             ncnn::VkMat& out, std::string& error, bool large, uint64_t a_id, uint64_t b_id, int flip)
 {
     TrtBackend*& backend = large ? trt_lm : trt;
+    NetworkTrace& trace = traces[large ? 1 : 0];
     if (backend)
     {
+        const auto started = std::chrono::steady_clock::now();
         // Les entrées d'une même paire ne changent pas avec t. Une variante transformée
         // sans identité explicite invalide le cache avant toute réutilisation ultérieure.
         TrtInputs& cached = trt_inputs[large ? 1 : 0];
@@ -1394,12 +1414,16 @@ bool RifeEngine::infer_rife(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const 
         if (backend->infer(t, trt_error, reverse, flip == 0 ? a_id : 0, flip == 0 ? b_id : 0))
         {
             out = backend->output();
+            if (trace.trt++ == 0)
+                trace.first_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
             return true;
         }
         // Jamais d'échec d'encodage à cause du plugin : inférence ncnn pour la suite.
         fprintf(stderr, "warning: inférence TensorRT désactivée (%s) : inférence Vulkan pour la suite\n", trt_error.c_str());
         backend = nullptr;
+        trace.switched_at = trace.trt;
     }
+    trace.vulkan++;
     ncnn::VkMat timestep;
     return record_timestep(cmd, t, timestep, error)
            && record_network(large ? flownet_lm : flownet, cmd, in0, in1, timestep, out, error, a_id, b_id, flip);

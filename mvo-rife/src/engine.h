@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "model_fingerprint.h"
 #include "selector_weights.h"
 #include "y4m.h"
 
@@ -99,6 +100,9 @@ public:
     bool load_large_motion_model(const std::filesystem::path& dir, std::string& error);
     bool configure(const FrameFormat& fmt, const ColorParams& color, std::string& error);
 
+    // Types de couches ajoutés à ncnn que ce moteur sait exécuter (types admis dans flownet.param).
+    static std::vector<std::string> custom_layers();
+
     // TTA (test-time augmentation) : 1 = désactivé ; 2 = + sens temporel inverse ;
     // 4 = + retournement horizontal ; 8 = + retournements vertical et double.
     // Sorties moyennées (fp32) ; coût x n, VRAM d'une seule variante.
@@ -140,6 +144,12 @@ public:
     }
     int64_t selector_frames_nv() const { return sel_frames_nv; }
     bool large_motion() const { return lm_loaded; }
+    // Chemin réellement suivi par un réseau : inférences TensorRT, puis Vulkan ; rang de la bascule (−1 : aucune).
+    struct NetworkTrace { int64_t trt = 0, vulkan = 0, switched_at = -1; double first_ms = 0.0; };
+    const NetworkTrace& network_trace(bool large) const { return traces[large ? 1 : 0]; }
+    // Empreintes des fichiers de modèle relevées au chargement de chaque réseau (avant load_model).
+    void set_fingerprints(bool on) { fingerprints_on = on; }
+    const ModelFingerprint& fingerprint(bool large) const { return fingerprints[large ? 1 : 0]; }
     // Paires (trames source consécutives) traitées / avec grands mouvements.
     int64_t large_motion_pairs_total() const { return lm_pairs_total; }
     int64_t large_motion_pairs_active() const { return lm_pairs_active; }
@@ -272,6 +282,9 @@ private:
     // possèdent chacun leurs tampons ; une adresse Vulkan recyclée ne sert jamais de clé.
     struct TrtInputs { uint64_t id[2] = {0, 0}; int flip = -1; };
     TrtInputs trt_inputs[2];
+    NetworkTrace traces[2];
+    bool fingerprints_on = false;
+    ModelFingerprint fingerprints[2];
     struct HeadCache
     {
         struct Entry

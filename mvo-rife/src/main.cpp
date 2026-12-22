@@ -844,6 +844,10 @@ static int print_capabilities(const Options& o, const fs::path& exe_dir)
             + "\", \"models\": [";
     for (size_t i = 0; i < models.size(); i++)
         json += std::string(i ? ", " : "") + "\"" + json_escape(models[i]) + "\"";
+    json += "], \"custom_layers\": [";
+    const std::vector<std::string> layers = RifeEngine::custom_layers();
+    for (size_t i = 0; i < layers.size(); i++)
+        json += std::string(i ? ", " : "") + "\"" + json_escape(layers[i]) + "\"";
     json += "], \"selector\": {\"format\": " + std::to_string(SELECTOR_WEIGHTS_FORMAT) + ", \"status\": \""
             + (weights_ok ? std::string("ok") : json_escape(weights_error)) + "\", \"families\": [";
     const std::vector<std::string> families = selector_families(weights);
@@ -1354,6 +1358,8 @@ static int run(const Options& o, const fs::path& exe_dir)
     const int OUT_SLOTS = o.sharpen > 0.0 ? 4 : 3;   // un de plus : trame source accentuée d'avance
     bool async_in = false;
     const int IN_SLOTS = 8;   // file de lecture (3), trame d'avance, paire courante, trame en cours de lecture
+    const bool want_trt = needs_gpu && !o.roundtrip && o.backend != "vulkan" && !o.trt_plugin.empty();
+    engine.set_fingerprints(want_trt);
     if (needs_gpu)
     {
         const int engine_gpu = o.gpu >= 0 ? o.gpu : ncnn::get_default_gpu_index();
@@ -1391,12 +1397,15 @@ static int run(const Options& o, const fs::path& exe_dir)
     // Inférence RIFE par le plugin TensorRT (GPU NVIDIA) si fourni ; repli Vulkan au moindre obstacle.
     TrtBackend trt;
     std::string backend_status;
-    if (needs_gpu && !o.roundtrip && o.backend != "vulkan" && !o.trt_plugin.empty())
+    // L'extension exécute ses propres poids : admise seulement si le modèle chargé est celui livré sous ce nom.
+    const fs::path manifest = exe_dir / "models.json";
+    if (want_trt)
     {
         std::string reason;
         if (!engine.uses_fp16())
             reason = "calcul fp32 demandé";
-        else if (trt.load(path_from_utf8(o.trt_plugin), engine.device(), o.quiet, reason)
+        else if (is_shipped_model(manifest, model_name, engine.fingerprint(false), reason)
+                 && trt.load(path_from_utf8(o.trt_plugin), engine.device(), o.quiet, reason)
                  && trt.open(model_name + (o.uhd ? "-uhd" : ""), engine.padded_width(), engine.padded_height(),
                              o.trt_cache.empty() ? default_trt_cache() : path_from_utf8(o.trt_cache), reason))
             engine.set_trt(&trt);
@@ -1407,7 +1416,16 @@ static int run(const Options& o, const fs::path& exe_dir)
     if (engine.uses_trt() && engine.large_motion())
     {
         std::string reason;
-        if (trt_large.load(path_from_utf8(o.trt_plugin), engine.device(), o.quiet, reason)
+        if (!is_shipped_model(manifest, model_name, engine.fingerprint(true), reason))
+        {
+            if (o.backend == "tensorrt")
+            {
+                fprintf(stderr, "error: inférence TensorRT indisponible (grands mouvements) : %s\n", reason.c_str());
+                return EXIT_GPU;
+            }
+            large_motion_status += " (Vulkan : " + reason + ")";
+        }
+        else if (trt_large.load(path_from_utf8(o.trt_plugin), engine.device(), o.quiet, reason)
                 && trt_large.open(model_name + "-uhd", engine.padded_width(), engine.padded_height(),
                                   o.trt_cache.empty() ? default_trt_cache() : path_from_utf8(o.trt_cache), reason))
         {
@@ -2144,6 +2162,21 @@ static int run(const Options& o, const fs::path& exe_dir)
     if (!o.quiet && engine.large_motion())
         fprintf(stderr, "info: grands mouvements : %lld paire(s) sur %lld\n", (long long)engine.large_motion_pairs_active(),
                 (long long)engine.large_motion_pairs_total());
+    // Chemin réellement suivi par chaque réseau : une bascule en cours de route n'est pas visible au démarrage.
+    if (!o.quiet && want_trt)
+        for (const bool large : {false, true})
+        {
+            const RifeEngine::NetworkTrace& trace = engine.network_trace(large);
+            if (!trace.trt && !trace.vulkan)
+                continue;
+            fprintf(stderr, "info: réseau %s : %lld inférence(s) TensorRT, %lld Vulkan", large ? "des grands mouvements" : "principal",
+                    (long long)trace.trt, (long long)trace.vulkan);
+            if (trace.trt)
+                fprintf(stderr, " | première %.1f ms", trace.first_ms);
+            if (trace.switched_at >= 0)
+                fprintf(stderr, " | bascule après %lld", (long long)trace.switched_at);
+            fputc('\n', stderr);
+        }
     const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     fprintf(stderr, "done in=%lld out=%lld interpolated=%lld scenes=%lld static=%lld seconds=%.2f exit=%d\n",
             (long long)frames_in, (long long)frames_out, (long long)interpolated,

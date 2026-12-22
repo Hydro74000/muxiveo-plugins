@@ -1,0 +1,167 @@
+// mvo.WarpBlend : out = W(in0, flux[0:2]) · σ(m) + W(in1, flux[2:4]) · (1 − σ(m)).
+// Entrées : image 0, image 1, flux (4 canaux), logits du masque (1 canal).
+// Bicubique : sémantique de grid_sample(bicubic, border, align_corners=True), celle de l'apprentissage.
+#include "warp_blend.h"
+
+#include <algorithm>
+#include <cmath>
+
+#include "command.h"
+#include "gpu.h"
+#include "pipeline.h"
+#include "warp_blend.comp.hex.h"
+
+namespace {
+enum { BILINEAR = 0, BICUBIC = 1 };
+
+inline float unit(float v) { return std::min(std::max(v, 0.f), 1.f); }
+
+// Première prise et poids d'un axe ; noyau cubique A = −0,75.
+inline int taps(float position, int size, bool cubic, float weights[4])
+{
+    // Au-delà de trois pixels hors du cadre, toutes les prises valent déjà le bord.
+    position = std::min(std::max(position, -3.f), size + 2.f);
+    const float base = std::floor(position);
+    const float t = position - base;
+    if (!cubic)
+    {
+        weights[0] = 1.f - t;
+        weights[1] = t;
+        return (int)base;
+    }
+    const float A = -0.75f, u = 1.f - t;
+    weights[0] = A * t * u * u;
+    weights[1] = ((A + 2.f) * t - (A + 3.f)) * t * t + 1.f;
+    weights[2] = ((A + 2.f) * u - (A + 3.f)) * u * u + 1.f;
+    weights[3] = A * u * t * t;
+    return (int)base - 1;
+}
+
+class WarpBlend : public ncnn::Layer
+{
+public:
+    WarpBlend()
+    {
+        one_blob_only = false;
+        support_inplace = false;
+        support_vulkan = true;
+        // Le flux est lu dans son rangement d'origine ; images et masque restent scalaires.
+        support_vulkan_packing = true;
+        support_vulkan_any_packing = true;
+    }
+
+    int load_param(const ncnn::ParamDict& pd) override
+    {
+        interpolation = pd.get(0, -1);
+        return interpolation == BILINEAR || interpolation == BICUBIC ? 0 : -1;
+    }
+
+    int create_pipeline(const ncnn::Option& opt) override
+    {
+        if (!vkdev) return 0;
+        // En FP16 « packed » seul, un pixel compacté n'est plus lisible valeur par valeur : ncnn le décompacte.
+        if (opt.use_fp16_packed && !opt.use_fp16_storage)
+            support_vulkan_packing = support_vulkan_any_packing = false;
+        std::vector<uint32_t> spirv;
+        if (ncnn::compile_spirv_module(warp_blend_comp_data, sizeof(warp_blend_comp_data), opt, spirv)) return -1;
+        std::vector<ncnn::vk_specialization_type> specializations(1);
+        specializations[0].i = interpolation;
+        pipeline = new ncnn::Pipeline(vkdev);
+        pipeline->set_optimal_local_size_xyz(16, 8, 1);
+        return pipeline->create(spirv.data(), spirv.size() * sizeof(uint32_t), specializations);
+    }
+
+    int destroy_pipeline(const ncnn::Option&) override
+    {
+        delete pipeline;
+        pipeline = nullptr;
+        return 0;
+    }
+
+    int forward(const std::vector<ncnn::Mat>& in, std::vector<ncnn::Mat>& out, const ncnn::Option& opt) const override
+    {
+        if (!valid(in)) return -1;
+        const int w = in[0].w, h = in[0].h;
+        out[0].create(w, h, 3, (size_t)4u, opt.blob_allocator);
+        if (out[0].empty()) return -100;
+        const bool cubic = interpolation == BICUBIC;
+        const int count = cubic ? 4 : 2;
+        #pragma omp parallel for num_threads(opt.num_threads)
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w; x++)
+            {
+                float side[2][3] = {{0.f, 0.f, 0.f}, {0.f, 0.f, 0.f}};
+                for (int s = 0; s < 2; s++)
+                {
+                    float wx[4], wy[4];
+                    const int x0 = taps(x + in[2].channel(2 * s).row(y)[x], w, cubic, wx);
+                    const int y0 = taps(y + in[2].channel(2 * s + 1).row(y)[x], h, cubic, wy);
+                    for (int c = 0; c < 3; c++)
+                        for (int j = 0; j < count; j++)
+                        {
+                            const float* row = in[s].channel(c).row(std::min(std::max(y0 + j, 0), h - 1));
+                            float line = 0.f;
+                            for (int i = 0; i < count; i++)
+                                line += wx[i] * unit(row[std::min(std::max(x0 + i, 0), w - 1)]);
+                            side[s][c] += wy[j] * line;
+                        }
+                }
+                const float m = 1.f / (1.f + std::exp(-in[3].row(y)[x]));
+                for (int c = 0; c < 3; c++)
+                    out[0].channel(c).row(y)[x] = unit(side[0][c] * m + side[1][c] * (1.f - m));
+            }
+        }
+        return 0;
+    }
+
+    int forward(const std::vector<ncnn::VkMat>& in, std::vector<ncnn::VkMat>& out, ncnn::VkCompute& cmd,
+                const ncnn::Option& opt) const override
+    {
+        if (!pipeline || !valid(in)) return -1;
+        const ncnn::VkMat& flow = in[2];
+        const size_t scalar = in[0].elemsize;
+        // Images de même pas ; flux et masque au même type que les images, le flux compacté ou non.
+        if (in[0].elempack != 1 || in[1].elempack != 1 || in[3].elempack != 1 || in[1].elemsize != scalar
+            || in[3].elemsize != scalar || in[1].cstep != in[0].cstep || flow.elemsize != scalar * flow.elempack
+            || (flow.elempack != 1 && flow.elempack != 4)) return -1;
+        out[0].create(in[0].w, in[0].h, 3, scalar, 1, opt.blob_vkallocator);
+        if (out[0].empty()) return -100;
+        std::vector<ncnn::vk_constant_type> constants(6);
+        constants[0].i = in[0].w;
+        constants[1].i = in[0].h;
+        constants[2].i = (int)in[0].cstep;
+        constants[3].i = (int)out[0].cstep;
+        // Écart entre pixels voisins, puis entre composantes d'un même pixel du flux.
+        constants[4].i = flow.elempack;
+        constants[5].i = flow.elempack == 4 ? 1 : (int)flow.cstep;
+        ncnn::VkMat dispatch;
+        dispatch.w = in[0].w;
+        dispatch.h = in[0].h;
+        dispatch.c = 1;
+        cmd.record_pipeline(pipeline, {in[0], in[1], flow, in[3], out[0]}, constants, dispatch);
+        return 0;
+    }
+
+private:
+    template<typename M>
+    static bool valid(const std::vector<M>& in)
+    {
+        if (in.size() != 4) return false;
+        const int channels[4] = {3, 3, 4, 1};
+        for (int i = 0; i < 4; i++)
+        {
+            // Un masque à un seul canal peut arriver en deux dimensions.
+            const bool flat = i == 3 && in[i].dims == 2;
+            if ((in[i].dims != 3 && !flat) || in[i].w != in[0].w || in[i].h != in[0].h
+                || (!flat && in[i].c * in[i].elempack != channels[i])) return false;
+        }
+        return true;
+    }
+
+    int interpolation = -1;
+    ncnn::Pipeline* pipeline = nullptr;
+};
+}
+
+DEFINE_LAYER_CREATOR(WarpBlend)

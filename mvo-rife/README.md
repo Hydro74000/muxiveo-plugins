@@ -23,6 +23,12 @@ Muxiveo : l'application retient la version la plus récente dont le contrat (`--
   sans arrondi intermédiaire ; la trame est arrondie une seule fois, à l'écriture (10 bits, ou 8 avec
   `--output-depth 8`), avec un tramage de ±½ code en 10 bits. Les codes non modifiés sont rendus exactement.
 - Sans ces options, sorties identiques à la 1.15.1.
+- Couche `mvo.WarpBlend` : les deux déformations finales et leur mélange en une passe, bilinéaire ou bicubique, pour
+  les prochains modèles ; modèles actuels inchangés au bit près.
+- TensorRT réservé aux modèles livrés : `flownet.param` et `flownet.bin` doivent porter les empreintes de
+  `models.json`, sinon Vulkan (`auto`) ou refus (`tensorrt`). Un dossier homonyme aux poids différents donnait
+  l'image de l'extension, pas la sienne.
+- Bilan par réseau en fin d'exécution : inférences TensorRT et Vulkan, rang d'une éventuelle bascule.
 
 ## Nouveautés 1.15.1
 
@@ -332,6 +338,8 @@ muxiveo-rife --trt-plugin <dossier du plugin> [--trt-cache <dossier>] [--backend
   `info: inférence RIFE : …` donne le moteur retenu ou la raison du repli. Une erreur du plugin en cours de
   traitement bascule sur Vulkan pour la suite (une ligne `warning`) : le traitement n'échoue jamais à cause de lui.
   `tensorrt` : erreur (code 3) si TensorRT est indisponible.
+- L'extension exécute ses propres poids : elle n'est utilisée que si les fichiers du modèle chargé sont ceux de
+  `models.json`, livré à côté de l'exécutable (contrôle répété pour le réseau des grands mouvements).
 - Modèles fournis par le plugin : `rife-v4.6`, `rife-v4.15`, `rife-v4.15-lite` et leurs variantes `--uhd` ;
   calcul fp16 (avec `--fp32`, inférence Vulkan).
 - `--list-gpus` indique `trt_compatible` (Turing ou plus récent, pilote NVIDIA 575 ou plus récent), et avec
@@ -414,7 +422,7 @@ refusée avec le code `1` avant toute écriture. Le pipeline Muxiveo utilise
 `muxiveo-rife --capabilities` écrit sur stdout, sans initialiser le GPU, un JSON : `contract` (flux y4m, règle du
 nombre de trames, lignes `info` / `progress` / `done` sur stderr, codes de sortie ; incrémenté seulement à une
 rupture), `version`, `options` reconnues, `engines`, `tta`, `backends`, `trt_abi`, `models` présents dans
-`rife-models/`, et `selector` (`format`, `status` = `ok` ou raison, `families`). Muxiveo valide les réglages
+`rife-models/`, `custom_layers` (couches propres au moteur admises dans `flownet.param`) et `selector` (`format`, `status` = `ok` ou raison, `families`). Muxiveo valide les réglages
 d'après ces capacités.
 
 Les préréglages proposés par Muxiveo (Rapide, Équilibré, Qualité, Ultra, Light : identifiants fixes, libellés
@@ -430,6 +438,7 @@ Aucun SDK Vulkan requis : ncnn charge le pilote dynamiquement (`NCNN_SIMPLEVK`).
 cmake -S mvo-rife -B build/mvo-rife -G Ninja
 cmake --build build/mvo-rife                     # copie aussi rife-models/selector.txt
 python3 mvo-rife/scripts/fetch_models.py build/mvo-rife/rife-models
+cmake --build build/mvo-rife --target graph_runner   # tests de couches (MUXIVEO_GRAPH_RUNNER=<chemin>, facultatif)
 MUXIVEO_RIFE_BIN=build/mvo-rife/muxiveo-rife pytest mvo-rife/tests     # GPU Vulkan (llvmpipe accepté)
 python3 mvo-rife/scripts/package.py linux-x86_64 build/mvo-rife/muxiveo-rife build/dist
 ```

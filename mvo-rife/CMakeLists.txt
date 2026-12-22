@@ -91,7 +91,7 @@ set(MUXIVEO_RIFE_SHADERS
     tta_flip tta_accumulate tta_resolve
     mc_luma mc_down mc_blur mc_search mc_median mc_recon mc_filter mc_region mc_blend mc_motion
     nv_flow nv_splat nv_warp sel_stats sel_weights sel_blend
-    trt_pack residual_add
+    trt_pack residual_add warp_blend
     restore_yuv_to_rgb restore_luma_area restore_resize restore_assemble restore_tile restore_rgb_to_yuv_aa restore_copy restore_fixed16 restore_median_luma restore_flow_compose
     sharpen_blur sharpen_tensor sharpen_hist sharpen_sigma sharpen_maxrgb sharpen_apply
 )
@@ -117,6 +117,8 @@ add_executable(muxiveo-rife
     src/graph_fusion.cpp
     src/flow_pruning.cpp
     src/residual_add.cpp
+    src/warp_blend.cpp
+    src/model_fingerprint.cpp
     src/y4m.cpp
     src/warp.cpp
     src/uhd.cpp
@@ -156,12 +158,28 @@ elseif(NOT APPLE)
     endif()
 endif()
 
+# Outil de test : graphe quelconque exécuté sur des tenseurs bruts (cmake --build … --target graph_runner)
+add_executable(graph_runner EXCLUDE_FROM_ALL
+    tests/graph_runner.cpp src/warp.cpp src/warp_blend.cpp src/residual_add.cpp
+    ${CMAKE_CURRENT_BINARY_DIR}/warp.comp.hex.h ${CMAKE_CURRENT_BINARY_DIR}/warp_pack4.comp.hex.h
+    ${CMAKE_CURRENT_BINARY_DIR}/warp_rgb3.comp.hex.h ${CMAKE_CURRENT_BINARY_DIR}/warp_blend.comp.hex.h
+    ${CMAKE_CURRENT_BINARY_DIR}/residual_add.comp.hex.h
+)
+target_include_directories(graph_runner PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(graph_runner PRIVATE ncnn Threads::Threads ${CMAKE_DL_LIBS})
+
 # Poids du sélecteur (données, lus au lancement) à côté des modèles : build et installation.
 add_custom_command(TARGET muxiveo-rife POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:muxiveo-rife>/rife-models
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/selector/selector.txt
             $<TARGET_FILE_DIR:muxiveo-rife>/rife-models/selector.txt
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/models.json
+            $<TARGET_FILE_DIR:muxiveo-rife>/models.json
     VERBATIM)
+# Une copie POST_BUILD ne suit que l'édition de liens : la relancer quand ces données changent seules.
+set_property(TARGET muxiveo-rife APPEND PROPERTY LINK_DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/selector/selector.txt ${CMAKE_CURRENT_SOURCE_DIR}/models.json)
 
 install(TARGETS muxiveo-rife RUNTIME DESTINATION .)
 install(FILES selector/selector.txt DESTINATION rife-models)
+install(FILES models.json DESTINATION .)

@@ -162,7 +162,7 @@ bool rewrite(std::vector<Layer>& layers, const std::set<size_t>& selected,
              const std::vector<unsigned char>& data, std::vector<unsigned char>& output)
 {
     const std::set<std::string> weightless{"Input", "Split", "Concat", "Interp", "PixelShuffle", "Crop",
-        "ReLU", "BinaryOp", "rife.Warp", "Sigmoid", "Eltwise"};
+        "ReLU", "BinaryOp", "rife.Warp", "mvo.WarpBlend", "Sigmoid", "Eltwise"};
     size_t position = 0;
     for (size_t i = 0; i < layers.size(); i++)
     {
