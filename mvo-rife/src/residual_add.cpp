@@ -66,7 +66,9 @@ public:
         const size_t count = a.total() * a.elempack;
         if (!pipeline || a.dims != b.dims || a.w != b.w || a.h != b.h || a.d != b.d || a.c != b.c
             || a.elempack != b.elempack || a.elemsize != b.elemsize || a.cstep != b.cstep
-            || count % 4 != 0 || (a.elempack != 1 && a.elempack != 4))
+            || count % 4 != 0 || (a.elempack != 1 && a.elempack != 4)
+            // 4K en FP32 : plus de 65 535 groupes, limite de certains GPU (Intel) sur cet axe.
+            || (count / 4 + 63) / 64 > vkdev->info.max_workgroup_count_x())
         {
             const int result = add[1]->forward(in, out, cmd, opt);
             return result ? result : relu[1]->forward_inplace(out[0], cmd, opt);
