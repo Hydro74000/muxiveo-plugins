@@ -3,7 +3,8 @@
 Pilote le plugin comme muxiveo-rife : contexte CUDA primaire, tampons fp16 NCHW, inférence synchrone.
 Usage : python selftest.py <dossier du plugin> <modèle> <cache> [y4m 10 bits 4:2:0 BT.2020]
 Sans y4m : entrées synthétiques. Affiche la construction du moteur, le temps d'inférence moyen et
-vérifie que la sortie est finie et dans [0, 1].
+vérifie que la sortie est finie (image RGB, ou flux et masque sur 5 canaux si le modèle est dans
+``models-flow/`` ou ``flow/``).
 """
 import ctypes
 import sys
@@ -19,7 +20,7 @@ LOG = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p)
 class CreateParams(ctypes.Structure):
     _fields_ = [("struct_size", ctypes.c_uint32), ("cuda_device", ctypes.c_int), ("model_path", ctypes.c_char_p),
                 ("cache_dir", ctypes.c_char_p), ("width", ctypes.c_int), ("height", ctypes.c_int),
-                ("log", LOG), ("log_user", ctypes.c_void_p)]
+                ("log", LOG), ("log_user", ctypes.c_void_p), ("out_channels", ctypes.c_int)]
 
 
 class InferParams(ctypes.Structure):
@@ -89,18 +90,19 @@ def main() -> None:
         f1 = np.roll(f0, 8, axis=3)
 
     log = LOG(lambda _u, lvl, msg: print(("info" if lvl == 0 else "warning") + ":", msg.decode(), flush=True))
-    params = CreateParams(ctypes.sizeof(CreateParams), 0, str(model).encode(), str(cache).encode(), w, h, log, None)
+    channels = 5 if model.parent.name in ("models-flow", "flow") else 3
+    params = CreateParams(ctypes.sizeof(CreateParams), 0, str(model).encode(), str(cache).encode(), w, h, log, None, channels)
     t0 = time.perf_counter()
     session = api.create(ctypes.byref(params), err, 512)
     if not session:
         sys.exit("création impossible : " + err.value.decode())
     print(f"session prête en {time.perf_counter() - t0:.1f} s ({w}x{h})")
 
-    nbytes = 3 * w * h * 2
+    nbytes, out_bytes = 3 * w * h * 2, channels * w * h * 2
     ptrs = []
     for arr in (f0, f1, None):
         p = ctypes.c_uint64()
-        assert cu.cuMemAlloc_v2(ctypes.byref(p), ctypes.c_size_t(nbytes)) == 0
+        assert cu.cuMemAlloc_v2(ctypes.byref(p), ctypes.c_size_t(out_bytes if arr is None else nbytes)) == 0
         if arr is not None:
             assert cu.cuMemcpyHtoD_v2(p, np.ascontiguousarray(arr).ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(nbytes)) == 0
         ptrs.append(p.value)
@@ -117,8 +119,8 @@ def main() -> None:
     print(f"inférence : {1000 * (time.perf_counter() - t0) / n:.1f} ms")
     ip.t = 0.5
     assert api.infer(session, ctypes.byref(ip), err, 512)
-    out = np.empty((1, 3, h, w), dtype=np.float16)
-    assert cu.cuMemcpyDtoH_v2(out.ctypes.data_as(ctypes.c_void_p), ctypes.c_uint64(ptrs[2]), ctypes.c_size_t(nbytes)) == 0
+    out = np.empty((1, channels, h, w), dtype=np.float16)
+    assert cu.cuMemcpyDtoH_v2(out.ctypes.data_as(ctypes.c_void_p), ctypes.c_uint64(ptrs[2]), ctypes.c_size_t(out_bytes)) == 0
     o = out.astype(np.float32)
     assert np.isfinite(o).all(), "sortie non finie"
     print(f"sortie : min {o.min():.3f} max {o.max():.3f} moyenne {o.mean():.3f} ; entrées {f0.astype(np.float32).mean():.3f} / {f1.astype(np.float32).mean():.3f}")
