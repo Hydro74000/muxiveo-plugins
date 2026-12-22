@@ -1,6 +1,8 @@
 // mvo.WarpBlend : out = W(in0, flux[0:2]) · σ(m) + W(in1, flux[2:4]) · (1 − σ(m)).
 // Entrées : image 0, image 1, flux (4 canaux), logits du masque (1 canal).
 // Bicubique : sémantique de grid_sample(bicubic, border, align_corners=True), celle de l'apprentissage.
+// Sortie bornée à [0, 1], élargi aux quatre échantillons centraux des deux images : un sur-blanc ou une couleur hors
+// gamut de la source reste sur l'image interpolée, un dépassement du noyau jamais.
 #include "warp_blend.h"
 
 #include <algorithm>
@@ -9,18 +11,19 @@
 #include "command.h"
 #include "gpu.h"
 #include "pipeline.h"
+#include "unit_clamp.comp.hex.h"
 #include "warp_blend.comp.hex.h"
 
 namespace {
 enum { BILINEAR = 0, BICUBIC = 1 };
 
-inline float unit(float v) { return std::min(std::max(v, 0.f), 1.f); }
+inline float bounded(float v, float low, float high) { return std::min(std::max(v, low), high); }
 
 // Première prise et poids d'un axe ; noyau cubique A = −0,75.
 inline int taps(float position, int size, bool cubic, float weights[4])
 {
     // Au-delà de trois pixels hors du cadre, toutes les prises valent déjà le bord.
-    position = std::min(std::max(position, -3.f), size + 2.f);
+    position = bounded(position, -3.f, size + 2.f);
     const float base = std::floor(position);
     const float t = position - base;
     if (!cubic)
@@ -92,6 +95,7 @@ public:
             for (int x = 0; x < w; x++)
             {
                 float side[2][3] = {{0.f, 0.f, 0.f}, {0.f, 0.f, 0.f}};
+                float low[3] = {0.f, 0.f, 0.f}, high[3] = {1.f, 1.f, 1.f};
                 for (int s = 0; s < 2; s++)
                 {
                     float wx[4], wy[4];
@@ -103,13 +107,19 @@ public:
                             const float* row = in[s].channel(c).row(std::min(std::max(y0 + j, 0), h - 1));
                             float line = 0.f;
                             for (int i = 0; i < count; i++)
-                                line += wx[i] * unit(row[std::min(std::max(x0 + i, 0), w - 1)]);
+                            {
+                                const float v = row[std::min(std::max(x0 + i, 0), w - 1)];
+                                line += wx[i] * v;
+                                if (cubic && (i < 1 || i > 2 || j < 1 || j > 2)) continue;
+                                low[c] = std::min(low[c], v);
+                                high[c] = std::max(high[c], v);
+                            }
                             side[s][c] += wy[j] * line;
                         }
                 }
                 const float m = 1.f / (1.f + std::exp(-in[3].row(y)[x]));
                 for (int c = 0; c < 3; c++)
-                    out[0].channel(c).row(y)[x] = unit(side[0][c] * m + side[1][c] * (1.f - m));
+                    out[0].channel(c).row(y)[x] = bounded(side[0][c] * m + side[1][c] * (1.f - m), low[c], high[c]);
             }
         }
         return 0;
@@ -162,6 +172,71 @@ private:
     int interpolation = -1;
     ncnn::Pipeline* pipeline = nullptr;
 };
+
+// Sortie séparée : l'image d'entrée appartient au moteur et reste lue telle quelle par la fin du réseau.
+class Clamp : public ncnn::Layer
+{
+public:
+    Clamp()
+    {
+        one_blob_only = true;
+        support_inplace = false;
+        support_vulkan = true;
+    }
+
+    int create_pipeline(const ncnn::Option& opt) override
+    {
+        if (!vkdev) return 0;
+        std::vector<uint32_t> spirv;
+        if (ncnn::compile_spirv_module(unit_clamp_comp_data, sizeof(unit_clamp_comp_data), opt, spirv)) return -1;
+        pipeline = new ncnn::Pipeline(vkdev);
+        pipeline->set_optimal_local_size_xyz(16, 8, 1);
+        return pipeline->create(spirv.data(), spirv.size() * sizeof(uint32_t), {});
+    }
+
+    int destroy_pipeline(const ncnn::Option&) override
+    {
+        delete pipeline;
+        pipeline = nullptr;
+        return 0;
+    }
+
+    int forward(const ncnn::Mat& in, ncnn::Mat& out, const ncnn::Option& opt) const override
+    {
+        if (in.dims != 3 || in.c != 3) return -1;
+        out.create(in.w, in.h, 3, (size_t)4u, opt.blob_allocator);
+        if (out.empty()) return -100;
+        for (int c = 0; c < 3; c++)
+        {
+            const float* from = in.channel(c);
+            float* to = out.channel(c);
+            for (int i = 0; i < in.w * in.h; i++) to[i] = bounded(from[i], 0.f, 1.f);
+        }
+        return 0;
+    }
+
+    int forward(const ncnn::VkMat& in, ncnn::VkMat& out, ncnn::VkCompute& cmd, const ncnn::Option& opt) const override
+    {
+        if (!pipeline || in.dims != 3 || in.c != 3 || in.elempack != 1) return -1;
+        out.create(in.w, in.h, 3, in.elemsize, 1, opt.blob_vkallocator);
+        if (out.empty()) return -100;
+        std::vector<ncnn::vk_constant_type> constants(4);
+        constants[0].i = in.w;
+        constants[1].i = in.h;
+        constants[2].i = (int)in.cstep;
+        constants[3].i = (int)out.cstep;
+        ncnn::VkMat dispatch;
+        dispatch.w = in.w;
+        dispatch.h = in.h;
+        dispatch.c = 1;
+        cmd.record_pipeline(pipeline, {in, out}, constants, dispatch);
+        return 0;
+    }
+
+private:
+    ncnn::Pipeline* pipeline = nullptr;
+};
 }
 
 DEFINE_LAYER_CREATOR(WarpBlend)
+DEFINE_LAYER_CREATOR(Clamp)

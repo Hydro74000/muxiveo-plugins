@@ -91,7 +91,7 @@ set(MUXIVEO_RIFE_SHADERS
     tta_flip tta_accumulate tta_resolve
     mc_luma mc_down mc_blur mc_search mc_median mc_recon mc_filter mc_region mc_blend mc_motion
     nv_flow nv_splat nv_warp sel_stats sel_weights sel_blend
-    trt_pack residual_add warp_blend
+    trt_pack residual_add warp_blend unit_clamp
     restore_yuv_to_rgb restore_luma_area restore_resize restore_assemble restore_tile restore_rgb_to_yuv_aa restore_copy restore_fixed16 restore_median_luma restore_flow_compose
     sharpen_blur sharpen_tensor sharpen_hist sharpen_sigma sharpen_maxrgb sharpen_apply
 )
@@ -163,6 +163,7 @@ add_executable(graph_runner EXCLUDE_FROM_ALL
     tests/graph_runner.cpp src/warp.cpp src/warp_blend.cpp src/residual_add.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/warp.comp.hex.h ${CMAKE_CURRENT_BINARY_DIR}/warp_pack4.comp.hex.h
     ${CMAKE_CURRENT_BINARY_DIR}/warp_rgb3.comp.hex.h ${CMAKE_CURRENT_BINARY_DIR}/warp_blend.comp.hex.h
+    ${CMAKE_CURRENT_BINARY_DIR}/unit_clamp.comp.hex.h
     ${CMAKE_CURRENT_BINARY_DIR}/residual_add.comp.hex.h
 )
 target_include_directories(graph_runner PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)

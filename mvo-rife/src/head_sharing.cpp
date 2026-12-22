@@ -49,7 +49,7 @@ bool branch(const std::vector<Layer>& layers, const std::map<std::string, size_t
             if (layer.outputs.size() != 1) return false;
             if (layer.kind == "Convolution") conv++;
             else if (layer.kind == "Deconvolution") deconv++;
-            else if (layer.kind != "Crop") return false;
+            else if (layer.kind != "Crop" && layer.kind != "mvo.Clamp") return false;
             path.push_back(found->second);
         }
         blob = layer.inputs[0];
@@ -110,7 +110,7 @@ HeadSharingProof::HeadSharingProof(const std::string& param)
         }
         const std::set<std::string> no_weights = {"Input", "Split", "Crop", "Interp", "Concat", "PixelShuffle",
                                                 "BinaryOp", "Eltwise", "Sigmoid", "ReLU", "Clip", "rife.Warp",
-                                                "rife.AddRelu", "mvo.WarpBlend"};
+                                                "rife.AddRelu", "mvo.WarpBlend", "mvo.Clamp"};
         for (size_t i = 0; i < layers.size(); i++)
         {
             const Layer& layer = layers[i];

@@ -32,17 +32,16 @@ float flow_at(int pixel, int component)
     return float(buffer_ld1(flow_data, pixel * p.flow_pixel + component * p.flow_component));
 }
 
-// Chaque échantillon est borné avant la pondération, comme à l'apprentissage.
 vec3 image0(int at)
 {
-    return clamp(vec3(float(buffer_ld1(image0_data, at)), float(buffer_ld1(image0_data, p.cstep + at)),
-                      float(buffer_ld1(image0_data, 2 * p.cstep + at))), 0.f, 1.f);
+    return vec3(float(buffer_ld1(image0_data, at)), float(buffer_ld1(image0_data, p.cstep + at)),
+                float(buffer_ld1(image0_data, 2 * p.cstep + at)));
 }
 
 vec3 image1(int at)
 {
-    return clamp(vec3(float(buffer_ld1(image1_data, at)), float(buffer_ld1(image1_data, p.cstep + at)),
-                      float(buffer_ld1(image1_data, 2 * p.cstep + at))), 0.f, 1.f);
+    return vec3(float(buffer_ld1(image1_data, at)), float(buffer_ld1(image1_data, p.cstep + at)),
+                float(buffer_ld1(image1_data, 2 * p.cstep + at)));
 }
 
 // Noyau cubique A = −0,75 ; t : position entre la deuxième et la troisième prise.
@@ -69,6 +68,8 @@ void main()
     const vec2 t0 = pos0 - base0, t1 = pos1 - base1;
 
     vec3 side0 = vec3(0.f), side1 = vec3(0.f);
+    // Bornes de la sortie : [0, 1], élargi aux quatre échantillons centraux des deux images (voir warp_blend.cpp).
+    vec3 lowest = vec3(0.f), highest = vec3(1.f);
     if (interpolation == 1)
     {
         const vec4 wx0 = cubic(t0.x), wy0 = cubic(t0.y), wx1 = cubic(t1.x), wy1 = cubic(t1.y);
@@ -78,10 +79,15 @@ void main()
         const ivec4 y1 = clamp(ivec4(int(base1.y)) + ivec4(-1, 0, 1, 2), 0, p.h - 1) * p.w;
         for (int j = 0; j < 4; j++)
         {
-            side0 += wy0[j] * (wx0.x * image0(y0[j] + x0.x) + wx0.y * image0(y0[j] + x0.y)
-                             + wx0.z * image0(y0[j] + x0.z) + wx0.w * image0(y0[j] + x0.w));
-            side1 += wy1[j] * (wx1.x * image1(y1[j] + x1.x) + wx1.y * image1(y1[j] + x1.y)
-                             + wx1.z * image1(y1[j] + x1.z) + wx1.w * image1(y1[j] + x1.w));
+            const vec3 a = image0(y0[j] + x0.y), b = image0(y0[j] + x0.z);
+            const vec3 c = image1(y1[j] + x1.y), d = image1(y1[j] + x1.z);
+            side0 += wy0[j] * (wx0.x * image0(y0[j] + x0.x) + wx0.y * a + wx0.z * b + wx0.w * image0(y0[j] + x0.w));
+            side1 += wy1[j] * (wx1.x * image1(y1[j] + x1.x) + wx1.y * c + wx1.z * d + wx1.w * image1(y1[j] + x1.w));
+            if (j == 1 || j == 2)
+            {
+                lowest = min(lowest, min(min(a, b), min(c, d)));
+                highest = max(highest, max(max(a, b), max(c, d)));
+            }
         }
     }
     else
@@ -90,14 +96,19 @@ void main()
         const ivec2 y0 = clamp(ivec2(int(base0.y)) + ivec2(0, 1), 0, p.h - 1) * p.w;
         const ivec2 x1 = clamp(ivec2(int(base1.x)) + ivec2(0, 1), 0, p.w - 1);
         const ivec2 y1 = clamp(ivec2(int(base1.y)) + ivec2(0, 1), 0, p.h - 1) * p.w;
-        side0 = (1.f - t0.y) * ((1.f - t0.x) * image0(y0.x + x0.x) + t0.x * image0(y0.x + x0.y))
-              + t0.y * ((1.f - t0.x) * image0(y0.y + x0.x) + t0.x * image0(y0.y + x0.y));
-        side1 = (1.f - t1.y) * ((1.f - t1.x) * image1(y1.x + x1.x) + t1.x * image1(y1.x + x1.y))
-              + t1.y * ((1.f - t1.x) * image1(y1.y + x1.x) + t1.x * image1(y1.y + x1.y));
+        for (int j = 0; j < 2; j++)
+        {
+            const vec3 a = image0(y0[j] + x0.x), b = image0(y0[j] + x0.y);
+            const vec3 c = image1(y1[j] + x1.x), d = image1(y1[j] + x1.y);
+            side0 += (j == 0 ? 1.f - t0.y : t0.y) * ((1.f - t0.x) * a + t0.x * b);
+            side1 += (j == 0 ? 1.f - t1.y : t1.y) * ((1.f - t1.x) * c + t1.x * d);
+            lowest = min(lowest, min(min(a, b), min(c, d)));
+            highest = max(highest, max(max(a, b), max(c, d)));
+        }
     }
 
     const float m = 1.f / (1.f + exp(-float(buffer_ld1(mask_data, at))));
-    const vec3 v = clamp(side0 * m + side1 * (1.f - m), 0.f, 1.f);
+    const vec3 v = clamp(side0 * m + side1 * (1.f - m), lowest, highest);
     buffer_st1(top_data, at, afp(v.x));
     buffer_st1(top_data, p.out_cstep + at, afp(v.y));
     buffer_st1(top_data, 2 * p.out_cstep + at, afp(v.z));

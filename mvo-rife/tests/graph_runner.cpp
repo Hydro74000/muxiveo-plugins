@@ -43,6 +43,7 @@ int run(int argc, char** argv)
     net.register_custom_layer("rife.Warp", Warp_layer_creator);
     net.register_custom_layer("rife.AddRelu", AddRelu_layer_creator);
     net.register_custom_layer("mvo.WarpBlend", WarpBlend_layer_creator);
+    net.register_custom_layer("mvo.Clamp", Clamp_layer_creator);
     if (net.load_param(argv[1]) || net.load_model(argv[2])) return 3;
 
     int i = 7;

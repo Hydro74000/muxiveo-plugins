@@ -1,0 +1,33 @@
+// Image RGB bornée à [0, 1] pour l'entrée du réseau.
+
+#version 450
+
+#if NCNN_fp16_storage
+#extension GL_EXT_shader_16bit_storage: require
+#endif
+#if NCNN_fp16_arithmetic
+#extension GL_EXT_shader_explicit_arithmetic_types_float16: require
+#endif
+
+layout (binding = 0) readonly buffer bottom_blob { sfp bottom_data[]; };
+layout (binding = 1) writeonly buffer top_blob { sfp top_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int w;
+    int h;
+    int cstep;
+    int out_cstep;
+} p;
+
+void main()
+{
+    const int gx = int(gl_GlobalInvocationID.x);
+    const int gy = int(gl_GlobalInvocationID.y);
+    if (gx >= p.w || gy >= p.h)
+        return;
+
+    const int at = gy * p.w + gx;
+    for (int c = 0; c < 3; c++)
+        buffer_st1(top_data, c * p.out_cstep + at, clamp(buffer_ld1(bottom_data, c * p.cstep + at), afp(0.f), afp(1.f)));
+}

@@ -23,8 +23,10 @@ Muxiveo : l'application retient la version la plus récente dont le contrat (`--
   sans arrondi intermédiaire ; la trame est arrondie une seule fois, à l'écriture (10 bits, ou 8 avec
   `--output-depth 8`), avec un tramage de ±½ code en 10 bits. Les codes non modifiés sont rendus exactement.
 - Sans ces options, sorties identiques à la 1.15.1.
-- Couche `mvo.WarpBlend` : les deux déformations finales et leur mélange en une passe, bilinéaire ou bicubique, pour
-  les prochains modèles ; modèles actuels inchangés au bit près.
+- **Modèle `rife-v4.15-mvo2`** : mvo1 réappris avec deux déformations finales bicubiques ; grain et détail fin de la
+  source mieux conservés sur les images interpolées. Fin du réseau en une passe (`mvo.WarpBlend`), images bornées à
+  [0, 1] à l'entrée du réseau comme à l'apprentissage (`mvo.Clamp`) ; sur-blancs et couleurs hors gamut de la source
+  conservés en sortie. Autres modèles inchangés au bit près.
 - TensorRT réservé aux modèles livrés : `flownet.param` et `flownet.bin` doivent porter les empreintes de
   `models.json`, sinon Vulkan (`auto`) ou refus (`tensorrt`). Un dossier homonyme aux poids différents donnait
   l'image de l'extension, pas la sienne.

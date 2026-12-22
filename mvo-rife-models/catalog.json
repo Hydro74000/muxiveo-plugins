@@ -1,6 +1,6 @@
 {
   "name": "mvo-rife-models",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "licenses": ["LICENSES/MIT-Practical-RIFE.txt"],
   "models": {
     "rife-v4.15-mvo1": {
@@ -13,6 +13,19 @@
                         "sha256": "b34d42adf09ef84ea651e976500a3d305bcb34aad7ff6cd179e823e7534b1e08"},
         "flownet.pkl": {"asset": "rife-v4.15-mvo1.pkl", "format": "pytorch", "size": 21499201,
                         "sha256": "1de78fedd13737cd9454bc5cba0e7db9cd35d5f3694690db962cbc3c7b103fcb"}
+      }
+    },
+    "rife-v4.15-mvo2": {
+      "base": "rife-v4.15",
+      "description": "mvo1 réappris avec les deux déformations finales bicubiques : grain et détail fin conservés",
+      "engine": ">= 1.16.0",
+      "files": {
+        "flownet.param": {"asset": "rife-v4.15-mvo2-flownet.param", "format": "ncnn", "size": 28106,
+                          "sha256": "97eacc775cff82e597e345b15c965a87aa90218b2f22c34a52a6d8fcf21fe17f"},
+        "flownet.bin": {"asset": "rife-v4.15-mvo2-flownet.bin", "format": "ncnn", "size": 10793232,
+                        "sha256": "b80eb5a53fac267d7b1e952fa42ed4563a7fd162737939a6e420c9c5cb008852"},
+        "flownet.pkl": {"asset": "rife-v4.15-mvo2.pkl", "format": "pytorch", "size": 21496255,
+                        "sha256": "574101dc6f7cb2c513d2408ef84336977e0e75feba0fbb4b70e8c8792ea9ee37"}
       }
     }
   }

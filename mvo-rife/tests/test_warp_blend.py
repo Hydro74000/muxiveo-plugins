@@ -1,4 +1,4 @@
-"""mvo.WarpBlend rend l'image de l'apprentissage (grid_sample) en Vulkan et sur processeur."""
+"""mvo.WarpBlend (et mvo.Clamp) rendent l'image de l'apprentissage (grid_sample) en Vulkan et sur processeur."""
 
 import os
 import subprocess
@@ -65,9 +65,9 @@ def expected(tensors, bicubic=True):
     flow, mask = tensors['flow'].astype(np.float64), tensors['mask'][0].astype(np.float64)
     h, w = mask.shape
     yy, xx = np.mgrid[:h, :w]
-    sides = []
+    sides, low, high = [], np.zeros_like(tensors['in0']), np.ones_like(tensors['in0'])
     for s, name in enumerate(('in0', 'in1')):
-        image = np.clip(tensors[name].astype(np.float64), 0, 1)
+        image = tensors[name].astype(np.float64)
         px, py = xx + flow[2 * s], yy + flow[2 * s + 1]
         x0, y0 = np.floor(px), np.floor(py)
         if bicubic:
@@ -80,9 +80,11 @@ def expected(tensors, bicubic=True):
                 cx = np.clip(x0 + first + i, 0, w - 1).astype(int)
                 cy = np.clip(y0 + first + j, 0, h - 1).astype(int)
                 total += wy[j] * wx[i] * image[:, cy, cx]
+                if first + i in (0, 1) and first + j in (0, 1):
+                    low, high = np.minimum(low, image[:, cy, cx]), np.maximum(high, image[:, cy, cx])
         sides.append(total)
     m = 1 / (1 + np.exp(-mask))
-    return np.clip(sides[0] * m + sides[1] * (1 - m), 0, 1)
+    return np.clip(sides[0] * m + sides[1] * (1 - m), low, high)
 
 
 def scene(kind: str, w: int, h: int):
@@ -105,9 +107,31 @@ def test_matches_training_sampler(tmp_path, size, kind, device, precision, packi
     tensors = scene(kind, *size)
     out = run(tmp_path, BICUBIC if graph == 'bicubique' else BILINEAR, tensors, device, precision, packing)
     assert out is not None
-    error = np.abs(out - expected(tensors, graph == 'bicubique')).max()
-    # FP16 : demi-pas de stockage au voisinage de 1 (2^-12), plus le calcul.
-    assert error < (3e-4 if precision == 'fp16' else 2e-5)
+    reference = expected(tensors, graph == 'bicubique')
+    # FP16 : demi-pas de stockage de chaque valeur (2^-12 sous 1, 2^-11 au-delà), plus le calcul.
+    step = np.where(np.abs(reference) < .999, 2. ** -12, 2. ** -11) if precision == 'fp16' else 0
+    assert (np.abs(out - reference) - step).max() < 2e-5
+
+
+@pytest.mark.parametrize('device', ['cpu', 'vulkan'])
+def test_source_peaks_survive_but_kernel_overshoot_does_not(tmp_path, device):
+    """Sur-blanc de la source gardé tel quel ; marche 0 → 1 : aucun dépassement."""
+    tensors = scene('nul', 32, 32)
+    for name in ('in0', 'in1'):
+        tensors[name][:] = 0
+        tensors[name][:, :, 16:] = 1
+        tensors[name][:, 20:] = 1.09
+    tensors['flow'][:] = .5
+    out = run(tmp_path, BICUBIC, tensors, device, 'fp32')
+    assert out.min() == 0 and out[:, :16].max() == 1
+    assert np.allclose(out[:, 23:], 1.09, atol=1e-6)
+
+
+@pytest.mark.parametrize('device,precision', [('cpu', 'fp32'), ('vulkan', 'fp32'), ('vulkan', 'fp16')])
+def test_network_input_is_bounded(tmp_path, device, precision):
+    tensors = {'in0': scene('hors-plage', 37, 23)['in0']}
+    out = run(tmp_path, '7767517\n2 2\nInput a 0 1 in0\nmvo.Clamp c 1 1 in0 out0\n', tensors, device, precision)
+    assert np.array_equal(out, np.clip(tensors['in0'], 0, 1))
 
 
 @pytest.mark.parametrize('device', ['cpu', 'vulkan'])

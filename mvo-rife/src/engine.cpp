@@ -271,7 +271,8 @@ private:
 // Couches propres au moteur : même table pour les réseaux et pour --capabilities.
 struct CustomLayer { const char* name; ncnn::layer_creator_func create; };
 static const CustomLayer CUSTOM_LAYERS[] = {
-    {"rife.Warp", Warp_layer_creator}, {"rife.AddRelu", AddRelu_layer_creator}, {"mvo.WarpBlend", WarpBlend_layer_creator}};
+    {"rife.Warp", Warp_layer_creator}, {"rife.AddRelu", AddRelu_layer_creator}, {"mvo.WarpBlend", WarpBlend_layer_creator},
+    {"mvo.Clamp", Clamp_layer_creator}};
 
 std::vector<std::string> RifeEngine::custom_layers()
 {
@@ -463,7 +464,7 @@ void RifeEngine::identify_head_blobs(ncnn::Net& net, int role)
                 conv++;
             else if (layer->type == "Deconvolution")
                 deconv++;
-            else if (layer->type != "Crop" && layer->type != "Split")
+            else if (layer->type != "Crop" && layer->type != "Split" && layer->type != "mvo.Clamp")
                 return;
             pending.insert(pending.end(), layer->bottoms.begin(), layer->bottoms.end());
         }
