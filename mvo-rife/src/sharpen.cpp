@@ -99,6 +99,13 @@ bool SharpenStage::init(ncnn::VulkanDevice* device, const FrameFormat& f, const 
         error = "compilation des shaders de netteté impossible";
         return false;
     }
+    // ces deux passes partagent la mémoire d'un groupe de 8 × 8 exactement ; ncnn l'agrandit si un sous-groupe le dépasse
+    for (const ncnn::Pipeline* p : {p_blur, p_tensor})
+        if (p->local_size_x() != 8 || p->local_size_y() != 8)
+        {
+            error = "taille de groupe de calcul non prise en charge par la netteté sur ce GPU";
+            return false;
+        }
 
     const int words = (int)(fmt.padded_frame_bytes() / 4);
     const int w = fmt.width, h = fmt.height;
@@ -151,11 +158,12 @@ void SharpenStage::record(ncnn::VkCompute& cmd, const ncnn::VkMat& raw, const nc
     };
     sigma_pass(0);
     {
-        Constants k(4);
+        Constants k(5);
         k[0].i = w;
         k[1].i = h;
         k[2].i = bytes;
         k[3].f = s / 8.f;
+        k[4].i = (int)(p_hist->local_size_x() * p_hist->local_size_y());
         cmd.record_pipeline(p_hist, {raw, hist}, k, extent((w + 3) / 4, (h + 3) / 4));
     }
     sigma_pass(1);
@@ -240,10 +248,10 @@ void SharpenStage::record(ncnn::VkCompute& cmd, const ncnn::VkMat& raw, const nc
 bool SharpenStage::process(const uint8_t* src, uint8_t* dst, std::string& error)
 {
     const auto held = lock();
-    // file de transfert dédiée si le GPU en a une : la copie ne retient pas la file de calcul (interpolation en cours)
+    // jamais VkTransfer : sa soumission échappe à la sérialisation entre fils du correctif ncnn (patch_ncnn.cmake)
+    ncnn::VkCompute cmd(vkdev);
     ncnn::VkMat raw;
-    ncnn::VkTransfer upload(vkdev);
-    upload.record_upload(ncnn::Mat((int)(fmt.padded_frame_bytes() / 4), (void*)src, (size_t)4u, 1), raw, opt);
+    cmd.record_clone(ncnn::Mat((int)(fmt.padded_frame_bytes() / 4), (void*)src, (size_t)4u, 1), raw, opt);
     if (raw.empty())
     {
         error = "mémoire GPU insuffisante pour la netteté";
@@ -251,12 +259,12 @@ bool SharpenStage::process(const uint8_t* src, uint8_t* dst, std::string& error)
     }
     // transfert soumis à part : dans la même soumission, l'histogramme de la toute première trame lisait des zéros
     // (pilote NVIDIA, malgré la barrière transfert → calcul de ncnn), d'où un résultat variable d'une exécution à l'autre
-    if (upload.submit_and_wait() != 0)
+    if (cmd.submit_and_wait() != 0)
     {
         error = "échec du transfert vers le GPU (netteté)";
         return false;
     }
-    ncnn::VkCompute cmd(vkdev);
+    cmd.reset();
     record(cmd, raw, out_host);
     if (cmd.submit_and_wait() != 0)
     {

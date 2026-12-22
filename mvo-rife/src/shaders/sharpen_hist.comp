@@ -12,6 +12,7 @@ layout (push_constant) uniform parameter
     int h;
     int bytes_per_sample;
     float bin_width;
+    int group_size;   // invocations par groupe, fixées par ncnn (gl_WorkGroupSize ne le rend pas toujours)
 } p;
 
 shared uint local_hist[512];
@@ -29,9 +30,8 @@ int fetch(int idx)
 
 void main()
 {
-    // remise à zéro et report répartis de 64 en 64 : la taille de groupe est fixée par ncnn (constante de spécialisation,
-    // que gl_WorkGroupSize ne rend pas toujours), jamais sous 64 invocations ; l'échange évite tout double report
-    for (uint b = gl_LocalInvocationIndex; b < 512u; b += 64u)
+    // remise à zéro et report répartis sur tout le groupe
+    for (uint b = gl_LocalInvocationIndex; b < 512u; b += uint(p.group_size))
         local_hist[b] = 0u;
     barrier();
     int x0 = int(gl_GlobalInvocationID.x) * 4;
@@ -50,9 +50,9 @@ void main()
             atomicAdd(local_hist[min(int(float(abs(a)) / p.bin_width), 511)], 1u);
         }
     barrier();
-    for (uint b = gl_LocalInvocationIndex; b < 512u; b += 64u)
+    for (uint b = gl_LocalInvocationIndex; b < 512u; b += uint(p.group_size))
     {
-        uint n = atomicExchange(local_hist[b], 0u);
+        uint n = local_hist[b];
         if (n != 0u)
             atomicAdd(hist[b], n);
     }
