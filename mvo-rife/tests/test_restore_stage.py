@@ -110,6 +110,32 @@ def test_restore_tensorrt_matches_vulkan(tmp_path):
     assert 10 * np.log10(1023 ** 2 / max(np.mean(y ** 2), 1e-9)) > 60  # mêmes graphes : écarts d'arrondi fp16 seulement
 
 
+@pytest.mark.skipif(not TRT_PLUGIN or not (Path(MODELS) / "r2_body.onnx").is_file(),
+                    reason="plugin TensorRT (MUXIVEO_RIFE_TRT_PLUGIN) et graphes ONNX de restauration requis")
+def test_restore_tensorrt_aligns_wide_images_like_vulkan(tmp_path):
+    """Image large : positions du flux optique au-delà de la colonne 512, fausses de 0,25 px en demi-précision."""
+    w, h, n = 2560, 320, 14
+    rng = np.random.default_rng(5)
+    scene = np.kron(rng.uniform(150, 700, (h // 8 + 1, w // 8 + 16)), np.ones((8, 8)))
+    for axis in (0, 1):
+        scene = sum(np.roll(scene, k, axis) for k in range(-3, 4)) / 7
+    src = [b"YUV4MPEG2 W%d H%d F24:1 Ip A1:1 C420p10 XYSCSS=420P10\n" % (w, h)]
+    for t in range(n):
+        y = scene[:h, 3 * t:w + 3 * t] + rng.normal(0, 6, (h, w))
+        src.append(b"FRAME\n" + np.clip(np.rint(y), 64, 940).astype("<u2").tobytes() + np.full(w * h // 2, 512, "<u2").tobytes())
+    lumas, dosages = [], []
+    for extra in (("--backend", "vulkan"), ("--trt-plugin", TRT_PLUGIN, "--trt-cache", str(tmp_path), "--backend", "tensorrt")):
+        r = subprocess.run([RIFE_BIN, "--matrix", "bt709", "--chroma-loc", "left", "--restore-model", MODELS, "--factor", "1",
+                            "--restore", "moyen", "--restore-dither", "off", *extra], input=b"".join(src), capture_output=True,
+                           timeout=600)
+        assert r.returncode == 0, r.stderr.decode()[-500:]
+        body = np.frombuffer(r.stdout[r.stdout.index(b"\n") + 1:], np.uint8).reshape(n, -1)[:, 6:6 + 2 * w * h]
+        lumas.append(np.frombuffer(body.tobytes(), "<u2").astype(np.float64))
+        dosages.append(float(r.stderr.decode().split("rapport ")[1].split()[0]))
+    assert abs(dosages[0] - dosages[1]) < 0.02 * dosages[0]
+    assert 10 * np.log10(1023 ** 2 / np.mean((lumas[0] - lumas[1]) ** 2)) > 68
+
+
 def _two_shots() -> bytes:
     """Deux plans : le dégradé granuleux, puis le même nettement plus clair et inversé (coupe à l'image N // 2)."""
     src = _source()

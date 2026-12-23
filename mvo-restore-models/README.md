@@ -15,10 +15,14 @@ Chaque modèle contient deux graphes : `r2_flow` (flux optique entre l'image cou
 (`.onnx`, hauteur et largeur dynamiques) pour TensorRT ; `model.json` indique la définition du flux quand elle
 diffère du défaut.
 
+1.1.0 : mêmes poids ; `r2_flow.onnx` calcule ses positions d'échantillonnage en float32
+(`scripts/precise_grid.py`, appliqué après l'export fp16). En float16, elles avançaient par pas de 0,5 px au-delà de la
+colonne 512 : flux moins précis et grain du plan mal mesuré en TensorRT, alors que Vulkan ne l'était pas.
+
 ## Organisation
 
 - `catalog.json` : source de vérité (version, modèles, fichiers, tailles, SHA-256, noms d'asset).
-- Une nouvelle version des poids porte un nouveau nom de modèle (caches TensorRT propres).
+- Une nouvelle version des poids porte un nouveau nom de modèle.
 - Release `mvo-restore-models-vX.Y.Z` (jamais « latest »), cumulative : tous les modèles du catalogue,
   `manifest.json` (SHA-256 de chaque fichier) et licence.
 

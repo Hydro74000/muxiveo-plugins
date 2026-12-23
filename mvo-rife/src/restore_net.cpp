@@ -1,5 +1,6 @@
 // Restauration (R2) : réseau de restauration sur GPU (voir restore_net.h).
 #include "restore_net.h"
+#include "model_fingerprint.h"
 
 #include "restore_auto.h"
 
@@ -7,6 +8,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 
 #include "command.h"
 #include "layer.h"
@@ -708,6 +711,14 @@ bool RestoreNet::copy_region(ncnn::VkCompute& cmd, const ncnn::VkMat& src, int c
     return true;
 }
 
+// Nom du moteur TensorRT en cache : un graphe corrigé sous le même nom ne reprend jamais le moteur de l'ancien.
+static std::string graph_cache_name(const std::string& tag, const std::filesystem::path& graph)
+{
+    std::ifstream file(graph, std::ios::binary);
+    const std::string data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    return tag + "-" + graph.stem().string() + "-" + sha256_hex(data.data(), data.size()).substr(0, 12);
+}
+
 bool RestoreNet::enable_trt(const std::filesystem::path& plugin_dir, const std::filesystem::path& onnx_dir, const std::string& tag,
                             const std::filesystem::path& cache_dir, bool quiet, std::string& reason)
 {
@@ -718,7 +729,8 @@ bool RestoreNet::enable_trt(const std::filesystem::path& plugin_dir, const std::
         return false;
     }
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(onnx_dir / "r2_flow.onnx", ec) || !std::filesystem::is_regular_file(onnx_dir / "r2_body.onnx", ec))
+    const std::filesystem::path flow_graph = onnx_dir / "r2_flow.onnx", body_graph = onnx_dir / "r2_body.onnx";
+    if (!std::filesystem::is_regular_file(flow_graph, ec) || !std::filesystem::is_regular_file(body_graph, ec))
     {
         reason = "graphes ONNX de restauration absents";
         return false;
@@ -726,9 +738,9 @@ bool RestoreNet::enable_trt(const std::filesystem::path& plugin_dir, const std::
     trt_flow = std::make_unique<TrtBackend>();
     trt_body = std::make_unique<TrtBackend>();
     const int W4 = (W + 3) / 4 * 4, H4 = (H + 3) / 4 * 4;
-    if (!trt_flow->load(plugin_dir, vkdev, quiet, reason, true) || !trt_flow->open_graph(onnx_dir / "r2_flow.onnx", tag + "-r2_flow", wu, hu, cache_dir, reason)
+    if (!trt_flow->load(plugin_dir, vkdev, quiet, reason, true) || !trt_flow->open_graph(flow_graph, graph_cache_name(tag, flow_graph), wu, hu, cache_dir, reason)
             || !trt_body->load(plugin_dir, vkdev, quiet, reason, true)
-            || !trt_body->open_graph(onnx_dir / "r2_body.onnx", tag + "-r2_body", W4, H4, cache_dir, reason))
+            || !trt_body->open_graph(body_graph, graph_cache_name(tag, body_graph), W4, H4, cache_dir, reason))
     {
         trt_flow.reset();
         trt_body.reset();

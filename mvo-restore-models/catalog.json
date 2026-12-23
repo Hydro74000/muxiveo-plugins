@@ -1,6 +1,6 @@
 {
   "name": "mvo-restore-models",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "licenses": [
     "LICENSES/MIT-mvo-restore-models.txt"
   ],
@@ -41,8 +41,8 @@
         "r2_flow.onnx": {
           "asset": "r2-r2_flow.onnx",
           "format": "onnx",
-          "size": 2929983,
-          "sha256": "f4d3769dc28b1cbe25ad601ffcbc2ed45789c7670e3c37bd90c87bf916e08f19"
+          "size": 2930293,
+          "sha256": "d44e178dcdda4129f6f98d2a76b0f70e50d9e8cf1686b4bd982109e7a98153ec"
         }
       }
     },
@@ -88,8 +88,8 @@
         "r2_flow.onnx": {
           "asset": "r2q-r2_flow.onnx",
           "format": "onnx",
-          "size": 2929983,
-          "sha256": "d8c47b07215e750ec25410a7e95dad3fe6c384bf32f12d3192e722246ec45524"
+          "size": 2930293,
+          "sha256": "76f9da0cf8a2a3119b8a8d96c7a3494aa3d496c32877a8e324c89219997c233a"
         }
       }
     }
