@@ -431,7 +431,7 @@ static void print_usage(FILE* fp)
             "                          à 3x le seuil ; sans effet avec --uhd)\n"
             "  --selector <auto|off>   moteur hybride : choix appris, par bloc, entre RIFE, RIFE demi-résolution,\n"
             "                          compensation de mouvement, RIFE inversé (--ultra) et flux NVIDIA (défaut :\n"
-            "                          auto ; off = ancienne règle fixe, diagnostic ; sans effet avec --uhd)\n"
+            "                          auto ; off = ancienne règle fixe, diagnostic ; avec --uhd : modèles -mvo2)\n"
             "  --selector-weights <f>  poids du sélecteur (défaut : <exe>/rife-models/selector.txt)\n"
             "  --ultra                 moteur hybride : ajoute le candidat RIFE inversé (coût RIFE x2)\n"
             "  --padding <n>           padding du réseau (défaut : selon le modèle, x2 avec --uhd)\n"
@@ -1342,7 +1342,9 @@ static int run(const Options& o, const fs::path& exe_dir)
     std::vector<SelectorModel> sel_weights;
     std::vector<SelectorNetwork> sel_networks;
     std::string sel_weights_status;
-    const bool want_selector = o.engine == "hybrid" && o.selector == "auto" && !o.uhd;
+    // flux demi-résolution partout (--uhd) : seulement avec un modèle doté de son réseau (« -mvo2 »), sinon règle fixe
+    const bool own_network = model_name.find("-mvo2") != std::string::npos;
+    const bool want_selector = o.engine == "hybrid" && o.selector == "auto" && (!o.uhd || own_network);
     if (want_selector && !load_selector_weights(selector_weights_path(o, exe_dir), sel_weights, sel_networks, sel_weights_status))
     {
         sel_weights_status = "poids indisponibles : " + sel_weights_status;
@@ -1352,13 +1354,15 @@ static int run(const Options& o, const fs::path& exe_dir)
             return EXIT_GPU;
         }
     }
-    // réseau correcteur des scores : propre à une variante affinée (« -mvo2 ») dont les images le demandent
+    // réseau correcteur des scores : propre à une variante affinée (« -mvo2 ») et à l'échelle de son flux (--uhd : « uhd »)
     SelectorNetwork sel_network;
-    if (model_name.find("-mvo2") != std::string::npos)
+    if (own_network)
         for (SelectorNetwork& n : sel_networks)
-            if (n.family == sel_family + "2")
+            if (n.family == sel_family + (o.uhd ? "2uhd" : "2"))
                 sel_network = std::move(n);
-    engine.set_selector(want_selector, sel_family, std::move(sel_weights), std::move(sel_network));
+    // --uhd sans son réseau : règle fixe, les poids appris sur le flux complet y choisissent mal
+    const bool use_selector = want_selector && !(o.uhd && sel_network.values.empty());
+    engine.set_selector(use_selector, sel_family, std::move(sel_weights), std::move(sel_network));
     engine.set_ultra(o.ultra);
     const bool needs_gpu = ra != rb || o.roundtrip;
     // moteur hybride : second réseau à flux demi-résolution (padding x2) pour les grands mouvements

@@ -424,6 +424,17 @@ private:
     float net_firm_q_rel = 0.6f;         // MC explique le motif : part de |MC - R1| et de la texture
     float net_firm_q_lone = 8.f;         // MC explique une structure isolée (montant) : codes
     int net_firm_radius = 2;             // rayon du vote (blocs)
+    // R1 à flux demi-résolution (--uhd), voir half_flow_wrong (sel_weights.comp)
+    bool half_flow = false;
+    float half_flow_apart = 12.f;        // écart efficace |MC - R1| (codes)
+    float half_flow_q = 10.f;            // erreur bilatérale de MC (codes)
+    float half_flow_perio = -0.25f;      // périodicité de la source (log)
+    float half_flow_nv = 0.6f;           // |NV - MC| rapporté à |MC - R1|
+    float half_flow_lo = 8.f;            // candidats contradictoires : début et fin du retour à la règle fixe (codes)
+    float half_flow_hi = 16.f;
+    float half_flow_fit = 10.f;          // règle fixe par bloc : erreur bilatérale de MC, de « MC seul »...
+    float half_flow_unfit = 20.f;        // ...à « RIFE seul » (codes)
+    float half_flow_pattern = 30.f;      // ...sans mélange, seuil unique, sur un motif répétitif (codes)
     ncnn::VkMat sel_models;          // paramètres des modèles (128 flottants chacun)
     std::vector<float> dense_f, dense_b;
     int dense_gw = 0;

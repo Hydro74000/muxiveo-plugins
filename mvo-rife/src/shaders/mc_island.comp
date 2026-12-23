@@ -25,6 +25,7 @@ layout (push_constant) uniform parameter
     float fit;
     float tex_min;   // texture minimale (|dx| + |dy| moyen de l0, codes)
     float outside;   // erreur d'un échantillon hors de l'image
+    float still;     // part des contours immobiles que le mouvement dominant effacerait (titre incrusté)
 } p;
 
 shared float s_diff[256];
@@ -152,6 +153,45 @@ void main()
             }
         barrier();
     }
+    // Titre incrusté : lu de part et d'autre d'un trait fin, le fond qui défile concorde et le trait disparaît. Contours
+    // identiques au même endroit dans les deux images, que le mouvement dominant efface : le bloc garde son vecteur.
+    float contour = 0.f;
+    float erased = 0.f;
+    for (int q = lid; q < npx; q += 256)
+    {
+        int x = bx * 16 - p.margin + q % side;
+        int y = by * 16 - p.margin + q / side;
+        if (x < 0 || y < 0 || x >= p.iw - 1 || y >= p.ih - 1)
+            continue;
+        int i = y * p.w + x;
+        vec3 c0 = vec3(l0[i], l0[i + 1], l0[i + p.w]);
+        vec3 c1 = vec3(l1[i], l1[i + 1], l1[i + p.w]);
+        float grad = max(abs(c0.y - c0.x), abs(c0.z - c0.x));
+        if (grad < p.tex_min)
+            continue;
+        contour += 1.f;
+        vec3 move = abs(c1 - c0);
+        if (max(move.x, max(move.y, move.z)) > 0.2f * grad)
+            continue;
+        vec2 a = clamp(vec2(float(x), float(y)) - p.t * s_best, vec2(0.f), vec2(float(p.iw - 1), float(p.ih - 1)));
+        vec2 b = clamp(vec2(float(x), float(y)) + (1.f - p.t) * s_best, vec2(0.f), vec2(float(p.iw - 1), float(p.ih - 1)));
+        float seen = 0.5f * (bilinear(0, a.x, a.y) + bilinear(1, b.x, b.y));
+        if (abs(seen - c0.x) > 0.5f * grad)
+            erased += 1.f;
+    }
+    s_diff[lid] = contour;
+    s_cnt[lid] = erased;
+    barrier();
     if (lid == 0)
-        field[at] = s_best_cost <= s_own_cost * (1.f + p.rel) + p.abs_ && s_best_cost <= p.fit * s_tex ? s_best : own;
+    {
+        float all = 0.f;
+        float gone = 0.f;
+        for (int i = 0; i < 256; i++)
+        {
+            all += s_diff[i];
+            gone += s_cnt[i];
+        }
+        bool overlay = gone > p.still * all;
+        field[at] = !overlay && s_best_cost <= s_own_cost * (1.f + p.rel) + p.abs_ && s_best_cost <= p.fit * s_tex ? s_best : own;
+    }
 }

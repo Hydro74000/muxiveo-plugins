@@ -34,8 +34,13 @@ Muxiveo : l'application retient la version la plus récente dont le contrat (`--
   qu'aux motifs répétitifs et aux textures nettes ; ailleurs (zones unies, flou de bougé), le choix linéaire est gardé.
   Là où le mélange de deux candidats décalés effacerait des lames, des barreaux ou un montant, un seul est retenu pour la
   zone : celui que d'autres confirment, jamais un candidat isolé ; le fond d'un titre incrusté garde le mélange.
+- **Mode rapide de mvo2** (`--uhd`) : réseau propre au flux demi-résolution (`network v415mvo2uhd`). Il choisit là où les
+  candidats sont proches ; là où ils se contredisent, la règle fixe tranche par bloc, sans mélange sur un motif
+  répétitif, et la compensation l'emporte quand elle explique bien le motif ou que le flux NVIDIA la confirme.
+- Préréglages Qualité et Ultra : `rife-v4.15-mvo2`.
 - **Compensation de mouvement, tous les modèles hybrides** : un groupe de blocs resté calé sur la période voisine d'un
-  motif répétitif est ramené au mouvement dominant du voisinage, seulement à coût presque égal ou meilleur.
+  motif répétitif est ramené au mouvement dominant du voisinage, seulement à coût presque égal ou meilleur, et jamais
+  s'il effaçait les contours d'un titre immobile.
 - **Passes de l'hybride allégées** (dépôt du flux NVIDIA cumulé par groupe, luminance des sources réutilisée, sommes
   regroupées) : le nouveau sélecteur ne coûte rien de plus que l'ancien.
 - TensorRT réservé aux modèles livrés : `flownet.param` et `flownet.bin` doivent porter les empreintes de
@@ -208,7 +213,8 @@ Flux optique calculé à demi-résolution, équivalent du `scale=0.5` de Practic
 de chaque bloc du réseau est doublée (16/8/4/2/1 → 32/16/8/4/2) par réécriture du graphe ncnn au
 chargement (`src/uhd.cpp`), sans modèle dédié ; padding doublé. Mesuré en 4K (RTX 4070 Ti SUPER,
 ×2) : +16 % (`rife-v4.26`) à +36 % (`rife-v4.25-heavy`) de débit pour −0,1 à −0,6 dB de PSNR ;
-en 1080p, environ −1 dB.
+en 1080p, environ −1 dB. Avec le moteur hybride, le sélecteur appris ne sert dans ce mode qu'aux modèles qui y ont leur
+réseau (`-mvo2`) ; les autres gardent la règle fixe.
 
 ## Moteur hybride (`--engine hybrid`, 1.3.0)
 
@@ -279,7 +285,7 @@ zone par zone, le mélange des candidats calculés pour chaque image :
   NVIDIA, et par bande de taille de bloc quand c'est utile : fichier de données `selector/selector.txt`, livré
   dans `rife-models/selector.txt` et lu au lancement (format : `src/selector_weights.h` ; autre fichier :
   `--selector-weights`). `rife-v4.15-mvo2` y ajoute un réseau de 102 entrées par bloc (section `network`,
-  `src/shaders/sel_net.comp`). Améliorer le sélecteur revient à remplacer ce fichier. Fichier absent ou invalide :
+  `src/shaders/sel_net.comp`), et un second pour `--uhd`. Améliorer le sélecteur revient à remplacer ce fichier. Fichier absent ou invalide :
   règle fixe, raison affichée sur la ligne `info: moteur` ; `--ultra` est alors refusé (code 3).
 - `--ultra` ajoute le candidat Rbwd (une inférence RIFE de plus, environ 1,5 × le temps du préréglage
   Qualité) ; exige le moteur hybride et le sélecteur, incompatible avec `--uhd` et `--tta`.
@@ -474,8 +480,8 @@ ou passés avec `-m <dossier>`. Préréglages Muxiveo (`presets.json` ; Ultra et
 |---|---|---|
 | Rapide | `rife` | `rife-v4.6` |
 | Équilibré (défaut) | `hybrid` | `rife-v4.6` |
-| Qualité | `hybrid` | `rife-v4.15-mvo1` |
-| Ultra | `hybrid` + `--ultra` | `rife-v4.15-mvo1` |
+| Qualité | `hybrid` | `rife-v4.15-mvo2` |
+| Ultra | `hybrid` + `--ultra` | `rife-v4.15-mvo2` |
 | Light (petites cartes graphiques) | `rife` + `--uhd` | `rife-v4.15-lite` |
 
 Choix issus d'un banc de 17 modèles sur 4 contenus (v4.6 : meilleur VMAF moyen, débit le plus élevé, VRAM la

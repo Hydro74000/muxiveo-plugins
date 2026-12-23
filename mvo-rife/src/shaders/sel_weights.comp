@@ -11,6 +11,7 @@ layout (binding = 1) readonly buffer model_blob { float model[]; };   // 128 flo
 layout (binding = 2) writeonly buffer w_blob { float weights[]; };    // (nby, nbx, 6) : 5 poids, écrêtage de R05
 layout (binding = 3) readonly buffer field_blob { vec2 field[]; };    // champ MC pleine résolution (blocs de 16 px)
 layout (binding = 4) readonly buffer net_blob { float delta[]; };     // réseau (nby, nbx, 6 : corrections, périodicité fine), si net_on
+layout (binding = 5) readonly buffer pair_blob { float pairs[]; };    // (nby, nbx, 45), sel_pairs.comp, si net_on
 
 layout (push_constant) uniform parameter
 {
@@ -68,6 +69,15 @@ layout (push_constant) uniform parameter
     float r05_net_mc_max; // ...eux-mêmes sous ces seuils
     float r05_net_nv_max;
     float mcp_q_rel;      // priorité MC avec le réseau : erreur bilatérale admise aussi sous cette part de |MC - R1| (motif contrasté)
+    float half_px;        // R1 à flux demi-résolution (--uhd ; 0 : non) : écart efficace à MC au-delà duquel il est suspect...
+    float half_q;         // ...MC bien expliqué : erreur bilatérale sous ce seuil (codes)...
+    float half_perio;     // ...et motif répétitif (périodicité sous ce seuil, log, < 0)...
+    float half_nv;        // ...ou NV d'accord avec MC : écart efficace sous cette part de celui de MC à R1
+    float half_lo;        // candidats contradictoires : plus grand écart efficace (codes), début...
+    float half_hi;        // ...et fin de la transition vers la règle fixe
+    float half_fit;       // règle fixe : erreur bilatérale (codes) sous laquelle MC est seul...
+    float half_unfit;     // ...et à partir de laquelle R1 l'est
+    float half_pat;       // ...sans mélange, seuil unique, sur un motif répétitif
 } p;
 
 const float NET_TEX = 10.f / 1023.f;   // réseau : texture minimale d'un motif répétitif (zones unies : 2 à 5 codes)
@@ -151,6 +161,59 @@ bool mc_prio_full(int bx, int by)
                 cnt++;
         }
     return cnt >= p.mcp_nmin;
+}
+
+bool periodic(int bx, int by)
+{
+    return min(min(stat(bx, by, 10), stat(bx, by, 11)), fine_perio(bx, by)) < p.half_perio;
+}
+
+// --uhd : RIFE à flux demi-résolution, sans R1 à pleine résolution pour le contredire, se cale souvent sur la période
+// voisine. MC, bien expliqué, l'emporte sur un motif répétitif ou quand le flux NVIDIA le confirme, sauf au bord
+// du cadre (contenu qui entre).
+bool half_flow_wrong(int bx, int by)
+{
+    int c = by * p.nbx + bx;
+    float apart = pairs[c * 45 + 1] * 1023.f;   // R1 - MC
+    if (p.half_px <= 0.f || apart <= p.half_px || stat(bx, by, 9) >= p.half_q || stat(bx, by, 12) >= p.mcp_obmc)
+        return false;
+    // un bloc bien expliqué dans un voisinage qui ne l'est pas : îlot (titre, mouvement extrême), la règle fixe l'évite
+    int poor = 0;
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++)
+            if (stat(clamp(bx + dx, 0, p.nbx - 1), clamp(by + dy, 0, p.nby - 1), 9) >= 2.f * p.half_q)
+                poor++;
+    if (poor > 1)
+        return false;
+    bool agreed = (p.cands & 16) != 0 && pairs[c * 45 + 8] * 1023.f < p.half_nv * apart;
+    bool rim = bx < 2 || by < 2 || bx >= p.nbx - 2 || by >= p.nby - 2;
+    return periodic(bx, by) || (agreed && !rim);
+}
+
+// Plus grand écart efficace (codes) entre les candidats R1, MC et NV d'un bloc.
+float candidates_apart(int bx, int by)
+{
+    int c = by * p.nbx + bx;
+    float apart = pairs[c * 45 + 1];
+    if ((p.cands & 16) != 0)
+        apart = max(apart, max(pairs[c * 45 + 3], pairs[c * 45 + 8]));
+    return apart * 1023.f;
+}
+
+// Règle fixe des modèles sans réseau (mc_blend.comp), par bloc : part de R1. MC, sauf là où il explique mal l'image ou
+// lit à moins de 32 px d'un bord.
+float fixed_rule(int bx, int by)
+{
+    vec2 lo = vec2(float(bx * p.block), float(by * p.block));
+    vec2 hi = vec2(float(p.w), float(p.h)) - lo - float(p.block);
+    ivec2 at = clamp((ivec2(bx, by) * p.block + p.block / 2) / 16, ivec2(0), ivec2(p.mc_bw - 1, p.mc_bh - 1));
+    vec2 v = abs(field[at.y * p.mc_bw + at.x]);
+    if (any(lessThan(min(lo, hi), 0.5f * v + 24.f)))
+        return 1.f;
+    // motif répétitif : deux rendus décalés d'une fraction de période s'effacent en se mélangeant, un seul est gardé
+    if (periodic(bx, by))
+        return stat(bx, by, 9) < p.half_pat ? 0.f : 1.f;
+    return smoothstep(p.half_fit, p.half_unfit, stat(bx, by, 9));
 }
 
 void main()
@@ -358,11 +421,25 @@ void main()
         // réseau : un trou de la zone (au moins 5 voisins retenus) la suit même mal expliqué (changement de lumière)
         mc_prio = cnt >= (mc_explained(bx, by) ? p.mcp_dil : p.net_on != 0 ? 5 : 9);
     }
-    if (mc_prio)
+    if (mc_prio || (p.net_on != 0 && half_flow_wrong(bx, by)))
     {
         weights[o + 2] = 1.f;
         return;
     }
+    // --uhd : là où les candidats se contredisent, rien ne dit si R1 invente un trait ou suit un objet rapide ; la règle
+    // fixe y décide par pixel, comme pour les modèles sans réseau. Le choix appris garde les zones où ils sont proches.
+    float fixed_part = 0.f;
+    if (p.net_on != 0 && p.half_px > 0.f)
+    {
+        // voisins compris : les poids sont interpolés d'un bloc à l'autre
+        float apart = 0.f;
+        for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -1; dx <= 1; dx++)
+                apart = max(apart, candidates_apart(clamp(bx + dx, 0, p.nbx - 1), clamp(by + dy, 0, p.nby - 1)));
+        fixed_part = smoothstep(p.half_lo, p.half_hi, apart);
+    }
+    float rule = fixed_part > 0.f ? fixed_rule(bx, by) : 0.f;
     for (int c = 0; c < k; c++)
-        weights[o + slot[c]] = logit[c] / sum;
+        weights[o + slot[c]] = (1.f - fixed_part) * logit[c] / sum
+                               + fixed_part * (slot[c] == 0 ? rule : slot[c] == 2 ? 1.f - rule : 0.f);
 }

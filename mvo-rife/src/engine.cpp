@@ -80,6 +80,7 @@ static const float MC_FINE_ABS = 0.5f;          // ...et +0,5 code au plus
 static const float MC_ISLAND_GAP = 3.f;          // îlot de période : bloc à plus de 3 px du mouvement dominant voisin...
 static const float MC_ISLAND_REL[2] = {0.05f, 0.3f};   // ...ramené à celui-ci (affiné) si son coût ne dépasse le sien que de 5 %
 static const float MC_ISLAND_ABS[2] = {0.5f, 1.f};     // et 0,5 code (reste d'îlot, 5 × 5 blocs : 30 % et 1 code)...
+static const float MC_ISLAND_STILL = 0.175f;    // titre incrusté : jamais ramené si cette part de ses contours, immobile, s'efface
 static const float MC_ISLAND_FIT = 0.4f;        // ...et reste sous 40 % de la texture (bien expliqué), sur structure contrastée
 static const float MC_OUTSIDE_COST = MC_Q_THRESHOLD;   // échantillon hors de l'image : pixel mal expliqué
 static const float MC_DENSITY = 0.25f;         // densité au-delà de laquelle RIFE prend la main
@@ -410,6 +411,7 @@ static bool load_flownet(ncnn::Net& net, const ncnn::Option& opt, ncnn::VulkanDe
 bool RifeEngine::load_model(const std::filesystem::path& dir, int _padding, bool uhd, std::string& error)
 {
     padding = std::max(1, _padding);
+    half_flow = uhd;
     bool shared = false;
     if (!load_flownet(flownet, opt, vkdev, dir, uhd, feature_cache_on, shared, fingerprints_on ? &fingerprints[0] : nullptr, error))
         return false;
@@ -969,7 +971,7 @@ bool RifeEngine::record_mc(ncnn::VkCompute& cmd, const GpuFrame& a, const GpuFra
             fb[2] = field[0];
             fb[3] = repaired;
             fb[4] = wide;
-            std::vector<ncnn::vk_constant_type> ic(12);
+            std::vector<ncnn::vk_constant_type> ic(13);
             ic[0].i = lw[0];
             ic[1].i = fmt.width;
             ic[2].i = fmt.height;
@@ -982,6 +984,7 @@ bool RifeEngine::record_mc(ncnn::VkCompute& cmd, const GpuFrame& a, const GpuFra
             ic[9].f = MC_ISLAND_FIT;
             ic[10].f = MC_SMALL_TEX;
             ic[11].f = MC_OUTSIDE_COST;
+            ic[12].f = MC_ISLAND_STILL;
             cmd.record_pipeline(pipeline_mc_island, fb, ic, fd);
             field[0] = repaired;
         }
@@ -2052,13 +2055,14 @@ bool RifeEngine::record_selector(ncnn::VkCompute& cmd, const GpuFrame& a, const 
         cmd.record_pipeline(pipeline_sel_net, net_bindings, net_constants, dispatcher);
     }
     {
-        std::vector<ncnn::VkMat> bindings(5);
+        std::vector<ncnn::VkMat> bindings(6);
         bindings[0] = stats;
         bindings[1] = sel_models;
         bindings[2] = use_net ? mixed : weights;
         bindings[3] = cached_field.empty() ? dummy : cached_field;
         bindings[4] = use_net ? delta : dummy;
-        std::vector<ncnn::vk_constant_type> constants(53);
+        bindings[5] = use_net ? pairs : dummy;
+        std::vector<ncnn::vk_constant_type> constants(62);
         constants[0].i = nbx;
         constants[1].i = nby;
         constants[2].i = mi * 128;
@@ -2113,13 +2117,24 @@ bool RifeEngine::record_selector(ncnn::VkCompute& cmd, const GpuFrame& a, const 
         constants[50].f = net_guard_r05_mc;
         constants[51].f = net_guard_r05_nv;
         constants[52].f = use_net ? net_prio_q_rel : 0.f;
+        constants[53].f = use_net && half_flow ? half_flow_apart : 0.f;
+        constants[54].f = half_flow_q;
+        constants[55].f = half_flow_perio;
+        constants[56].f = half_flow_nv;
+        constants[57].f = half_flow_lo;
+        constants[58].f = half_flow_hi;
+        constants[59].f = half_flow_fit;
+        constants[60].f = half_flow_unfit;
+        constants[61].f = half_flow_pattern;
         ncnn::VkMat dispatcher;
         dispatcher.w = nbx;
         dispatcher.h = nby;
         dispatcher.c = 1;
         cmd.record_pipeline(pipeline_sel_weights, bindings, constants, dispatcher);
     }
-    if (use_net)
+    if (use_net && half_flow)
+        weights = mixed;   // --uhd : là où un mélange effacerait des contours, la règle fixe a déjà la main
+    else if (use_net)
     {
         std::vector<ncnn::VkMat> bindings(5);
         bindings[0] = mixed;
@@ -2214,7 +2229,7 @@ bool RifeEngine::interpolate_selector(const GpuFrame& a, const GpuFrame& b, floa
         before_mc();
     }
     ncnn::VkMat mc;
-    if (!record_mc(cmd, a, b, t, ncnn::VkMat(), mc, error, &r1))
+    if (!record_mc(cmd, a, b, t, ncnn::VkMat(), mc, error, half_flow ? nullptr : &r1))
         return false;
     ncnn::VkMat r05;
     if (lm_loaded)

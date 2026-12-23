@@ -576,8 +576,10 @@ def test_selector_uses_fine_tuned_model_weights() -> None:
 
 
 @needs_selector
-def test_selector_network_only_drives_its_model(tmp_path: Path) -> None:
-    """Section « network » : corrige les scores de rife-v4.15-mvo2, jamais ceux d'un autre modèle."""
+@pytest.mark.parametrize(("family", "mode"), [("v415mvo2", ()), ("v415mvo2uhd", ("--uhd",))])
+def test_selector_network_only_drives_its_model(tmp_path: Path, family: str, mode: tuple[str, ...]) -> None:
+    """Section « network » : corrige les scores de rife-v4.15-mvo2 à l'échelle de flux de son réseau, jamais ceux d'un
+    autre modèle ; sans réseau, le mode rapide garde la règle fixe."""
     exe_models = Path(RIFE_BIN).resolve().parent / "rife-models"
     if any(not (exe_models / m / "flownet.param").is_file() for m in ("rife-v4.15-mvo1", "rife-v4.15-mvo2")):
         pytest.skip("modèles rife-v4.15-mvo1 et rife-v4.15-mvo2 requis")
@@ -586,14 +588,14 @@ def test_selector_network_only_drives_its_model(tmp_path: Path) -> None:
     zeros = lambda n: " ".join(["0"] * n)  # noqa: E731
     plain, only_r1 = tmp_path / "base.txt", tmp_path / "r1.txt"
     plain.write_text(base, encoding="utf-8")
-    only_r1.write_text(base + f"network v415mvo2 102 4\nmu {zeros(102)}\nsd {' '.join(['1'] * 102)}\nlayer {zeros(412)}\n"
+    only_r1.write_text(base + f"network {family} 102 4\nmu {zeros(102)}\nsd {' '.join(['1'] * 102)}\nlayer {zeros(412)}\n"
                        f"layer {zeros(20)}\nlayer {zeros(20)} 80 0 0 0 0\n", encoding="utf-8")
     # texture sans motif répétitif : la priorité à la compensation de mouvement n'y intervient pas
     data = make_y4m("color=gray:size=640x192:rate=25,noise=alls=100:all_seed=7,gblur=sigma=1,"
                     "crop=320:192:n*14:0", frames=6)
 
     def run(model: str, *extra: str) -> tuple[list[bytes], str]:
-        proc = _run_verbose(data, "--factor", "2", "--nvof", "off", "--model", model, *extra)
+        proc = _run_verbose(data, "--factor", "2", "--nvof", "off", "--model", model, *mode, *extra)
         assert proc.returncode == 0, proc.stderr.decode()
         return parse_y4m(proc.stdout).frames, proc.stderr.decode()
 
@@ -602,13 +604,16 @@ def test_selector_network_only_drives_its_model(tmp_path: Path) -> None:
     learned, log = run("rife-v4.15-mvo2", *hybrid, str(only_r1))
     assert "sélecteur : appris (v4.15 MVO2)" in log
     rife, _ = run("rife-v4.15-mvo2", "--engine", "rife")
-    linear, _ = run("rife-v4.15-mvo2", *hybrid, str(plain))
+    linear, log = run("rife-v4.15-mvo2", *hybrid, str(plain))
+    assert ("règle fixe" in log) is bool(mode)
     assert linear[1::2] != learned[1::2]
-    assert all(_psnr(a, b, 8) > 55.0 for a, b in zip(learned[1::2], rife[1::2]))
+    if not mode:   # --uhd : la règle fixe garde les blocs où les candidats se contredisent
+        assert all(_psnr(a, b, 8) > 55.0 for a, b in zip(learned[1::2], rife[1::2]))
 
 
 @needs_selector
-def test_mvo2_selector_repairs_periodic_pattern() -> None:
+@pytest.mark.parametrize("mode", [(), ("--uhd",)])
+def test_mvo2_selector_repairs_periodic_pattern(mode: tuple[str, ...]) -> None:
     """Mire figée qui défile de 16 px par image : l'hybride de mvo2 bat RIFE seul face à l'image exacte."""
     if not (Path(RIFE_BIN).resolve().parent / "rife-models" / "rife-v4.15-mvo2" / "flownet.param").is_file():
         pytest.skip("modèle rife-v4.15-mvo2 absent")
@@ -620,7 +625,7 @@ def test_mvo2_selector_repairs_periodic_pattern() -> None:
     truth = parse_y4m(pan(8, 10)).frames[3::2]
     result: dict[str, list[float]] = {}
     for engine in ("rife", "hybrid"):
-        proc = _run_verbose(pan(16, 6), "--engine", engine, "--nvof", "off", "--model", "rife-v4.15-mvo2", "--factor", "2")
+        proc = _run_verbose(pan(16, 6), "--engine", engine, "--nvof", "off", "--model", "rife-v4.15-mvo2", "--factor", "2", *mode)
         assert proc.returncode == 0, proc.stderr.decode()
         result[engine] = [_psnr(a, b, 8) for a, b in zip(parse_y4m(proc.stdout).frames[3::2], truth)]
     assert all(h > r for h, r in zip(result["hybrid"], result["rife"]))
@@ -628,7 +633,8 @@ def test_mvo2_selector_repairs_periodic_pattern() -> None:
 
 
 @needs_selector
-def test_mvo2_selector_keeps_slats_sharp() -> None:
+@pytest.mark.parametrize("mode", [(), ("--uhd",)])
+def test_mvo2_selector_keeps_slats_sharp(mode: tuple[str, ...]) -> None:
     """Lames de 20 px défilant de 28 px par image dans un décor texturé : jamais de moyenne grise de deux candidats
     décalés (contours des lames de chaque image créée ≥ 95 % de ceux de la source)."""
     if not (Path(RIFE_BIN).resolve().parent / "rife-models" / "rife-v4.15-mvo2" / "flownet.param").is_file():
@@ -647,7 +653,7 @@ def test_mvo2_selector_keeps_slats_sharp() -> None:
 
     data = b"YUV4MPEG2 W%d H%d F25:1 Ip A1:1 C420\n" % (width, height) + b"".join(
         b"FRAME\n" + picture(n * step).tobytes() + b"\x80" * (width * height // 2) for n in range(frames))
-    proc = _run_verbose(data, "--engine", "hybrid", "--nvof", "off", "--model", "rife-v4.15-mvo2", "--factor", "2")
+    proc = _run_verbose(data, "--engine", "hybrid", "--nvof", "off", "--model", "rife-v4.15-mvo2", "--factor", "2", *mode)
     assert proc.returncode == 0, proc.stderr.decode()
 
     def edges(image, offset: int) -> int:

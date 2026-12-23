@@ -15,7 +15,7 @@
 //   bias <ncand réels>
 // Format 2 : réseau facultatif corrigeant les scores linéaires d'une famille (sel_net.comp), pour les modèles RIFE qui
 // le désignent (selector_network_family) :
-//   network <famille> <nin> <nh>            (nin : 102, voir sel_net.comp ; nh : 4 à 64)
+//   network <famille> <nin> <nh>            (nin : 102, voir sel_net.comp ; nh : 4 à 64 ; suffixe « uhd » : --uhd)
 //   mu / sd <nin réels>
 //   layer <n réels>                         (3 lignes : nin → nh, nh → nh, nh → 5 ; poids par sortie, puis biais)
 #pragma once
