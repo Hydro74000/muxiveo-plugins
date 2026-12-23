@@ -222,6 +222,42 @@ def test_scene_cut_duplicates_previous_frame() -> None:
     assert b"scenes=1" in proc.stderr
 
 
+def _dark_pan(seed: int, *, frames: int, gain: tuple[float, ...] = ()) -> list[bytes]:
+    """Décor sombre aléatoire (luma 16 à 60 environ) en panoramique de 2 px par trame."""
+    rng = np.random.default_rng(seed)
+    big = np.kron(rng.uniform(0, 44, (24, 40)), np.ones((16, 16)))
+    for axis in (0, 1):
+        big = sum(np.roll(big, k, axis) for k in range(-4, 5)) / 9
+    images = []
+    for i in range(frames):
+        luma = 16 + big[32:304, 32 + 2 * i:512 + 2 * i] * (gain[i] if gain else 1.0)
+        images.append(np.clip(luma, 0, 255).round().astype(np.uint8).tobytes() + bytes([128]) * (240 * 136 * 2))
+    return images
+
+
+def _y4m_of(images: list[bytes]) -> bytes:
+    return b"YUV4MPEG2 W480 H272 F24:1 Ip A1:1 C420jpeg\n" + b"".join(b"FRAME\n" + i for i in images)
+
+
+def test_scene_cut_between_dark_shots() -> None:
+    """Deux plans sombres de même luminosité : l'écart de luma reste loin du seuil, la coupe est vue par la structure."""
+    first, second = _dark_pan(1, frames=5), _dark_pan(2, frames=5)
+    proc = _run_verbose(_y4m_of(first + second), "--matrix", "bt709")
+    assert proc.returncode == 0, proc.stderr.decode()
+    assert b"scenes=1" in proc.stderr
+    size, body = 480 * 272, proc.stdout[proc.stdout.index(b"\n") + 1:]
+    middle = body[9 * (size * 3 // 2 + 6) + 6:][:size]
+    assert middle == first[-1][:size]  # image entre les deux plans : la dernière du premier, jamais un mélange
+
+
+def test_flash_and_motion_are_not_scene_cuts() -> None:
+    """Un éclairage qui change d'un coup sur un décor en mouvement garde sa structure : interpolé, pas coupé."""
+    images = _dark_pan(1, frames=10, gain=(1, 1, 1, 1, 1.8, 1.8, 1, 1, 1, 1))
+    proc = _run_verbose(_y4m_of(images), "--matrix", "bt709")
+    assert proc.returncode == 0, proc.stderr.decode()
+    assert b"scenes=0" in proc.stderr
+
+
 def test_static_pairs_are_duplicated() -> None:
     data = make_y4m("color=c=gray:size=96x64:rate=25", frames=4)
     src = parse_y4m(data)

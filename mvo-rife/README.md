@@ -22,7 +22,13 @@ Muxiveo : l'application retient la version la plus récente dont le contrat (`--
 - **Traitement en 16 bits** (`--work-depth 16`, entrée 10 bits 4:2:0) : débruitage, interpolation et netteté s'enchaînent
   sans arrondi intermédiaire ; la trame est arrondie une seule fois, à l'écriture (10 bits, ou 8 avec
   `--output-depth 8`), avec un tramage de ±½ code en 10 bits. Les codes non modifiés sont rendus exactement.
-- Sans ces options, étages de débruitage et de netteté identiques à la 1.15.1.
+- **Changements de plan** : une seconde détection, par la structure de l'image (blocs cherchés d'une trame à l'autre sur
+  des vignettes), complète l'écart de luma de `--scene-threshold`. Deux plans sombres ou de même luminosité ne sont plus
+  mélangés : la dernière image du premier plan est répétée, comme pour les autres coupes. Un flash, un panoramique ou un
+  mouvement rapide restent interpolés. `--scene-threshold 0` désactive les deux.
+- **Débruitage MVO-R2 en TensorRT** : graphes de flux 1.1.0, mêmes poids, positions d'échantillonnage en pleine
+  précision ; recalage des voisines et mesure du grain identiques à Vulkan. Le nom du moteur en cache porte l'empreinte
+  du graphe : un graphe corrigé ne reprend jamais l'ancien moteur.
 - **Modèle `rife-v4.15-mvo2`** : mvo1 réappris avec deux déformations finales bicubiques ; grain et détail fin de la
   source mieux conservés sur les images interpolées. Fin du réseau en une passe (`mvo.WarpBlend`), images bornées à
   [0, 1] à l'entrée du réseau comme à l'apprentissage (`mvo.Clamp`) ; sur-blancs et couleurs hors gamut de la source
@@ -103,7 +109,7 @@ Première version publiée avec le débruitage (la 1.12.0, interne, n'a pas ét�
   détail que les images voisines confirment. Aucun modèle RIFE n'est chargé en débruitage seul (`--factor 1`).
   Détails : [Débruitage MVO-R2](#débruitage-mvo-r2---restore-1130).
 - Débruitage puis interpolation dans le même processus (trames d'origine = trames débruitées).
-- Graphes livrés avec l'extension (`restore-models/r2`, `restore-models/r2q`, release `mvo-restore-models-v1.0.0`).
+- Graphes livrés avec l'extension (`restore-models/r2`, `restore-models/r2q`, release `mvo-restore-models`).
 - NVIDIA TensorRT : débruitage par `mvo-rife-trt` 1.3.0 ou plus récent (interface 2 : sessions de graphe
   génériques), repli Vulkan au moindre problème ; avec `mvo-rife-trt` 1.2.0, l'interpolation TensorRT reste
   inchangée et le débruitage passe en Vulkan.

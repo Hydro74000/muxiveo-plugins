@@ -44,6 +44,7 @@
 #include "cuda_driver.h"
 #include "trt_backend.h"
 #include "restore_stage.h"
+#include "scene_cut.h"
 #include "sharpen.h"
 #include "frame_stats.h"
 #include "numparse.h"
@@ -1050,6 +1051,7 @@ struct SourceFrame
     GpuFrame gpu;
     double mafd = 0.0;       // écart avec la trame précédente (luma_mafd), mesuré à la lecture
     bool repeated = false;   // identique à la trame précédente
+    bool new_structure = false;  // aucun contenu commun avec elle : changement de plan (scene_cut.h)
     int64_t index = -1;
     int slot = -1;   // tampon de l'anneau d'entrée du moteur (copie de data), -1 : aucun
     bool cut = false;  // première trame d'un plan (coupes de la Restauration)
@@ -1064,6 +1066,7 @@ struct InFrame
     bool cut = false;
     double mafd = 0.0;       // écart avec la trame lue avant elle
     bool repeated = false;   // identique à celle-ci
+    bool new_structure = false;
 };
 
 // trame à écrire ; scene : première trame produite d'un plan (statistiques des trames)
@@ -1610,6 +1613,7 @@ static int run(const Options& o, const fs::path& exe_dir)
     // Écart de chaque trame avec la précédente (coupes, trames figées) : mesuré par le fil qui livre les trames, hors du
     // fil du GPU.
     FrameBuffer delivered;
+    SceneCutDetector structure;
     auto deliver = [&](const FrameBuffer& buf, int slot, bool cut) -> bool {
         InFrame in{buf, slot, cut};
         if (delivered)
@@ -1617,6 +1621,8 @@ static int run(const Options& o, const fs::path& exe_dir)
             in.mafd = luma_mafd((const uint8_t*)delivered->data(), (const uint8_t*)buf->data(), fmt);
             in.repeated = in.mafd == 0.0 && memcmp(delivered->data(), buf->data(), frame_bytes) == 0;
         }
+        if (o.scene_threshold > 0.0)
+            in.new_structure = structure.push(luma_thumbnail((const uint8_t*)buf->data(), fmt.width, fmt.height, fmt.bytes_per_sample, fmt.bit_depth), in.mafd);
         delivered = buf;
         return read_queue.push(in);
     };
@@ -1858,6 +1864,7 @@ static int run(const Options& o, const fs::path& exe_dir)
         nxt.cut = in.cut;
         nxt.mafd = in.mafd;
         nxt.repeated = in.repeated;
+        nxt.new_structure = in.new_structure;
         nxt.gpu.reset();
         nxt.index = frames_in++;
         return true;
@@ -1913,7 +1920,7 @@ static int run(const Options& o, const fs::path& exe_dir)
         const double score = std::min(100.0, std::min(mafd, diff));
         prev_mafd = mafd;
         pair_static = nxt.repeated;
-        pair_cut = !pair_static && o.scene_threshold > 0.0 && score >= o.scene_threshold;
+        pair_cut = !pair_static && o.scene_threshold > 0.0 && (score >= o.scene_threshold || nxt.new_structure);
         if (pair_static)
             static_pairs++;
         if (pair_cut)

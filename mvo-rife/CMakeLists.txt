@@ -129,6 +129,7 @@ add_executable(muxiveo-rife
     src/restore_auto.cpp
     src/restore_net.cpp
     src/restore_stage.cpp
+    src/scene_cut.cpp
     src/sharpen.cpp
     src/frame_stats.cpp
     src/gpu_watchdog.cpp
