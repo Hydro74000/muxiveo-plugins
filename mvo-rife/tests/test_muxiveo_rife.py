@@ -250,6 +250,25 @@ def test_scene_cut_between_dark_shots() -> None:
     assert middle == first[-1][:size]  # image entre les deux plans : la dernière du premier, jamais un mélange
 
 
+def test_scene_cut_after_an_unsteady_shot() -> None:
+    """Premier plan agité (images sans rapport entre elles), second calme : la coupe se décide avec l'image suivante."""
+    first = [_dark_pan(1, frames=1)[0], *(_blend(_dark_pan(1, frames=1)[0], _dark_pan(10 + i, frames=1)[0]) for i in range(4))]
+    second = _dark_pan(2, frames=5)
+    for tail in (5, 1):  # coupe suivie d'un plan, puis sur la dernière trame du flux
+        proc = _run_verbose(_y4m_of(first + second[:tail]), "--matrix", "bt709")
+        assert proc.returncode == 0, proc.stderr.decode()
+        assert f"in={5 + tail} out={2 * (5 + tail)}".encode() in proc.stderr
+        if tail == 5:
+            size, body = 480 * 272, proc.stdout[proc.stdout.index(b"\n") + 1:]
+            assert body[9 * (size * 3 // 2 + 6) + 6:][:size] == first[-1][:size]
+
+
+def _blend(a: bytes, b: bytes) -> bytes:
+    """Décor a, en partie recouvert du décor b : ressemblance réduite sans être nulle."""
+    x, y = np.frombuffer(a, np.uint8).astype(np.float64), np.frombuffer(b, np.uint8)
+    return np.round(0.5 * x + 0.5 * y).astype(np.uint8).tobytes()
+
+
 def test_flash_and_motion_are_not_scene_cuts() -> None:
     """Un éclairage qui change d'un coup sur un décor en mouvement garde sa structure : interpolé, pas coupé."""
     images = _dark_pan(1, frames=10, gain=(1, 1, 1, 1, 1.8, 1.8, 1, 1, 1, 1))

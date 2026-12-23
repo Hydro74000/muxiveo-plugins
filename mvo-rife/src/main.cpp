@@ -21,6 +21,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <numeric>
 #include <string>
 #include <thread>
@@ -1379,7 +1380,7 @@ static int run(const Options& o, const fs::path& exe_dir)
     bool async_out = false;
     const int OUT_SLOTS = o.sharpen > 0.0 ? 4 : 3;   // un de plus : trame source accentuée d'avance
     bool async_in = false;
-    const int IN_SLOTS = 8;   // file de lecture (3), trame d'avance, paire courante, trame en cours de lecture
+    const int IN_SLOTS = 8;   // file de lecture (3), trame d'avance, paire courante, trame lue, trame en attente (coupe)
     const bool want_trt = needs_gpu && !o.roundtrip && o.backend != "vulkan" && !o.trt_plugin.empty();
     engine.set_fingerprints(want_trt);
     if (needs_gpu)
@@ -1614,6 +1615,7 @@ static int run(const Options& o, const fs::path& exe_dir)
     // fil du GPU.
     FrameBuffer delivered;
     SceneCutDetector structure;
+    std::optional<InFrame> undecided;  // trame dont la coupe se décide avec la suivante
     auto deliver = [&](const FrameBuffer& buf, int slot, bool cut) -> bool {
         InFrame in{buf, slot, cut};
         if (delivered)
@@ -1621,10 +1623,31 @@ static int run(const Options& o, const fs::path& exe_dir)
             in.mafd = luma_mafd((const uint8_t*)delivered->data(), (const uint8_t*)buf->data(), fmt);
             in.repeated = in.mafd == 0.0 && memcmp(delivered->data(), buf->data(), frame_bytes) == 0;
         }
+        CutVerdict verdict;
         if (o.scene_threshold > 0.0)
-            in.new_structure = structure.push(luma_thumbnail((const uint8_t*)buf->data(), fmt.width, fmt.height, fmt.bytes_per_sample, fmt.bit_depth), in.mafd);
+            verdict = structure.push(luma_thumbnail((const uint8_t*)buf->data(), fmt.width, fmt.height, fmt.bytes_per_sample, fmt.bit_depth), in.mafd);
+        in.new_structure = verdict.cut;
         delivered = buf;
+        if (undecided)
+        {
+            undecided->new_structure = verdict.previous;
+            const bool pushed = read_queue.push(*undecided);
+            undecided.reset();
+            if (!pushed)
+                return false;
+        }
+        if (verdict.wait)
+        {
+            undecided = in;
+            return true;
+        }
         return read_queue.push(in);
+    };
+    auto deliver_last = [&]() {
+        if (undecided)
+            read_queue.push(*undecided);
+        undecided.reset();
+        read_queue.close();
     };
     std::thread reader_thread([&] {
         if (restoring)
@@ -1654,7 +1677,7 @@ static int run(const Options& o, const fs::path& exe_dir)
                     rf = Restored();
                 }
                 restored_queue.close();
-                read_queue.close();
+                deliver_last();
             });
             std::vector<uint8_t> raw(fmt.padded_frame_bytes()), restored;
             int restored_index = 0;
@@ -1729,7 +1752,7 @@ static int run(const Options& o, const fs::path& exe_dir)
             if (!deliver(buf, slot, reader.last_frame_cut()))
                 break;
         }
-        read_queue.close();
+        deliver_last();
     });
 
     std::thread sharpen_thread;

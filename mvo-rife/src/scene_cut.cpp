@@ -118,22 +118,35 @@ double structure_match(const Thumbnail& a, const Thumbnail& b)
     return blocks >= MIN_BLOCKS ? total / weights : -1.0;
 }
 
-bool SceneCutDetector::push(Thumbnail t, double mafd)
+CutVerdict SceneCutDetector::push(Thumbnail t, double mafd)
 {
+    CutVerdict v;
     const double jump = mafd / std::max(prev_mafd_, 0.02);
-    bool cut = false;
+    double match = -2.0;  // ressemblance de cette paire, calculée au plus une fois
+    if (waiting_ >= 0.0)
+    {
+        match = structure_match(prev_, t);
+        v.previous = prev_mafd_ >= CANDIDATE_JUMP * mafd && (match < 0.0 ? 1.0 : match) - waiting_ >= SURE_DROP;
+        waiting_ = -1.0;
+    }
     if (!prev_.y.empty() && mafd >= MIN_MAFD && (jump >= CANDIDATE_JUMP || mafd >= CANDIDATE_MAFD))
     {
-        const double match = structure_match(prev_, t);
+        if (match == -2.0)
+            match = structure_match(prev_, t);
         if (match >= 0.0 && match <= 1.0 - LIKELY_DROP)
         {
             const double before = before_.y.empty() ? -1.0 : structure_match(before_, prev_);
             const double drop = (before < 0.0 ? 1.0 : before) - match;
-            cut = drop >= SURE_DROP || (drop >= LIKELY_DROP && jump >= LIKELY_JUMP);
+            v.cut = drop >= SURE_DROP || (drop >= LIKELY_DROP && jump >= LIKELY_JUMP);
+            if (!v.cut && match <= 1.0 - SURE_DROP)
+            {
+                v.wait = true;
+                waiting_ = match;
+            }
         }
     }
     prev_mafd_ = mafd;
     before_ = std::move(prev_);
     prev_ = std::move(t);
-    return cut;
+    return v;
 }
