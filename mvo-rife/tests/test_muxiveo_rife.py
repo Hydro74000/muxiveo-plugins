@@ -662,8 +662,18 @@ def test_selector_network_only_drives_its_model(tmp_path: Path, family: str, mod
     linear, log = run("rife-v4.15-mvo2", *hybrid, str(plain))
     assert ("règle fixe" in log) is bool(mode)
     assert linear[1::2] != learned[1::2]
-    if not mode:   # --uhd : la règle fixe garde les blocs où les candidats se contredisent
-        assert all(_psnr(a, b, 8) > 55.0 for a, b in zip(learned[1::2], rife[1::2]))
+    # --uhd : la compensation reste imposée aux blocs qu'elle explique bien et où RIFE s'en écarte
+    floor = 38.0 if mode else 55.0
+    assert all(_psnr(a, b, 8) > floor for a, b in zip(learned[1::2], rife[1::2]))
+    if not mode:
+        # grands mouvements, second réseau seul retenu : le rendu du mode rapide, sur images réduites
+        only_r05 = tmp_path / "r05.txt"
+        only_r05.write_text(only_r1.read_text(encoding="utf-8").replace("80 0 0 0 0", "0 80 0 0 0"), encoding="utf-8")
+        second, log = run("rife-v4.15-mvo2", *hybrid, str(only_r05), "--large-motion", "1")
+        assert "grands mouvements : 5 paire(s) sur 5" in log
+        fast, _ = run("rife-v4.15-mvo2", "--engine", "rife", "--uhd")
+        assert np.mean([_psnr(a, b, 8) for a, b in zip(second[1::2], fast[1::2])]) > 45.0
+        assert second[1::2] != learned[1::2]
 
 
 @needs_selector

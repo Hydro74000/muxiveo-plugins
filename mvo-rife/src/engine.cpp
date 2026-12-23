@@ -437,7 +437,7 @@ bool RifeEngine::load_model(const std::filesystem::path& dir, int _padding, bool
 bool RifeEngine::load_large_motion_model(const std::filesystem::path& dir, std::string& error)
 {
     bool shared = false;
-    lm_loaded = load_flownet(flownet_lm, opt, vkdev, dir, true, feature_cache_on, shared, nullptr,
+    lm_loaded = load_flownet(flownet_lm, opt, vkdev, dir, true, feature_cache_on, shared, &lm_halved,
                              fingerprints_on ? &fingerprints[1] : nullptr, error);
     if (!lm_loaded)
         flownet_lm.clear();
@@ -1526,7 +1526,7 @@ bool RifeEngine::infer_rife(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const 
     trace.vulkan++;
     ncnn::Net& net = large ? flownet_lm : flownet;
     ncnn::VkMat timestep;
-    if (large || !halved_input)
+    if (large ? !lm_halved : !halved_input)
         return record_timestep(cmd, t, w_padded, h_padded, timestep, error)
                && record_network(net, cmd, in0, in1, timestep, out, error, a_id, b_id, flip);
     ncnn::VkMat small[2], motion[2];
@@ -2116,7 +2116,7 @@ bool RifeEngine::record_selector(ncnn::VkCompute& cmd, const GpuFrame& a, const 
         bindings[3] = cached_field.empty() ? dummy : cached_field;
         bindings[4] = use_net ? delta : dummy;
         bindings[5] = use_net ? pairs : dummy;
-        std::vector<ncnn::vk_constant_type> constants(62);
+        std::vector<ncnn::vk_constant_type> constants(57);
         constants[0].i = nbx;
         constants[1].i = nby;
         constants[2].i = mi * 128;
@@ -2175,11 +2175,6 @@ bool RifeEngine::record_selector(ncnn::VkCompute& cmd, const GpuFrame& a, const 
         constants[54].f = half_flow_q;
         constants[55].f = half_flow_perio;
         constants[56].f = half_flow_nv;
-        constants[57].f = half_flow_lo;
-        constants[58].f = half_flow_hi;
-        constants[59].f = half_flow_fit;
-        constants[60].f = half_flow_unfit;
-        constants[61].f = half_flow_pattern;
         ncnn::VkMat dispatcher;
         dispatcher.w = nbx;
         dispatcher.h = nby;
@@ -2187,7 +2182,7 @@ bool RifeEngine::record_selector(ncnn::VkCompute& cmd, const GpuFrame& a, const 
         cmd.record_pipeline(pipeline_sel_weights, bindings, constants, dispatcher);
     }
     if (use_net && half_flow)
-        weights = mixed;   // --uhd : là où un mélange effacerait des contours, la règle fixe a déjà la main
+        weights = mixed;
     else if (use_net)
     {
         std::vector<ncnn::VkMat> bindings(5);
@@ -2294,7 +2289,8 @@ bool RifeEngine::interpolate_selector(const GpuFrame& a, const GpuFrame& b, floa
             return false;
     }
     ncnn::VkMat rb;
-    if (ultra && !infer_rife(cmd, b.rgb, a.rgb, 1.f - t, rb, error, false, b.id, a.id))
+    // réseau sur images réduites s'il est chargé : quatre fois moins de calcul, et plus différent de R1
+    if (ultra && !infer_rife(cmd, b.rgb, a.rgb, 1.f - t, rb, error, lm_loaded && lm_halved, b.id, a.id))
         return false;
     ncnn::VkMat nv;
     ncnn::VkMat maps;

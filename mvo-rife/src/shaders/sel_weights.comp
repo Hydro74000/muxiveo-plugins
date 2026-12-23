@@ -73,15 +73,8 @@ layout (push_constant) uniform parameter
     float half_q;         // ...MC bien expliqué : erreur bilatérale sous ce seuil (codes)...
     float half_perio;     // ...et motif répétitif (périodicité sous ce seuil, log, < 0)...
     float half_nv;        // ...ou NV d'accord avec MC : écart efficace sous cette part de celui de MC à R1
-    float half_lo;        // candidats contradictoires : plus grand écart efficace (codes), début...
-    float half_hi;        // ...et fin de la transition vers la règle fixe
-    float half_fit;       // règle fixe : erreur bilatérale (codes) sous laquelle MC est seul...
-    float half_unfit;     // ...et à partir de laquelle R1 l'est
-    float half_pat;       // ...sans mélange, seuil unique, sur un motif répétitif
 } p;
 
-const int EDGE_DEPTH = 4;      // bord du cadre : distance au bloc intérieur qui le juge (blocs)...
-const float EDGE_GAP = 2.f;    // ...et écart de mouvement admis avec lui (px)
 const float NET_TEX = 10.f / 1023.f;   // réseau : texture minimale d'un motif répétitif (zones unies : 2 à 5 codes)
 
 float stat(int bx, int by, int k)
@@ -179,7 +172,7 @@ bool half_flow_wrong(int bx, int by)
     float apart = pairs[c * 45 + 1] * 1023.f;   // R1 - MC
     if (p.half_px <= 0.f || apart <= p.half_px || stat(bx, by, 9) >= p.half_q || stat(bx, by, 12) >= p.mcp_obmc)
         return false;
-    // un bloc bien expliqué dans un voisinage qui ne l'est pas : îlot (titre, mouvement extrême), la règle fixe l'évite
+    // un bloc bien expliqué dans un voisinage qui ne l'est pas : îlot (titre, mouvement extrême)
     int poor = 0;
     for (int dy = -1; dy <= 1; dy++)
         for (int dx = -1; dx <= 1; dx++)
@@ -190,43 +183,6 @@ bool half_flow_wrong(int bx, int by)
     bool agreed = (p.cands & 16) != 0 && pairs[c * 45 + 8] * 1023.f < p.half_nv * apart;
     bool rim = bx < 2 || by < 2 || bx >= p.nbx - 2 || by >= p.nby - 2;
     return periodic(bx, by) || (agreed && !rim);
-}
-
-// Plus grand écart efficace (codes) entre les candidats R1, MC et NV d'un bloc.
-float candidates_apart(int bx, int by)
-{
-    int c = by * p.nbx + bx;
-    float apart = pairs[c * 45 + 1];
-    if ((p.cands & 16) != 0)
-        apart = max(apart, max(pairs[c * 45 + 3], pairs[c * 45 + 8]));
-    return apart * 1023.f;
-}
-
-vec2 vector_at(int bx, int by)
-{
-    ivec2 at = clamp((ivec2(bx, by) * p.block + p.block / 2) / 16, ivec2(0), ivec2(p.mc_bw - 1, p.mc_bh - 1));
-    return field[at.y * p.mc_bw + at.x];
-}
-
-// Règle fixe des modèles sans réseau (mc_blend.comp), par bloc : part de R1. MC, sauf là où il explique mal l'image.
-// Bloc qui lit à moins de 32 px d'un bord : R1 (contenu qui entre), sauf motif répétitif dont il partage le mouvement
-// avec le bloc intérieur le plus proche, qui le juge (façade qui défile : MC y prolonge la seule source disponible).
-float fixed_rule(int bx, int by)
-{
-    vec2 v = vector_at(bx, by);
-    vec2 reach = (0.5f * abs(v) + 24.f) / float(p.block);
-    ivec2 lo = ivec2(ceil(reach));
-    ivec2 hi = ivec2(floor(vec2(float(p.w), float(p.h)) / float(p.block) - 1.f - reach));
-    if (any(greaterThan(lo, hi)))
-        return 1.f;
-    ivec2 at = clamp(ivec2(bx, by), lo, hi);
-    if (at != ivec2(bx, by) && (max(abs(at.x - bx), abs(at.y - by)) > EDGE_DEPTH || distance(v, vector_at(at.x, at.y)) > EDGE_GAP
-                                 || !periodic(at.x, at.y)))
-        return 1.f;
-    // motif répétitif : deux rendus décalés d'une fraction de période s'effacent en se mélangeant, un seul est gardé
-    if (periodic(at.x, at.y))
-        return stat(at.x, at.y, 9) < p.half_pat ? 0.f : 1.f;
-    return smoothstep(p.half_fit, p.half_unfit, stat(at.x, at.y, 9));
 }
 
 void main()
@@ -439,20 +395,6 @@ void main()
         weights[o + 2] = 1.f;
         return;
     }
-    // --uhd : là où les candidats se contredisent, rien ne dit si R1 invente un trait ou suit un objet rapide ; la règle
-    // fixe y décide par pixel, comme pour les modèles sans réseau. Le choix appris garde les zones où ils sont proches.
-    float fixed_part = 0.f;
-    if (p.net_on != 0 && p.half_px > 0.f)
-    {
-        // voisins compris : les poids sont interpolés d'un bloc à l'autre
-        float apart = 0.f;
-        for (int dy = -1; dy <= 1; dy++)
-            for (int dx = -1; dx <= 1; dx++)
-                apart = max(apart, candidates_apart(clamp(bx + dx, 0, p.nbx - 1), clamp(by + dy, 0, p.nby - 1)));
-        fixed_part = smoothstep(p.half_lo, p.half_hi, apart);
-    }
-    float rule = fixed_part > 0.f ? fixed_rule(bx, by) : 0.f;
     for (int c = 0; c < k; c++)
-        weights[o + slot[c]] = (1.f - fixed_part) * logit[c] / sum
-                               + fixed_part * (slot[c] == 0 ? rule : slot[c] == 2 ? 1.f - rule : 0.f);
+        weights[o + slot[c]] = logit[c] / sum;
 }

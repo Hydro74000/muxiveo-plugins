@@ -44,9 +44,10 @@ Muxiveo : l'application retient la version la plus récente dont le contrat (`--
   déplacent aussi les images en bicubique (même noyau, mêmes bornes) ; les autres modèles gardent leur rendu.
 - **Recherche de mouvement plus rapide**, à résultat égal aux arrondis près : lectures partagées entre lignes, blocs unis
   que l'arbitrage écarterait non recherchés, prédictions identiques calculées une fois.
-- **Mode rapide de mvo2** (`--uhd`) : réseau propre au flux demi-résolution (`network v415mvo2uhd`). Il choisit là où les
-  candidats sont proches ; là où ils se contredisent, la règle fixe tranche par bloc, sans mélange sur un motif
-  répétitif, et la compensation l'emporte quand elle explique bien le motif ou que le flux NVIDIA la confirme.
+- **Mode rapide de mvo2** (`--uhd`) : réseau propre au flux demi-résolution (`network v415mvo2uhd`), seul juge par bloc ;
+  la compensation l'emporte quand elle explique bien un motif répétitif ou que le flux NVIDIA la confirme.
+- **Grands mouvements et passe inverse d'Ultra plus rapides et plus justes avec mvo2** : le second réseau lit les images
+  réduites de moitié, comme le mode rapide, et son flux est appliqué aux images entières.
 - Préréglages Qualité et Ultra : `rife-v4.15-mvo2`.
 - **Compensation de mouvement, tous les modèles hybrides** : un groupe de blocs resté calé sur la période voisine d'un
   motif répétitif est ramené au mouvement dominant du voisinage, seulement à coût presque égal ou meilleur, et jamais
@@ -222,8 +223,7 @@ ffmpeg -i src.mkv -map 0:v:0 -pix_fmt yuv420p10le -f yuv4mpegpipe -strict -1 - \
 **`rife-v4.15-mvo2`** (fin de réseau séparée, `mvo.WarpBlend`) : le réseau d'origine lit les images réduites de moitié ;
 son flux et son masque, agrandis, sont appliqués aux images entières. Le détail vient donc toujours de la pleine
 résolution, et le réseau traite quatre fois moins de pixels : plus rapide, plus léger en mémoire et plus juste que le
-graphe réécrit ci-dessous, réservé aux autres modèles. Même chemin en Vulkan et avec TensorRT. Sur un motif répétitif,
-un bloc du bord du cadre suit le jugement du bloc intérieur qui partage son mouvement.
+graphe réécrit ci-dessous, réservé aux autres modèles. Même chemin en Vulkan et avec TensorRT.
 
 **Autres modèles** : Flux optique calculé à demi-résolution, équivalent du `scale=0.5` de Practical-RIFE : l'échelle
 de chaque bloc du réseau est doublée (16/8/4/2/1 → 32/16/8/4/2) par réécriture du graphe ncnn au
@@ -263,8 +263,8 @@ Vrai 24 → 59,94 en 4K : hybride ≈ 1,35 × le temps de RIFE avec `rife-v4.6`,
 d'un mouvement rapide (panoramique derrière un poteau, objet flou qui traverse le cadre), la compensation
 par blocs trouve des vecteurs faux à faible coût et déforme l'image (« gouttes », contours ondulés), et
 RIFE pleine résolution suit mal les grands déplacements. Le moteur hybride charge donc un second réseau
-RIFE à flux demi-résolution (graphe réécrit, pour tous les modèles : `src/uhd.cpp`, padding ×2) et l'utilise là où le
-déplacement entre les deux sources est grand :
+RIFE à flux demi-résolution (images réduites pour `rife-v4.15-mvo2`, graphe réécrit pour les autres modèles : voir
+« Mode rapide », padding ×2) et l'utilise là où le déplacement entre les deux sources est grand :
 
 1. décision par paire : champ de vecteurs relu une fois ; passe lancée si au moins 1 % des blocs
    dépassent 1,5 × le seuil (aucun coût sur les plans calmes) ;
@@ -272,7 +272,7 @@ déplacement entre les deux sources est grand :
    défaut) à 3 × le seuil ; plancher pour toute l'image quand le mouvement médian de la paire dépasse
    1,5 × le seuil (complet à 2,5 ×), la compensation sous-estimant les vecteurs d'un panoramique flou.
 
-Avec le plugin TensorRT, ce réseau utilise le modèle `<modèle>-uhd` du plugin (sinon Vulkan). Mesures
+Avec le plugin TensorRT, ce réseau utilise le même modèle sur images réduites, ou `<modèle>-uhd` (sinon Vulkan). Mesures
 (4K, images paires interpolées ×2 comparées aux impaires, PSNR-Y en dB image entière / 1 % des blocs
 64 × 64 les pires) : passage derrière un poteau 27,33 / 16,09 → 29,09 / 16,93, descente en rappel
 34,16 / 19,63 → 34,70 / 20,44 ; barreaux et hélice inchangés (36,75 / 34,82 et 35,39 / 32,86, image

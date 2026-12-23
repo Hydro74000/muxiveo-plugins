@@ -162,10 +162,10 @@ public:
     const ncnn::VulkanDevice* device() const { return vkdev; }
     int padded_width() const { return w_padded; }
     int padded_height() const { return h_padded; }
-    // --uhd avec un modèle à fin séparée (mvo.WarpBlend) : le réseau lit des images réduites de moitié, son flux et son
-    // masque sont appliqués aux images entières. Le réseau des grands mouvements garde le graphe réécrit : sur des
-    // mouvements extrêmes, il se trompe alors moins souvent là où le réseau principal voit juste.
+    // Flux à demi-résolution (--uhd, grands mouvements) avec un modèle à fin séparée (mvo.WarpBlend) : le réseau lit des
+    // images réduites de moitié, son flux et son masque sont appliqués aux images entières.
     bool halved() const { return halved_input; }
+    bool large_motion_halved() const { return lm_halved; }
     InterpEngine engine() const { return engine_mode; }
 
     // Candidats de flux matériel (NVOF) pour la paire courante : flux aller et retour sur une
@@ -434,16 +434,12 @@ private:
     // R1 à flux demi-résolution (--uhd), voir half_flow_wrong (sel_weights.comp)
     bool half_flow = false;
     bool halved_input = false;           // voir halved()
+    bool lm_halved = false;              // voir large_motion_halved()
     bool fine_warp = false;              // modèle à déformation bicubique : candidats MC et NV déplacés de même
     float half_flow_apart = 12.f;        // écart efficace |MC - R1| (codes)
     float half_flow_q = 10.f;            // erreur bilatérale de MC (codes)
     float half_flow_perio = -0.25f;      // périodicité de la source (log)
     float half_flow_nv = 0.6f;           // |NV - MC| rapporté à |MC - R1|
-    float half_flow_lo = 8.f;            // candidats contradictoires : début et fin du retour à la règle fixe (codes)
-    float half_flow_hi = 16.f;
-    float half_flow_fit = 10.f;          // règle fixe par bloc : erreur bilatérale de MC, de « MC seul »...
-    float half_flow_unfit = 20.f;        // ...à « RIFE seul » (codes)
-    float half_flow_pattern = 30.f;      // ...sans mélange, seuil unique, sur un motif répétitif (codes)
     ncnn::VkMat sel_models;          // paramètres des modèles (128 flottants chacun)
     std::vector<float> dense_f, dense_b;
     int dense_gw = 0;

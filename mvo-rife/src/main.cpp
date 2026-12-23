@@ -1436,8 +1436,9 @@ static int run(const Options& o, const fs::path& exe_dir)
             engine.set_trt(&trt);
         backend_status = engine.uses_trt() ? trt.description() : "Vulkan (TensorRT indisponible : " + reason + ")";
     }
-    // réseau des grands mouvements : modèle « -uhd » du plugin, sinon ncnn Vulkan
+    // réseau des grands mouvements : même modèle sur images réduites, ou modèle « -uhd » du plugin ; sinon ncnn Vulkan
     TrtBackend trt_large;
+    const int large_part = engine.large_motion_halved() ? 2 : 1;
     if (engine.uses_trt() && engine.large_motion())
     {
         std::string reason;
@@ -1451,7 +1452,8 @@ static int run(const Options& o, const fs::path& exe_dir)
             large_motion_status += " (Vulkan : " + reason + ")";
         }
         else if (trt_large.load(path_from_utf8(o.trt_plugin), engine.device(), o.quiet, reason)
-                && trt_large.open(model_name + "-uhd", engine.padded_width(), engine.padded_height(),
+                && trt_large.open(model_name + (engine.large_motion_halved() ? "" : "-uhd"), engine.padded_width() / large_part,
+                                  engine.padded_height() / large_part,
                                   o.trt_cache.empty() ? default_trt_cache() : path_from_utf8(o.trt_cache), reason))
         {
             engine.set_trt_large(&trt_large);
