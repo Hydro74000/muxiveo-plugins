@@ -84,7 +84,8 @@ public:
 
     int forward(const std::vector<ncnn::Mat>& in, std::vector<ncnn::Mat>& out, const ncnn::Option& opt) const override
     {
-        if (!valid(in)) return -1;
+        // Flux à la moitié des images : chemin Vulkan seul, le moteur n'infère jamais sur processeur.
+        if (!valid(in) || in[2].w != in[0].w) return -1;
         const ncnn::Mat mask = in.size() == 3 ? in[2].channel(4) : in[3].channel(0);
         const int w = in[0].w, h = in[0].h;
         out[0].create(w, h, 3, (size_t)4u, opt.blob_allocator);
@@ -141,7 +142,9 @@ public:
             || (flow.elempack != 1 && flow.elempack != 4)) return -1;
         out[0].create(in[0].w, in[0].h, 3, scalar, 1, opt.blob_vkallocator);
         if (out[0].empty()) return -100;
-        std::vector<ncnn::vk_constant_type> constants(7);
+        std::vector<ncnn::vk_constant_type> constants(9);
+        constants[7].i = flow.w;
+        constants[8].i = flow.h;
         constants[0].i = in[0].w;
         constants[1].i = in[0].h;
         constants[2].i = (int)in[0].cstep;
@@ -168,7 +171,9 @@ private:
         {
             // Un masque à un seul canal peut arriver en deux dimensions.
             const bool flat = i == 3 && in[i].dims == 2;
-            if ((in[i].dims != 3 && !flat) || in[i].w != in[0].w || in[i].h != in[0].h
+            // Flux et masque à la taille des images, ou à la moitié (réseau exécuté sur des images réduites).
+            const int part = i >= 2 && in[2].w * 2 == in[0].w ? 2 : 1;
+            if ((in[i].dims != 3 && !flat) || in[i].w * part != in[0].w || in[i].h * part != in[0].h
                 || (!flat && in[i].c * in[i].elempack != channels[i])) return false;
         }
         return true;

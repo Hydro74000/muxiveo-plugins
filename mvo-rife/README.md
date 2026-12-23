@@ -34,6 +34,10 @@ Muxiveo : l'application retient la version la plus récente dont le contrat (`--
   qu'aux motifs répétitifs et aux textures nettes ; ailleurs (zones unies, flou de bougé), le choix linéaire est gardé.
   Là où le mélange de deux candidats décalés effacerait des lames, des barreaux ou un montant, un seul est retenu pour la
   zone : celui que d'autres confirment, jamais un candidat isolé ; le fond d'un titre incrusté garde le mélange.
+- **Candidats plus fins** : avec un modèle à déformation bicubique (mvo2), la compensation de mouvement et le flux NVIDIA
+  déplacent aussi les images en bicubique (même noyau, mêmes bornes) ; les autres modèles gardent leur rendu.
+- **Recherche de mouvement plus rapide**, à résultat égal aux arrondis près : lectures partagées entre lignes, blocs unis
+  que l'arbitrage écarterait non recherchés, prédictions identiques calculées une fois.
 - **Mode rapide de mvo2** (`--uhd`) : réseau propre au flux demi-résolution (`network v415mvo2uhd`). Il choisit là où les
   candidats sont proches ; là où ils se contredisent, la règle fixe tranche par bloc, sans mélange sur un motif
   répétitif, et la compensation l'emporte quand elle explique bien le motif ou que le flux NVIDIA la confirme.
@@ -209,7 +213,13 @@ ffmpeg -i src.mkv -map 0:v:0 -pix_fmt yuv420p10le -f yuv4mpegpipe -strict -1 - \
 
 ## Mode rapide (`--uhd`)
 
-Flux optique calculé à demi-résolution, équivalent du `scale=0.5` de Practical-RIFE : l'échelle
+**`rife-v4.15-mvo2`** (fin de réseau séparée, `mvo.WarpBlend`) : le réseau d'origine lit les images réduites de moitié ;
+son flux et son masque, agrandis, sont appliqués aux images entières. Le détail vient donc toujours de la pleine
+résolution, et le réseau traite quatre fois moins de pixels : plus rapide, plus léger en mémoire et plus juste que le
+graphe réécrit ci-dessous, réservé aux autres modèles. Même chemin en Vulkan et avec TensorRT. Sur un motif répétitif,
+un bloc du bord du cadre suit le jugement du bloc intérieur qui partage son mouvement.
+
+**Autres modèles** : Flux optique calculé à demi-résolution, équivalent du `scale=0.5` de Practical-RIFE : l'échelle
 de chaque bloc du réseau est doublée (16/8/4/2/1 → 32/16/8/4/2) par réécriture du graphe ncnn au
 chargement (`src/uhd.cpp`), sans modèle dédié ; padding doublé. Mesuré en 4K (RTX 4070 Ti SUPER,
 ×2) : +16 % (`rife-v4.26`) à +36 % (`rife-v4.25-heavy`) de débit pour −0,1 à −0,6 dB de PSNR ;
@@ -247,7 +257,7 @@ Vrai 24 → 59,94 en 4K : hybride ≈ 1,35 × le temps de RIFE avec `rife-v4.6`,
 d'un mouvement rapide (panoramique derrière un poteau, objet flou qui traverse le cadre), la compensation
 par blocs trouve des vecteurs faux à faible coût et déforme l'image (« gouttes », contours ondulés), et
 RIFE pleine résolution suit mal les grands déplacements. Le moteur hybride charge donc un second réseau
-RIFE à flux demi-résolution (même graphe que `--uhd`, padding du modèle ×2) et l'utilise là où le
+RIFE à flux demi-résolution (graphe réécrit, pour tous les modèles : `src/uhd.cpp`, padding ×2) et l'utilise là où le
 déplacement entre les deux sources est grand :
 
 1. décision par paire : champ de vecteurs relu une fois ; passe lancée si au moins 1 % des blocs

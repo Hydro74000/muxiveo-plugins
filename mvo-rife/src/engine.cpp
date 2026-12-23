@@ -30,7 +30,7 @@
 #include "tta_flip.comp.hex.h"
 #include "tta_resolve.comp.hex.h"
 #include "yuv_to_rgb.comp.hex.h"
-#include "trt_pack.comp.hex.h"
+#include "net_input.comp.hex.h"
 #include "trt_backend.h"
 #include "mc_blend.comp.hex.h"
 #include "mc_down.comp.hex.h"
@@ -112,7 +112,7 @@ RifeEngine::RifeEngine()
       pipeline_tta_flip(0), pipeline_tta_accumulate(0), pipeline_tta_resolve(0),
       pipeline_mc_luma(0), pipeline_mc_down(0), pipeline_mc_search(0), pipeline_mc_median(0),
       pipeline_mc_recon(0), pipeline_mc_filter(0), pipeline_mc_region(0), pipeline_mc_blend(0), pipeline_mc_motion(0),
-      pipeline_trt_pack(0),
+      pipeline_net_input(0),
       engine_mode(InterpEngine::Rife), lw{0, 0, 0, 0}, lh{0, 0, 0, 0},
       padding(32), w_padded(0), h_padded(0), words(0), pack_dispatch_w(0), tta(1)
 {
@@ -149,7 +149,7 @@ RifeEngine::~RifeEngine()
     delete pipeline_sel_firm;
     delete pipeline_sel_weights;
     delete pipeline_sel_blend;
-    delete pipeline_trt_pack;
+    delete pipeline_net_input;
     dummy.release();
     hints_gpu.release();
     cached_field.release();
@@ -299,10 +299,20 @@ std::vector<std::string> RifeEngine::custom_layers()
     return names;
 }
 
-// Réseau RIFE v4 (param + poids) ; uhd : graphe réécrit pour un flux à demi-résolution.
+// Couche mvo.WarpBlend du réseau chargé (modèles à fin séparée), nulle sinon.
+static const ncnn::Layer* final_blend(const ncnn::Net& net)
+{
+    for (const ncnn::Layer* layer : net.layers())
+        if (layer->type == "mvo.WarpBlend")
+            return layer;
+    return nullptr;
+}
+
+// Réseau RIFE v4 (param + poids) ; uhd : flux à demi-résolution, graphe réécrit, sauf si `halved` est fourni et le
+// modèle à fin séparée (vrai : graphe d'origine, à exécuter sur des images réduites).
 static bool load_flownet(ncnn::Net& net, const ncnn::Option& opt, ncnn::VulkanDevice* vkdev,
                          const std::filesystem::path& dir, bool uhd, bool check_shared,
-                         bool& shared_heads, ModelFingerprint* fingerprint, std::string& error)
+                         bool& shared_heads, bool* halved, ModelFingerprint* fingerprint, std::string& error)
 {
     shared_heads = false;
     net.opt = opt;
@@ -352,7 +362,9 @@ static bool load_flownet(ncnn::Net& net, const ncnn::Option& opt, ncnn::VulkanDe
         param.swap(pruned_param);
         bytes.swap(pruned_weights);
     }
-    if (uhd)
+    if (halved)
+        *halved = uhd && param.find("\nmvo.WarpBlend ") != std::string::npos;
+    if (uhd && !(halved && *halved))
     {
         std::string rewritten;
         if (!make_uhd_param(param, rewritten, error))
@@ -413,8 +425,10 @@ bool RifeEngine::load_model(const std::filesystem::path& dir, int _padding, bool
     padding = std::max(1, _padding);
     half_flow = uhd;
     bool shared = false;
-    if (!load_flownet(flownet, opt, vkdev, dir, uhd, feature_cache_on, shared, fingerprints_on ? &fingerprints[0] : nullptr, error))
+    if (!load_flownet(flownet, opt, vkdev, dir, uhd, feature_cache_on, shared, &halved_input,
+                       fingerprints_on ? &fingerprints[0] : nullptr, error))
         return false;
+    fine_warp = final_blend(flownet) != nullptr;
     identify_head_blobs(flownet, 0);
     head_cache[0].shared = shared && head_cache[0].blob[0] >= 0 && head_cache[0].blob[1] >= 0;
     return true;
@@ -423,7 +437,7 @@ bool RifeEngine::load_model(const std::filesystem::path& dir, int _padding, bool
 bool RifeEngine::load_large_motion_model(const std::filesystem::path& dir, std::string& error)
 {
     bool shared = false;
-    lm_loaded = load_flownet(flownet_lm, opt, vkdev, dir, true, feature_cache_on, shared,
+    lm_loaded = load_flownet(flownet_lm, opt, vkdev, dir, true, feature_cache_on, shared, nullptr,
                              fingerprints_on ? &fingerprints[1] : nullptr, error);
     if (!lm_loaded)
         flownet_lm.clear();
@@ -559,8 +573,8 @@ bool RifeEngine::configure(const FrameFormat& _fmt, const ColorParams& _color, s
         return false;
     }
     // copie vers les tampons partagés du plugin TensorRT (utilisée seulement s'il est actif)
-    pipeline_trt_pack = make_pipeline(trt_pack_comp_data, sizeof(trt_pack_comp_data), 8, 8, 1);
-    if (!pipeline_trt_pack)
+    pipeline_net_input = make_pipeline(net_input_comp_data, sizeof(net_input_comp_data), 8, 8, 1);
+    if (!pipeline_net_input)
     {
         error = "compilation du shader de copie TensorRT impossible";
         return false;
@@ -781,7 +795,10 @@ bool RifeEngine::record_mc(ncnn::VkCompute& cmd, const GpuFrame& a, const GpuFra
         constants[16].f = MC_COARSE_STEP;
         set_search_constants(constants, 0.f);
         if (pass == 1)
+        {
+            constants[18].f = l == 0 ? MC_SMALL_TEX : 0.f;   // blocs que l'arbitrage écartera de toute façon
             constants[19].f = MC_SMALL_SKIP / (float)(1 << l);
+        }
         ncnn::VkMat dispatcher;
         dispatcher.w = bw * 16;
         dispatcher.h = bh * 16;
@@ -1019,7 +1036,8 @@ bool RifeEngine::record_mc(ncnn::VkCompute& cmd, const GpuFrame& a, const GpuFra
         bindings[5] = edge;
         bindings[6] = hybrid ? dummy : out;
         bindings[7] = use_ref ? *ref : dummy;
-        std::vector<ncnn::vk_constant_type> constants(15);
+        std::vector<ncnn::vk_constant_type> constants(16);
+        constants[15].i = fine_warp ? 1 : 0;
         constants[0].i = w_padded;
         constants[1].i = h_padded;
         constants[2].i = (int)a.rgb.cstep;
@@ -1327,10 +1345,10 @@ bool RifeEngine::upload_impl(const uint8_t* frame, int slot, GpuFrame& out, std:
     return true;
 }
 
-bool RifeEngine::record_timestep(ncnn::VkCompute& cmd, float t, ncnn::VkMat& timestep, std::string& error)
+bool RifeEngine::record_timestep(ncnn::VkCompute& cmd, float t, int w, int h, ncnn::VkMat& timestep, std::string& error)
 {
     // carte de temps constante (entrée in2 du réseau v4)
-    timestep.create(w_padded, h_padded, 1, opt.use_fp16_storage ? 2u : 4u, 1, blob_vkallocator);
+    timestep.create(w, h, 1, opt.use_fp16_storage ? 2u : 4u, 1, blob_vkallocator);
     if (timestep.empty())
     {
         error = "allocation mémoire GPU impossible (timestep)";
@@ -1351,7 +1369,7 @@ bool RifeEngine::record_timestep(ncnn::VkCompute& cmd, float t, ncnn::VkMat& tim
 
 bool RifeEngine::record_network(ncnn::Net& net, ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const ncnn::VkMat& in1,
                                 const ncnn::VkMat& timestep, ncnn::VkMat& out, std::string& error,
-                                uint64_t a_id, uint64_t b_id, int flip)
+                                uint64_t a_id, uint64_t b_id, int flip, ncnn::VkMat* motion)
 {
     ncnn::Extractor ex = net.create_extractor();
     ex.set_blob_vkallocator(blob_vkallocator);
@@ -1380,7 +1398,7 @@ bool RifeEngine::record_network(ncnn::Net& net, ncnn::VkCompute& cmd, const ncnn
     }
     // Borne prudente pour v4.15 (8 canaux) et lite (4 canaux). Le budget tient déjà
     // compte des têtes conservées ; ajouter seulement le coût de celles qui manquent.
-    const size_t head_bytes = (size_t)w_padded * h_padded * 8 * (opt.use_fp16_storage ? 2u : 4u);
+    const size_t head_bytes = (size_t)in0.w * in0.h * 8 * (opt.use_fp16_storage ? 2u : 4u);
     const bool use_cache = feature_cache_on && a_id && b_id && flip >= 0 && flip < 4 && cached.warmed
                            && cached.blob[0] >= 0 && cached.blob[1] >= 0
                            && selected[0] && selected[1]
@@ -1406,7 +1424,7 @@ bool RifeEngine::record_network(ncnn::Net& net, ncnn::VkCompute& cmd, const ncnn
                     return false;
                 }
                 const int channels = entry.head.c * entry.head.elempack;
-                if (entry.head.w != w_padded || entry.head.h != h_padded
+                if (entry.head.w != in0.w || entry.head.h != in0.h
                     || (channels != 4 && channels != 8))
                 {
                     // Un autre graphe peut réemployer ces noms : ne pas retenir une
@@ -1421,22 +1439,24 @@ bool RifeEngine::record_network(ncnn::Net& net, ncnn::VkCompute& cmd, const ncnn
             }
         }
     }
-    if (ex.extract("out0", out, cmd) != 0 || out.empty())
+    if (motion)
+    {
+        // images réduites : flux et masque seuls, la fin du réseau est appliquée aux images entières
+        const ncnn::Layer* ending = final_blend(net);
+        if (ex.extract(ending->bottoms[2], motion[0], cmd) != 0 || ex.extract(ending->bottoms[3], motion[1], cmd) != 0
+            || motion[0].empty() || motion[1].empty())
+        {
+            error = "échec d'inférence RIFE";
+            return false;
+        }
+    }
+    else if (ex.extract("out0", out, cmd) != 0 || out.empty())
     {
         error = "échec d'inférence RIFE";
         return false;
     }
     cached.warmed = true; // le premier passage laisse l'allocateur atteindre son pic normal
     return true;
-}
-
-// Couche mvo.WarpBlend du réseau chargé (modèles à fin séparée), nulle sinon.
-static const ncnn::Layer* final_blend(const ncnn::Net& net)
-{
-    for (const ncnn::Layer* layer : net.layers())
-        if (layer->type == "mvo.WarpBlend")
-            return layer;
-    return nullptr;
 }
 
 bool RifeEngine::infer_rife(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const ncnn::VkMat& in1, float t,
@@ -1467,19 +1487,7 @@ bool RifeEngine::infer_rife(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const 
             if (matches(i, slot))
                 continue;
             const ncnn::VkMat& src = i == 0 ? in0 : in1;
-            std::vector<ncnn::VkMat> bindings(2);
-            bindings[0] = src;
-            bindings[1] = backend->input(slot);
-            std::vector<ncnn::vk_constant_type> constants(4);
-            constants[0].i = w_padded;
-            constants[1].i = h_padded;
-            constants[2].i = (int)src.cstep;
-            constants[3].i = (int)backend->input(slot).cstep;
-            ncnn::VkMat dispatcher;
-            dispatcher.w = w_padded;
-            dispatcher.h = h_padded;
-            dispatcher.c = 3;
-            cmd.record_pipeline(pipeline_trt_pack, bindings, constants, dispatcher);
+            record_input(cmd, src, backend->input(slot));
         }
         // Les commandes précédentes (MC, copie de sortie…) doivent aussi avoir terminé,
         // même si aucune entrée n'a été recopiée, avant l'accès CUDA aux tampons partagés.
@@ -1503,16 +1511,8 @@ bool RifeEngine::infer_rife(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const 
             if (ending)
             {
                 // même couche et mêmes images que l'inférence Vulkan : seuls le flux et le masque viennent de TensorRT
-                ncnn::Option o = opt;
-                o.blob_vkallocator = o.workspace_vkallocator = blob_vkallocator;
-                o.staging_vkallocator = staging_vkallocator;
-                std::vector<ncnn::VkMat> tops(1);
-                if (ending->forward({in0, in1, backend->output()}, tops, cmd, o) != 0)
-                {
-                    error = "échec de la fin de réseau (TensorRT)";
+                if (!record_ending(ending, cmd, {in0, in1, backend->output()}, out, error))
                     return false;
-                }
-                out = tops[0];
             }
             if (trace.trt++ == 0)
                 trace.first_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
@@ -1524,9 +1524,62 @@ bool RifeEngine::infer_rife(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const 
         trace.switched_at = trace.trt;
     }
     trace.vulkan++;
+    ncnn::Net& net = large ? flownet_lm : flownet;
     ncnn::VkMat timestep;
-    return record_timestep(cmd, t, timestep, error)
-           && record_network(large ? flownet_lm : flownet, cmd, in0, in1, timestep, out, error, a_id, b_id, flip);
+    if (large || !halved_input)
+        return record_timestep(cmd, t, w_padded, h_padded, timestep, error)
+               && record_network(net, cmd, in0, in1, timestep, out, error, a_id, b_id, flip);
+    ncnn::VkMat small[2], motion[2];
+    for (int i = 0; i < 2; i++)
+    {
+        small[i].create(w_padded / 2, h_padded / 2, 3, in0.elemsize, 1, blob_vkallocator);
+        if (small[i].empty())
+        {
+            error = "allocation mémoire GPU impossible (images réduites)";
+            return false;
+        }
+        record_input(cmd, i == 0 ? in0 : in1, small[i]);
+    }
+    return record_timestep(cmd, t, w_padded / 2, h_padded / 2, timestep, error)
+           && record_network(net, cmd, small[0], small[1], timestep, out, error, a_id, b_id, flip, motion)
+           && record_ending(final_blend(net), cmd, {in0, in1, motion[0], motion[1]}, out, error);
+}
+
+// Image d'entrée d'un réseau : copiée, ou réduite de moitié si `dst` l'est.
+void RifeEngine::record_input(ncnn::VkCompute& cmd, const ncnn::VkMat& src, const ncnn::VkMat& dst)
+{
+    std::vector<ncnn::VkMat> bindings(2);
+    bindings[0] = src;
+    bindings[1] = dst;
+    std::vector<ncnn::vk_constant_type> constants(6);
+    constants[0].i = dst.w;
+    constants[1].i = dst.h;
+    constants[2].i = (int)src.cstep;
+    constants[3].i = (int)dst.cstep;
+    constants[4].i = src.w;
+    constants[5].i = dst.w < src.w ? 1 : 0;
+    ncnn::VkMat dispatcher;
+    dispatcher.w = dst.w;
+    dispatcher.h = dst.h;
+    dispatcher.c = 3;
+    cmd.record_pipeline(pipeline_net_input, bindings, constants, dispatcher);
+}
+
+// Fin de réseau mvo.WarpBlend sur les images entières : même couche que dans le graphe.
+bool RifeEngine::record_ending(const ncnn::Layer* ending, ncnn::VkCompute& cmd, const std::vector<ncnn::VkMat>& in,
+                               ncnn::VkMat& out, std::string& error)
+{
+    ncnn::Option o = opt;
+    o.blob_vkallocator = o.workspace_vkallocator = blob_vkallocator;
+    o.staging_vkallocator = staging_vkallocator;
+    std::vector<ncnn::VkMat> tops(1);
+    if (ending->forward(in, tops, cmd, o) != 0)
+    {
+        error = "échec de la fin de réseau";
+        return false;
+    }
+    out = tops[0];
+    return true;
 }
 
 bool RifeEngine::interpolate(const GpuFrame& a, const GpuFrame& b, float t, uint8_t* dst, std::string& error,
@@ -1861,7 +1914,7 @@ bool RifeEngine::record_nv(ncnn::VkCompute& cmd, const GpuFrame& a, const GpuFra
         bindings[5] = nv;
         bindings[6] = maps;
         bindings[7] = splat;
-        std::vector<ncnn::vk_constant_type> constants(10);
+        std::vector<ncnn::vk_constant_type> constants(11);
         constants[0].i = w;
         constants[1].i = h;
         constants[2].i = w_padded;
@@ -1872,6 +1925,7 @@ bool RifeEngine::record_nv(ncnn::VkCompute& cmd, const GpuFrame& a, const GpuFra
         constants[7].i = dense_gh;
         constants[8].f = t;
         constants[9].i = refresh ? 1 : 0;
+        constants[10].i = fine_warp ? 1 : 0;
         ncnn::VkMat dispatcher;
         dispatcher.w = w_padded;
         dispatcher.h = h_padded;

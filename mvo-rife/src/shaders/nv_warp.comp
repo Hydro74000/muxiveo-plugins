@@ -31,6 +31,7 @@ layout (push_constant) uniform parameter
     int gh;
     float t;
     int write_maps; // cartes constantes : écrites uniquement à la première sortie de la paire
+    int cubic;      // déplacement bicubique (sinon bilinéaire)
 } p;
 
 vec2 grid_at(int which, int gx, int gy)
@@ -70,8 +71,51 @@ float inc_at(int plane, vec2 q)
                mix(inc[base + y1 * p.w + x0], inc[base + y1 * p.w + x1], fx), fy);
 }
 
+// Noyau cubique A = −0,75 (celui de warp_blend.comp) ; t : position entre la deuxième et la troisième prise.
+vec4 cubic_weights(float t)
+{
+    float u = 1.f - t;
+    return vec4(-0.75f * t * u * u, (1.25f * t - 2.25f) * t * t + 1.f,
+                (1.25f * u - 2.25f) * u * u + 1.f, -0.75f * u * t * t);
+}
+
+vec3 texel(int which, int i)
+{
+    return which == 0 ? vec3(float(a_data[i]), float(a_data[p.cstep + i]), float(a_data[2 * p.cstep + i]))
+                      : vec3(float(b_data[i]), float(b_data[p.cstep + i]), float(b_data[2 * p.cstep + i]));
+}
+
+// Échantillon bicubique, borné à [0, 1] élargi aux quatre prises centrales ; position entière : pixel lu tel quel.
+vec3 sample_cubic(int which, float x, float y)
+{
+    x = clamp(x, 0.f, float(p.w - 1));
+    y = clamp(y, 0.f, float(p.h - 1));
+    vec2 base = floor(vec2(x, y));
+    vec2 t = vec2(x, y) - base;
+    if (t == vec2(0.f))
+        return texel(which, int(base.y) * p.pw + int(base.x));
+    vec4 wx = cubic_weights(t.x);
+    vec4 wy = cubic_weights(t.y);
+    ivec4 xs = clamp(ivec4(int(base.x)) + ivec4(-1, 0, 1, 2), 0, p.w - 1);
+    ivec4 ys = clamp(ivec4(int(base.y)) + ivec4(-1, 0, 1, 2), 0, p.h - 1) * p.pw;
+    vec3 r = vec3(0.f), lowest = vec3(0.f), highest = vec3(1.f);
+    for (int j = 0; j < 4; j++)
+    {
+        vec3 a = texel(which, ys[j] + xs.y), b = texel(which, ys[j] + xs.z);
+        r += wy[j] * (wx.x * texel(which, ys[j] + xs.x) + wx.y * a + wx.z * b + wx.w * texel(which, ys[j] + xs.w));
+        if (j == 1 || j == 2)
+        {
+            lowest = min(lowest, min(a, b));
+            highest = max(highest, max(a, b));
+        }
+    }
+    return clamp(r, lowest, highest);
+}
+
 vec3 rgb_at(int which, vec2 q)
 {
+    if (p.cubic != 0)
+        return sample_cubic(which, q.x, q.y);
     q = clamp_px(q);
     int x0 = int(floor(q.x));
     int y0 = int(floor(q.y));

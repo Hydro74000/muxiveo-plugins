@@ -26,11 +26,38 @@ layout (push_constant) uniform parameter
     int flow_pixel;     // écart entre deux pixels du flux
     int flow_component; // écart entre deux composantes d'un pixel
     int mask_start;     // premier élément du masque
+    int flow_w;         // dimensions du flux et du masque : celles des images, ou la moitié
+    int flow_h;
 } p;
 
 float flow_at(int pixel, int component)
 {
     return float(buffer_ld1(flow_data, pixel * p.flow_pixel + component * p.flow_component));
+}
+
+// Flux et masque au pixel (x, y). À demi-taille : agrandissement bilinéaire (centres alignés, comme interpolate du
+// réseau), flux compté en demi-pixels.
+void motion_at(int x, int y, out vec4 flow, out float mask)
+{
+    if (p.flow_w == p.w)
+    {
+        const int at = y * p.w + x;
+        flow = vec4(flow_at(at, 0), flow_at(at, 1), flow_at(at, 2), flow_at(at, 3));
+        mask = float(buffer_ld1(mask_data, p.mask_start + at));
+        return;
+    }
+    const vec2 pos = clamp((vec2(x, y) + 0.5f) * 0.5f - 0.5f, vec2(0.f), vec2(p.flow_w - 1, p.flow_h - 1));
+    const ivec2 a = ivec2(pos), b = min(a + 1, ivec2(p.flow_w - 1, p.flow_h - 1));
+    const vec2 t = pos - vec2(a);
+    const int at[4] = int[4](a.y * p.flow_w + a.x, a.y * p.flow_w + b.x, b.y * p.flow_w + a.x, b.y * p.flow_w + b.x);
+    const float weight[4] = float[4]((1.f - t.x) * (1.f - t.y), t.x * (1.f - t.y), (1.f - t.x) * t.y, t.x * t.y);
+    flow = vec4(0.f);
+    mask = 0.f;
+    for (int k = 0; k < 4; k++)
+    {
+        flow += 2.f * weight[k] * vec4(flow_at(at[k], 0), flow_at(at[k], 1), flow_at(at[k], 2), flow_at(at[k], 3));
+        mask += weight[k] * float(buffer_ld1(mask_data, p.mask_start + at[k]));
+    }
 }
 
 vec3 image0(int at)
@@ -63,8 +90,11 @@ void main()
     const int at = gy * p.w + gx;
     // Au-delà de trois pixels hors du cadre, toutes les prises valent déjà le bord.
     const vec2 low = vec2(-3.f), high = vec2(float(p.w) + 2.f, float(p.h) + 2.f);
-    const vec2 pos0 = clamp(vec2(gx, gy) + vec2(flow_at(at, 0), flow_at(at, 1)), low, high);
-    const vec2 pos1 = clamp(vec2(gx, gy) + vec2(flow_at(at, 2), flow_at(at, 3)), low, high);
+    vec4 flow;
+    float logit;
+    motion_at(gx, gy, flow, logit);
+    const vec2 pos0 = clamp(vec2(gx, gy) + flow.xy, low, high);
+    const vec2 pos1 = clamp(vec2(gx, gy) + flow.zw, low, high);
     const vec2 base0 = floor(pos0), base1 = floor(pos1);
     const vec2 t0 = pos0 - base0, t1 = pos1 - base1;
 
@@ -108,7 +138,7 @@ void main()
         }
     }
 
-    const float m = 1.f / (1.f + exp(-float(buffer_ld1(mask_data, p.mask_start + at))));
+    const float m = 1.f / (1.f + exp(-logit));
     const vec3 v = clamp(side0 * m + side1 * (1.f - m), lowest, highest);
     buffer_st1(top_data, at, afp(v.x));
     buffer_st1(top_data, p.out_cstep + at, afp(v.y));

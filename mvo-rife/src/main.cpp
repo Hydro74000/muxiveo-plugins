@@ -1048,6 +1048,8 @@ struct SourceFrame
 {
     FrameBuffer data;
     GpuFrame gpu;
+    double mafd = 0.0;       // écart avec la trame précédente (luma_mafd), mesuré à la lecture
+    bool repeated = false;   // identique à la trame précédente
     int64_t index = -1;
     int slot = -1;   // tampon de l'anneau d'entrée du moteur (copie de data), -1 : aucun
     bool cut = false;  // première trame d'un plan (coupes de la Restauration)
@@ -1060,6 +1062,8 @@ struct InFrame
     FrameBuffer buf;
     int slot = -1;
     bool cut = false;
+    double mafd = 0.0;       // écart avec la trame lue avant elle
+    bool repeated = false;   // identique à celle-ci
 };
 
 // trame à écrire ; scene : première trame produite d'un plan (statistiques des trames)
@@ -1417,11 +1421,13 @@ static int run(const Options& o, const fs::path& exe_dir)
     if (want_trt)
     {
         std::string reason;
+        const int part = engine.halved() ? 2 : 1;
         if (!engine.uses_fp16())
             reason = "calcul fp32 demandé";
         else if (is_shipped_model(manifest, model_name, engine.fingerprint(false), reason)
                  && trt.load(path_from_utf8(o.trt_plugin), engine.device(), o.quiet, reason)
-                 && trt.open(model_name + (o.uhd ? "-uhd" : ""), engine.padded_width(), engine.padded_height(),
+                 && trt.open(model_name + (o.uhd && !engine.halved() ? "-uhd" : ""), engine.padded_width() / part,
+                             engine.padded_height() / part,
                              o.trt_cache.empty() ? default_trt_cache() : path_from_utf8(o.trt_cache), reason))
             engine.set_trt(&trt);
         backend_status = engine.uses_trt() ? trt.description() : "Vulkan (TensorRT indisponible : " + reason + ")";
@@ -1601,6 +1607,19 @@ static int run(const Options& o, const fs::path& exe_dir)
         watchdog::watch_device(ncnn::get_gpu_device(o.gpu >= 0 ? o.gpu : ncnn::get_default_gpu_index()));
     if (restoring)
         watchdog::watch_device(ncnn::get_gpu_device(o.gpu >= 0 ? o.gpu : ncnn::get_default_gpu_index()));
+    // Écart de chaque trame avec la précédente (coupes, trames figées) : mesuré par le fil qui livre les trames, hors du
+    // fil du GPU.
+    FrameBuffer delivered;
+    auto deliver = [&](const FrameBuffer& buf, int slot, bool cut) -> bool {
+        InFrame in{buf, slot, cut};
+        if (delivered)
+        {
+            in.mafd = luma_mafd((const uint8_t*)delivered->data(), (const uint8_t*)buf->data(), fmt);
+            in.repeated = in.mafd == 0.0 && memcmp(delivered->data(), buf->data(), frame_bytes) == 0;
+        }
+        delivered = buf;
+        return read_queue.push(in);
+    };
     std::thread reader_thread([&] {
         if (restoring)
         {
@@ -1624,7 +1643,7 @@ static int run(const Options& o, const fs::path& exe_dir)
                             break;
                         memcpy(engine.input_slot(slot), rf.buf->data(), fmt.padded_frame_bytes());
                     }
-                    if (!read_queue.push(InFrame{rf.buf, slot, rf.cut}))
+                    if (!deliver(rf.buf, slot, rf.cut))
                         break;
                     rf = Restored();
                 }
@@ -1701,7 +1720,7 @@ static int run(const Options& o, const fs::path& exe_dir)
                 memcpy(engine.input_slot(slot), buf->data(), fmt.padded_frame_bytes());
             }
             // débuts de plan d'un moteur amont (--scene-marks) : statistiques groupées par plan comme en un seul moteur
-            if (!read_queue.push(InFrame{buf, slot, reader.last_frame_cut()}))
+            if (!deliver(buf, slot, reader.last_frame_cut()))
                 break;
         }
         read_queue.close();
@@ -1837,6 +1856,8 @@ static int run(const Options& o, const fs::path& exe_dir)
         nxt.data = in.buf;
         nxt.slot = in.slot;
         nxt.cut = in.cut;
+        nxt.mafd = in.mafd;
+        nxt.repeated = in.repeated;
         nxt.gpu.reset();
         nxt.index = frames_in++;
         return true;
@@ -1887,13 +1908,11 @@ static int run(const Options& o, const fs::path& exe_dir)
     };
 
     auto analyse_pair = [&]() {
-        const uint8_t* a = (const uint8_t*)cur.data->data();
-        const uint8_t* b = (const uint8_t*)nxt.data->data();
-        const double mafd = luma_mafd(a, b, fmt);
+        const double mafd = nxt.mafd;
         const double diff = std::fabs(mafd - prev_mafd);
         const double score = std::min(100.0, std::min(mafd, diff));
         prev_mafd = mafd;
-        pair_static = mafd == 0.0 && memcmp(a, b, frame_bytes) == 0;
+        pair_static = nxt.repeated;
         pair_cut = !pair_static && o.scene_threshold > 0.0 && score >= o.scene_threshold;
         if (pair_static)
             static_pairs++;

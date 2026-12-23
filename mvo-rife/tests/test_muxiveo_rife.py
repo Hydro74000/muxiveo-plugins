@@ -632,6 +632,85 @@ def test_mvo2_selector_repairs_periodic_pattern(mode: tuple[str, ...]) -> None:
     assert sum(result["hybrid"]) / len(truth) > sum(result["rife"]) / len(truth) + 3.0
 
 
+def _gray_clip(pictures: list[np.ndarray]) -> bytes:
+    height, width = pictures[0].shape
+    return b"YUV4MPEG2 W%d H%d F25:1 Ip A1:1 C420\n" % (width, height) + b"".join(
+        b"FRAME\n" + np.clip(np.rint(x), 16, 235).astype(np.uint8).tobytes() + b"\x80" * (width * height // 2) for x in pictures)
+
+
+def _luma(raw: bytes, width: int, height: int) -> np.ndarray:
+    return np.frombuffer(raw, np.uint8)[:width * height].reshape(height, width).astype(float)
+
+
+def _texture(height: int, width: int, seed: int) -> np.ndarray:
+    """Texture fine à bande limitée : une déformation bilinéaire d'un demi-pixel l'adoucit, une bicubique bien moins."""
+    noise = np.random.default_rng(seed).normal(0, 1, (height, width))
+    kernel = np.array([1.0, 4.0, 6.0, 4.0, 1.0]) / 16
+    for axis in (0, 1):
+        noise = np.apply_along_axis(lambda row: np.convolve(row, kernel, "same"), axis, noise)
+    return noise / noise.std() * 25 + 120
+
+
+def _detail(image: np.ndarray) -> float:
+    return float(np.abs(np.diff(image[64:-64, 64:-64], axis=1)).mean())
+
+
+def _needs(*models: str) -> None:
+    if any(not (Path(RIFE_BIN).resolve().parent / "rife-models" / m / "flownet.param").is_file() for m in models):
+        pytest.skip("modèles requis : " + ", ".join(models))
+
+
+@needs_hybrid
+def test_motion_candidate_is_as_sharp_as_the_network() -> None:
+    """Déplacement de 5 px, donc d'un demi-pixel à mi-chemin : la compensation de mouvement garde le détail avec un
+    modèle à déformation bicubique ; les autres modèles gardent leur rendu."""
+    _needs("rife-v4.15-mvo1", "rife-v4.15-mvo2")
+    wall = _texture(320, 704, 5)
+    data = _gray_clip([wall[:, 5 * n:5 * n + 640] for n in range(4)])
+    kept = {}
+    for model in ("rife-v4.15-mvo1", "rife-v4.15-mvo2"):
+        proc = _run_verbose(data, "--engine", "mc", "--nvof", "off", "--scene-threshold", "0", "--model", model,
+                            "--factor", "2")
+        assert proc.returncode == 0, proc.stderr.decode()
+        kept[model] = min(_detail(_luma(raw, 640, 320)) for raw in parse_y4m(proc.stdout).frames[1:6:2]) / _detail(wall)
+    assert kept["rife-v4.15-mvo2"] > 0.9
+    assert kept["rife-v4.15-mvo2"] > kept["rife-v4.15-mvo1"] + 0.08
+
+
+@needs_selector
+def test_fast_mode_keeps_mullions_at_the_frame_edge() -> None:
+    """Façade à montants fins qui défile jusqu'au bord du cadre : --uhd y rend le motif comme à l'intérieur."""
+    _needs("rife-v4.15-mvo2")
+    height, width, step, frames = 512, 960, 24, 8
+    y, x = np.mgrid[:height + frames * step, :width]
+    wall = np.where((x % 40 < 6) | (y % 56 < 6), 70.0, 170.0) + _texture(*x.shape, 3) * 0.2 - 24
+    data = _gray_clip([wall[n * step:n * step + height] for n in range(frames)])
+    proc = _run_verbose(data, "--engine", "hybrid", "--uhd", "--nvof", "off", "--scene-threshold", "0",
+                        "--model", "rife-v4.15-mvo2", "--factor", "2")
+    assert proc.returncode == 0, proc.stderr.decode()
+    rim = []
+    for n, raw in enumerate(parse_y4m(proc.stdout).frames[1:2 * (frames - 1):2]):
+        offset = n * step + step // 2
+        error = np.abs(_luma(raw, width, height) - wall[offset:offset + height])[:, 96:-96]
+        rim += [error[:32].mean(), error[-32:].mean()]
+        assert error[96:-96].mean() < 1
+    # médiane : une traverse qui vient d'entrer dans le cadre n'existe que dans une source
+    assert np.median(rim) < 1.7, rim
+
+
+def test_fast_mode_of_a_separate_ending_keeps_full_resolution_detail() -> None:
+    """--uhd, fin séparée : le flux vient d'images réduites de moitié, jamais les pixels de l'image créée."""
+    _needs("rife-v4.15-mvo2")
+    wall = _texture(384, 704, 11)
+    data = _gray_clip([wall[:, 4 * n:4 * n + 640] for n in range(4)])
+    proc = _run_verbose(data, "--uhd", "--scene-threshold", "0", "--model", "rife-v4.15-mvo2", "--factor", "2")
+    assert proc.returncode == 0, proc.stderr.decode()
+    for n, raw in enumerate(parse_y4m(proc.stdout).frames[1:6:2]):
+        image, truth = _luma(raw, 640, 384), wall[:, 4 * n + 2:4 * n + 642]
+        assert _detail(image) > 0.95 * _detail(truth)
+        assert np.abs(image - truth)[64:-64, 64:-64].mean() < 2.0
+
+
 @needs_selector
 @pytest.mark.parametrize("mode", [(), ("--uhd",)])
 def test_mvo2_selector_keeps_slats_sharp(mode: tuple[str, ...]) -> None:

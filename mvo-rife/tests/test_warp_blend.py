@@ -137,6 +137,32 @@ def test_flow_and_mask_in_one_tensor_give_the_same_image(tmp_path, device, preci
     assert np.array_equal(run(tmp_path, graph, joined, device, precision), run(tmp_path, BICUBIC, tensors, device, precision))
 
 
+@pytest.mark.parametrize('joined', [False, True])
+def test_half_size_flow_is_the_upsampled_flow(tmp_path, joined):
+    """Réseau exécuté sur des images réduites : flux doublé et masque, agrandis en bilinéaire (centres de pixels)."""
+    w, h = 64, 32
+    tensors = scene('fin', w, h)
+    half = {'flow': tensors['flow'][:, ::2, ::2] / 2, 'mask': tensors['mask'][:, ::2, ::2]}
+
+    def grow(x):
+        for axis, n in ((1, h), (2, w)):
+            at = np.clip((np.arange(n) + .5) / 2 - .5, 0, n // 2 - 1)
+            low = np.minimum(at.astype(int), n // 2 - 1)
+            t = (at - low).reshape([-1 if k == axis else 1 for k in range(3)]).astype('f4')
+            x = np.take(x, low, axis) * (1 - t) + np.take(x, np.minimum(low + 1, n // 2 - 1), axis) * t
+        return x
+
+    full = tensors | {'flow': grow(half['flow']) * 2, 'mask': grow(half['mask'])}
+    graph, given = BICUBIC, tensors | half
+    if joined:
+        given = {k: tensors[k] for k in ('in0', 'in1')} | {'flowmask': np.concatenate([half['flow'], half['mask']])}
+        graph = ('7767517\n4 4\nInput a 0 1 in0\nInput b 0 1 in1\nInput f 0 1 flowmask\n'
+                 'mvo.WarpBlend blend 3 1 in0 in1 flowmask out0 0=1\n')
+    out = run(tmp_path, graph, given, 'vulkan', 'fp32')
+    assert np.abs(out - run(tmp_path, BICUBIC, full, 'vulkan', 'fp32')).max() < 2e-4
+    assert run(tmp_path, graph, given, 'cpu', 'fp32') is None   # jamais de lecture hors du flux
+
+
 @pytest.mark.parametrize('device,precision', [('cpu', 'fp32'), ('vulkan', 'fp32'), ('vulkan', 'fp16')])
 def test_network_input_is_bounded(tmp_path, device, precision):
     tensors = {'in0': scene('hors-plage', 37, 23)['in0']}

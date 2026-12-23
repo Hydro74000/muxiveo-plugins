@@ -36,7 +36,7 @@ partie du code amont est reprise ; le reste est propre à Muxiveo.
   trames figées, recopie octet pour octet des trames d'origine.
 - Plugin TensorRT (1.4.0) : `src/trt_plugin_abi.h` (interface C de référence, copiée dans le dépôt
   muxiveo-plugins), `src/trt_backend.{h,cpp}` (chargement du plugin, tampons Vulkan exportés vers CUDA,
-  repli), `src/cuda_driver.{h,cpp}` (pilote CUDA chargé à l'exécution), `src/shaders/trt_pack.comp`.
+  repli), `src/cuda_driver.{h,cpp}` (pilote CUDA chargé à l'exécution), `src/shaders/net_input.comp`.
 - Moteur hybride (1.3.0) : `src/shaders/mc_*.comp` (pyramide de luminance, recherche
   bilatérale par blocs, propagation, OBMC, décision par région) et `src/nvof.{h,cpp}`
   (flux optique matériel NVIDIA, pilote chargé à l'exécution).

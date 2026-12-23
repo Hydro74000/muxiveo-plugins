@@ -162,6 +162,10 @@ public:
     const ncnn::VulkanDevice* device() const { return vkdev; }
     int padded_width() const { return w_padded; }
     int padded_height() const { return h_padded; }
+    // --uhd avec un modèle à fin séparée (mvo.WarpBlend) : le réseau lit des images réduites de moitié, son flux et son
+    // masque sont appliqués aux images entières. Le réseau des grands mouvements garde le graphe réécrit : sur des
+    // mouvements extrêmes, il se trompe alors moins souvent là où le réseau principal voit juste.
+    bool halved() const { return halved_input; }
     InterpEngine engine() const { return engine_mode; }
 
     // Candidats de flux matériel (NVOF) pour la paire courante : flux aller et retour sur une
@@ -218,10 +222,13 @@ private:
     std::vector<ncnn::VkMat> in_ring;
     bool upload_impl(const uint8_t* frame, int slot, GpuFrame& out, std::string& error, int sharp_slot);
     bool convert_and_download(ncnn::VkCompute& cmd, const ncnn::VkMat& rgb, uint8_t* dst, std::string& error);
-    bool record_timestep(ncnn::VkCompute& cmd, float t, ncnn::VkMat& timestep, std::string& error);
+    bool record_timestep(ncnn::VkCompute& cmd, float t, int w, int h, ncnn::VkMat& timestep, std::string& error);
     bool record_network(ncnn::Net& net, ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const ncnn::VkMat& in1,
                         const ncnn::VkMat& timestep, ncnn::VkMat& out, std::string& error,
-                        uint64_t a_id = 0, uint64_t b_id = 0, int flip = 0);
+                        uint64_t a_id = 0, uint64_t b_id = 0, int flip = 0, ncnn::VkMat* motion = nullptr);
+    void record_input(ncnn::VkCompute& cmd, const ncnn::VkMat& src, const ncnn::VkMat& dst);
+    bool record_ending(const ncnn::Layer* ending, ncnn::VkCompute& cmd, const std::vector<ncnn::VkMat>& in, ncnn::VkMat& out,
+                       std::string& error);
     // Image RIFE au temps t : réseau ncnn enregistré dans cmd, ou plugin TensorRT (cmd soumis et réinitialisé,
     // sortie dans un tampon partagé). Échec du plugin : avertissement puis ncnn pour la suite.
     // large : réseau à flux demi-résolution (grands mouvements).
@@ -287,7 +294,7 @@ private:
     ncnn::Pipeline* pipeline_sel_firm = nullptr;
     ncnn::Pipeline* pipeline_sel_weights = nullptr;
     ncnn::Pipeline* pipeline_sel_blend = nullptr;
-    ncnn::Pipeline* pipeline_trt_pack;
+    ncnn::Pipeline* pipeline_net_input;
     // Une identité nulle impose la copie (sources non identifiées). Les deux réseaux
     // possèdent chacun leurs tampons ; une adresse Vulkan recyclée ne sert jamais de clé.
     struct TrtInputs { uint64_t id[2] = {0, 0}; int flip = -1; };
@@ -426,6 +433,8 @@ private:
     int net_firm_radius = 2;             // rayon du vote (blocs)
     // R1 à flux demi-résolution (--uhd), voir half_flow_wrong (sel_weights.comp)
     bool half_flow = false;
+    bool halved_input = false;           // voir halved()
+    bool fine_warp = false;              // modèle à déformation bicubique : candidats MC et NV déplacés de même
     float half_flow_apart = 12.f;        // écart efficace |MC - R1| (codes)
     float half_flow_q = 10.f;            // erreur bilatérale de MC (codes)
     float half_flow_perio = -0.25f;      // périodicité de la source (log)

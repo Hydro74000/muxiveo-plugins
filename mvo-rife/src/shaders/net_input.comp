@@ -1,0 +1,41 @@
+// Muxiveo — image d'entrée d'un réseau : copie d'une image RGB planaire (pas de plan `src_cstep`) vers un tampon partagé
+// avec CUDA (pas `dst_cstep`), ou réduction de moitié (flux demi-résolution des modèles à fin séparée).
+
+#version 450
+
+#if NCNN_fp16_storage
+#extension GL_EXT_shader_16bit_storage: require
+#endif
+
+layout (binding = 0) readonly buffer src_blob { sfp src_data[]; };
+layout (binding = 1) writeonly buffer dst_blob { sfp dst_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int w;
+    int h;
+    int src_cstep;
+    int dst_cstep;
+    int src_w;    // largeur de ligne de la source
+    int reduce;   // 1 : image réduite de moitié (moyenne 2 × 2, bornée à [0, 1] comme à l'entrée du réseau)
+} p;
+
+void main()
+{
+    int gx = int(gl_GlobalInvocationID.x);
+    int gy = int(gl_GlobalInvocationID.y);
+    int gz = int(gl_GlobalInvocationID.z);
+    if (gx >= p.w || gy >= p.h || gz >= 3)
+        return;
+    int i = gy * p.w + gx;
+    int base = gz * p.src_cstep;
+    if (p.reduce == 0)
+    {
+        dst_data[gz * p.dst_cstep + i] = src_data[base + i];
+        return;
+    }
+    float sum = 0.f;
+    for (int k = 0; k < 4; k++)
+        sum += clamp(float(src_data[base + (2 * gy + (k >> 1)) * p.src_w + 2 * gx + (k & 1)]), 0.f, 1.f);
+    dst_data[gz * p.dst_cstep + i] = sfp(0.25f * sum);
+}

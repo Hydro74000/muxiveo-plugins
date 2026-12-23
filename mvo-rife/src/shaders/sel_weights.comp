@@ -80,6 +80,8 @@ layout (push_constant) uniform parameter
     float half_pat;       // ...sans mélange, seuil unique, sur un motif répétitif
 } p;
 
+const int EDGE_DEPTH = 4;      // bord du cadre : distance au bloc intérieur qui le juge (blocs)...
+const float EDGE_GAP = 2.f;    // ...et écart de mouvement admis avec lui (px)
 const float NET_TEX = 10.f / 1023.f;   // réseau : texture minimale d'un motif répétitif (zones unies : 2 à 5 codes)
 
 float stat(int bx, int by, int k)
@@ -200,20 +202,31 @@ float candidates_apart(int bx, int by)
     return apart * 1023.f;
 }
 
-// Règle fixe des modèles sans réseau (mc_blend.comp), par bloc : part de R1. MC, sauf là où il explique mal l'image ou
-// lit à moins de 32 px d'un bord.
+vec2 vector_at(int bx, int by)
+{
+    ivec2 at = clamp((ivec2(bx, by) * p.block + p.block / 2) / 16, ivec2(0), ivec2(p.mc_bw - 1, p.mc_bh - 1));
+    return field[at.y * p.mc_bw + at.x];
+}
+
+// Règle fixe des modèles sans réseau (mc_blend.comp), par bloc : part de R1. MC, sauf là où il explique mal l'image.
+// Bloc qui lit à moins de 32 px d'un bord : R1 (contenu qui entre), sauf motif répétitif dont il partage le mouvement
+// avec le bloc intérieur le plus proche, qui le juge (façade qui défile : MC y prolonge la seule source disponible).
 float fixed_rule(int bx, int by)
 {
-    vec2 lo = vec2(float(bx * p.block), float(by * p.block));
-    vec2 hi = vec2(float(p.w), float(p.h)) - lo - float(p.block);
-    ivec2 at = clamp((ivec2(bx, by) * p.block + p.block / 2) / 16, ivec2(0), ivec2(p.mc_bw - 1, p.mc_bh - 1));
-    vec2 v = abs(field[at.y * p.mc_bw + at.x]);
-    if (any(lessThan(min(lo, hi), 0.5f * v + 24.f)))
+    vec2 v = vector_at(bx, by);
+    vec2 reach = (0.5f * abs(v) + 24.f) / float(p.block);
+    ivec2 lo = ivec2(ceil(reach));
+    ivec2 hi = ivec2(floor(vec2(float(p.w), float(p.h)) / float(p.block) - 1.f - reach));
+    if (any(greaterThan(lo, hi)))
+        return 1.f;
+    ivec2 at = clamp(ivec2(bx, by), lo, hi);
+    if (at != ivec2(bx, by) && (max(abs(at.x - bx), abs(at.y - by)) > EDGE_DEPTH || distance(v, vector_at(at.x, at.y)) > EDGE_GAP
+                                 || !periodic(at.x, at.y)))
         return 1.f;
     // motif répétitif : deux rendus décalés d'une fraction de période s'effacent en se mélangeant, un seul est gardé
-    if (periodic(bx, by))
-        return stat(bx, by, 9) < p.half_pat ? 0.f : 1.f;
-    return smoothstep(p.half_fit, p.half_unfit, stat(bx, by, 9));
+    if (periodic(at.x, at.y))
+        return stat(at.x, at.y, 9) < p.half_pat ? 0.f : 1.f;
+    return smoothstep(p.half_fit, p.half_unfit, stat(at.x, at.y, 9));
 }
 
 void main()
