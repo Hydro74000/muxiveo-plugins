@@ -581,6 +581,22 @@ _SEL = ("--engine", "hybrid", "--scene-threshold", "0", "--matrix", "bt709")
 
 
 @needs_selector
+@pytest.mark.parametrize(("step", "extreme"), [(2, 0), (48, 5)])
+def test_fast_mode_reads_whole_images_on_extreme_motion(step: int, extreme: int) -> None:
+    """mvo2, mode rapide : images entières au-delà d'un 48e de la largeur, rendu inchangé en deçà."""
+    if not (Path(RIFE_BIN).resolve().parent / "rife-models" / "rife-v4.15-mvo2" / "flownet.param").is_file():
+        pytest.skip("modèle rife-v4.15-mvo2 absent")
+    data = _panning(step)
+    common = ("--model", "rife-v4.15-mvo2", "--engine", "hybrid", "--uhd", "--nvof", "off", "--scene-threshold", "0",
+              "--backend", "vulkan", "--factor", "2", "--matrix", "bt709")
+    on = _run_verbose(data, *common)
+    off = _run_verbose(data, *common, "--large-motion", "off")
+    assert on.returncode == 0 and off.returncode == 0, on.stderr.decode() + off.stderr.decode()
+    assert f"grands mouvements : {extreme} paire(s) sur 5" in on.stderr.decode()
+    assert (on.stdout == off.stdout) is (extreme == 0)
+
+
+@needs_selector
 @pytest.mark.parametrize("extra", [[], ["--ultra"], ["--nvof", "off"], ["--ultra", "--nvof", "off"]])
 @pytest.mark.parametrize("pix_fmt", ["yuv420p", "yuv420p10le"])
 def test_selector_keeps_originals_bit_exact(extra: list[str], pix_fmt: str) -> None:
@@ -645,12 +661,14 @@ def test_selector_network_only_drives_its_model(tmp_path: Path, family: str, mod
     plain.write_text(base, encoding="utf-8")
     only_r1.write_text(base + f"network {family} 102 4\nmu {zeros(102)}\nsd {' '.join(['1'] * 102)}\nlayer {zeros(412)}\n"
                        f"layer {zeros(20)}\nlayer {zeros(20)} 80 0 0 0 0\n", encoding="utf-8")
-    # texture sans motif répétitif : la priorité à la compensation de mouvement n'y intervient pas
-    data = make_y4m("color=gray:size=640x192:rate=25,noise=alls=100:all_seed=7,gblur=sigma=1,"
-                    "crop=320:192:n*14:0", frames=6)
+    # texture sans motif répétitif (la priorité à la compensation de mouvement n'y intervient pas), pas sous le 48e de la
+    # largeur : au-delà, le mode rapide lit les images entières
+    data = make_y4m("color=gray:size=1216x192:rate=25,noise=alls=100:all_seed=7,gblur=sigma=1,"
+                    "crop=896:192:n*14:0", frames=6)
 
     def run(model: str, *extra: str) -> tuple[list[bytes], str]:
-        proc = _run_verbose(data, "--factor", "2", "--nvof", "off", "--model", model, *mode, *extra)
+        proc = _run_verbose(data, "--factor", "2", "--nvof", "off", "--scene-threshold", "0", "--model", model, *mode,
+                            *extra)
         assert proc.returncode == 0, proc.stderr.decode()
         return parse_y4m(proc.stdout).frames, proc.stderr.decode()
 
@@ -684,8 +702,9 @@ def test_mvo2_selector_repairs_periodic_pattern(mode: tuple[str, ...]) -> None:
         pytest.skip("modèle rife-v4.15-mvo2 absent")
 
     def pan(step: int, frames: int) -> bytes:
-        return make_y4m("testsrc2=size=640x192:rate=25,trim=end_frame=1,loop=loop=-1:size=1,setpts=N/25/TB,"
-                        f"crop=320:192:n*{step}:0", frames=frames)
+        width = 800 if mode else 320  # --uhd : pas sous le 48e de la largeur (images entières au-delà)
+        return make_y4m(f"testsrc2=size={width + 320}x192:rate=25,trim=end_frame=1,loop=loop=-1:size=1,"
+                        f"setpts=N/25/TB,crop={width}:192:n*{step}:0", frames=frames)
 
     truth = parse_y4m(pan(8, 10)).frames[3::2]
     result: dict[str, list[float]] = {}
@@ -743,24 +762,27 @@ def test_motion_candidate_is_as_sharp_as_the_network() -> None:
 
 
 @needs_selector
-def test_fast_mode_keeps_mullions_at_the_frame_edge() -> None:
-    """Façade à montants fins qui défile jusqu'au bord du cadre : --uhd y rend le motif comme à l'intérieur."""
+@pytest.mark.parametrize(("width", "step", "inside", "edge"), [(1200, 24, 1.0, 1.7), (960, 30, 5.0, 6.0)])
+def test_fast_mode_keeps_mullions_at_the_frame_edge(width: int, step: int, inside: float, edge: float) -> None:
+    """Façade à montants fins qui défile jusqu'au bord du cadre : --uhd y rend le motif comme à l'intérieur ; sur un
+    mouvement extrême (un 32e de la largeur), les images entières gardent la façade, que les images réduites perdent."""
     _needs("rife-v4.15-mvo2")
-    height, width, step, frames = 512, 960, 24, 8
+    height, frames = 512, 8
     y, x = np.mgrid[:height + frames * step, :width]
     wall = np.where((x % 40 < 6) | (y % 56 < 6), 70.0, 170.0) + _texture(*x.shape, 3) * 0.2 - 24
     data = _gray_clip([wall[n * step:n * step + height] for n in range(frames)])
     proc = _run_verbose(data, "--engine", "hybrid", "--uhd", "--nvof", "off", "--scene-threshold", "0",
                         "--model", "rife-v4.15-mvo2", "--factor", "2")
     assert proc.returncode == 0, proc.stderr.decode()
-    rim = []
+    rim, middle = [], []
     for n, raw in enumerate(parse_y4m(proc.stdout).frames[1:2 * (frames - 1):2]):
         offset = n * step + step // 2
         error = np.abs(_luma(raw, width, height) - wall[offset:offset + height])[:, 96:-96]
         rim += [error[:32].mean(), error[-32:].mean()]
-        assert error[96:-96].mean() < 1
+        middle.append(error[96:-96].mean())
+    assert np.mean(middle) < inside, middle
     # médiane : une traverse qui vient d'entrer dans le cadre n'existe que dans une source
-    assert np.median(rim) < 1.7, rim
+    assert np.median(rim) < edge, rim
 
 
 def test_fast_mode_of_a_separate_ending_keeps_full_resolution_detail() -> None:

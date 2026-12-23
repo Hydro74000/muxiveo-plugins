@@ -1405,15 +1405,18 @@ static int run(const Options& o, const fs::path& exe_dir)
         if (sharpening && async_out)
             engine.set_sharpen(&sharpen_stage);
         async_in = !o.roundtrip && engine.enable_input_ring(IN_SLOTS, ring_error);
-        if (large_motion)
+        if (large_motion || (engine.halved() && o.engine == "hybrid" && o.large_motion == "auto"))
         {
             std::string lm_error;
             engine.set_large_motion_threshold((float)o.large_motion_px);
             char seuil[64];
             snprintf(seuil, sizeof seuil, "RIFE flux demi-résolution au-delà de %g px", o.large_motion_px);
-            large_motion_status = engine.load_large_motion_model(model_dir, lm_error)
-                                      ? std::string(seuil)
-                                      : "indisponible (" + lm_error + ")";
+            const bool loaded = engine.load_large_motion_model(model_dir, lm_error);
+            if (o.uhd)
+                large_motion_status += loaded ? ", images entières sur les mouvements extrêmes"
+                                              : ", mouvements extrêmes : indisponible (" + lm_error + ")";
+            else
+                large_motion_status = loaded ? std::string(seuil) : "indisponible (" + lm_error + ")";
         }
     }
 
@@ -1433,34 +1436,32 @@ static int run(const Options& o, const fs::path& exe_dir)
                  && trt.open(model_name + (o.uhd && !engine.halved() ? "-uhd" : ""), engine.padded_width() / part,
                              engine.padded_height() / part,
                              o.trt_cache.empty() ? default_trt_cache() : path_from_utf8(o.trt_cache), reason))
-            engine.set_trt(&trt);
+            engine.set_trt(RifePass::Main, &trt);
         backend_status = engine.uses_trt() ? trt.description() : "Vulkan (TensorRT indisponible : " + reason + ")";
     }
-    // réseau des grands mouvements : même modèle sur images réduites, ou modèle « -uhd » du plugin ; sinon ncnn Vulkan
-    TrtBackend trt_large;
-    const int large_part = engine.large_motion_halved() ? 2 : 1;
+    // passes des grands mouvements : modèle « -uhd » du plugin sur les images entières, et modèle principal sur images
+    // réduites ; ncnn Vulkan pour celle qui n'est pas disponible
+    TrtBackend trt_wide, trt_reduced;
     if (engine.uses_trt() && engine.large_motion())
     {
         std::string reason;
-        if (!is_shipped_model(manifest, model_name, engine.fingerprint(true), reason))
+        const bool shipped = is_shipped_model(manifest, model_name, engine.fingerprint(true), reason);
+        if (!shipped && o.backend == "tensorrt")
         {
-            if (o.backend == "tensorrt")
-            {
-                fprintf(stderr, "error: inférence TensorRT indisponible (grands mouvements) : %s\n", reason.c_str());
-                return EXIT_GPU;
-            }
-            large_motion_status += " (Vulkan : " + reason + ")";
+            fprintf(stderr, "error: inférence TensorRT indisponible (grands mouvements) : %s\n", reason.c_str());
+            return EXIT_GPU;
         }
-        else if (trt_large.load(path_from_utf8(o.trt_plugin), engine.device(), o.quiet, reason)
-                && trt_large.open(model_name + (engine.large_motion_halved() ? "" : "-uhd"), engine.padded_width() / large_part,
-                                  engine.padded_height() / large_part,
-                                  o.trt_cache.empty() ? default_trt_cache() : path_from_utf8(o.trt_cache), reason))
-        {
-            engine.set_trt_large(&trt_large);
-            large_motion_status += " (TensorRT)";
-        }
-        else
-            large_motion_status += " (Vulkan : " + reason + ")";
+        const auto open = [&](TrtBackend& backend, RifePass pass, const std::string& name, int part) {
+            if (!shipped || !backend.load(path_from_utf8(o.trt_plugin), engine.device(), o.quiet, reason)
+                    || !backend.open(name, engine.padded_width() / part, engine.padded_height() / part,
+                                     o.trt_cache.empty() ? default_trt_cache() : path_from_utf8(o.trt_cache), reason))
+                return false;
+            engine.set_trt(pass, &backend);
+            return true;
+        };
+        const bool ready = open(trt_wide, RifePass::Wide, model_name + "-uhd", 1)
+                           && (!engine.has_reduced() || open(trt_reduced, RifePass::Reduced, model_name, 2));
+        large_motion_status += ready ? " (TensorRT)" : " (Vulkan : " + reason + ")";
     }
     if (needs_gpu && !o.roundtrip && o.backend == "tensorrt" && !engine.uses_trt())
     {
@@ -2231,12 +2232,13 @@ static int run(const Options& o, const fs::path& exe_dir)
                 (long long)engine.large_motion_pairs_total());
     // Chemin réellement suivi par chaque réseau : une bascule en cours de route n'est pas visible au démarrage.
     if (!o.quiet && want_trt)
-        for (const bool large : {false, true})
+        for (const RifePass pass : {RifePass::Main, RifePass::Wide, RifePass::Reduced})
         {
-            const RifeEngine::NetworkTrace& trace = engine.network_trace(large);
+            const RifeEngine::NetworkTrace& trace = engine.network_trace(pass);
             if (!trace.trt && !trace.vulkan)
                 continue;
-            fprintf(stderr, "info: réseau %s : %lld inférence(s) TensorRT, %lld Vulkan", large ? "des grands mouvements" : "principal",
+            fprintf(stderr, "info: réseau %s : %lld inférence(s) TensorRT, %lld Vulkan",
+                    pass == RifePass::Main ? "principal" : pass == RifePass::Wide ? "des grands mouvements" : "sur images réduites",
                     (long long)trace.trt, (long long)trace.vulkan);
             if (trace.trt)
                 fprintf(stderr, " | première %.1f ms", trace.first_ms);

@@ -66,6 +66,15 @@ enum class InterpEngine
     Hybrid
 };
 
+// Passe du réseau RIFE. Main : réseau principal (images réduites en --uhd si le modèle a une fin séparée) ; Wide : graphe
+// réécrit, flux à demi-résolution calculé sur les images entières ; Reduced : réseau principal sur images réduites.
+enum class RifePass
+{
+    Main,
+    Wide,
+    Reduced
+};
+
 // Trame déjà convertie en RGB paddé et résidente sur le GPU.
 struct GpuFrame
 {
@@ -114,9 +123,7 @@ public:
     int64_t feature_cache_cross_hits() const { return head_cross_hits; }
     void set_engine(InterpEngine e) { engine_mode = e; }
     // Inférence RIFE par le plugin TensorRT (nul = ncnn Vulkan). Le backend doit survivre aux interpolations.
-    void set_trt(TrtBackend* backend) { trt = backend; trt_inputs[0] = {}; }
-    // Plugin TensorRT du réseau à flux demi-résolution (nul = ncnn Vulkan pour ce réseau).
-    void set_trt_large(TrtBackend* backend) { trt_lm = backend; trt_inputs[1] = {}; }
+    void set_trt(RifePass pass, TrtBackend* backend) { trt[(int)pass] = backend; trt_inputs[(int)pass] = {}; }
     // Seuil bas des grands mouvements (px entre les sources) ; remplacement complet à 3x.
     void set_large_motion_threshold(float px) { lm_lo = px; }
     // Moteur hybride : sélecteur appris (choix par bloc entre les candidats RIFE, RIFE demi-résolution, MC,
@@ -151,21 +158,22 @@ public:
     bool large_motion() const { return lm_loaded; }
     // Chemin réellement suivi par un réseau : inférences TensorRT, puis Vulkan ; rang de la bascule (−1 : aucune).
     struct NetworkTrace { int64_t trt = 0, vulkan = 0, switched_at = -1; double first_ms = 0.0; };
-    const NetworkTrace& network_trace(bool large) const { return traces[large ? 1 : 0]; }
+    const NetworkTrace& network_trace(RifePass pass) const { return traces[(int)pass]; }
     // Empreintes des fichiers de modèle relevées au chargement de chaque réseau (avant load_model).
     void set_fingerprints(bool on) { fingerprints_on = on; }
     const ModelFingerprint& fingerprint(bool large) const { return fingerprints[large ? 1 : 0]; }
     // Paires (trames source consécutives) traitées / avec grands mouvements.
     int64_t large_motion_pairs_total() const { return lm_pairs_total; }
     int64_t large_motion_pairs_active() const { return lm_pairs_active; }
-    bool uses_trt() const { return trt != nullptr; }
+    bool uses_trt() const { return trt[0] != nullptr; }
     const ncnn::VulkanDevice* device() const { return vkdev; }
     int padded_width() const { return w_padded; }
     int padded_height() const { return h_padded; }
     // Flux à demi-résolution (--uhd, grands mouvements) avec un modèle à fin séparée (mvo.WarpBlend) : le réseau lit des
     // images réduites de moitié, son flux et son masque sont appliqués aux images entières.
     bool halved() const { return halved_input; }
-    bool large_motion_halved() const { return lm_halved; }
+    // Passe réduite disponible (RifePass::Reduced) : modèle à fin séparée, réseau principal sur images entières.
+    bool has_reduced() const { return fine_warp && !halved_input; }
     InterpEngine engine() const { return engine_mode; }
 
     // Candidats de flux matériel (NVOF) pour la paire courante : flux aller et retour sur une
@@ -225,15 +233,14 @@ private:
     bool record_timestep(ncnn::VkCompute& cmd, float t, int w, int h, ncnn::VkMat& timestep, std::string& error);
     bool record_network(ncnn::Net& net, ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const ncnn::VkMat& in1,
                         const ncnn::VkMat& timestep, ncnn::VkMat& out, std::string& error,
-                        uint64_t a_id = 0, uint64_t b_id = 0, int flip = 0, ncnn::VkMat* motion = nullptr);
+                        uint64_t a_id, uint64_t b_id, int flip, int role, ncnn::VkMat* motion = nullptr);
     void record_input(ncnn::VkCompute& cmd, const ncnn::VkMat& src, const ncnn::VkMat& dst);
     bool record_ending(const ncnn::Layer* ending, ncnn::VkCompute& cmd, const std::vector<ncnn::VkMat>& in, ncnn::VkMat& out,
                        std::string& error);
     // Image RIFE au temps t : réseau ncnn enregistré dans cmd, ou plugin TensorRT (cmd soumis et réinitialisé,
     // sortie dans un tampon partagé). Échec du plugin : avertissement puis ncnn pour la suite.
-    // large : réseau à flux demi-résolution (grands mouvements).
     bool infer_rife(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const ncnn::VkMat& in1, float t, ncnn::VkMat& out,
-                    std::string& error, bool large = false, uint64_t a_id = 0, uint64_t b_id = 0, int flip = 0);
+                    std::string& error, RifePass pass = RifePass::Main, uint64_t a_id = 0, uint64_t b_id = 0, int flip = 0);
     bool record_flip(ncnn::VkCompute& cmd, const ncnn::VkMat& src, int flip, ncnn::VkMat& dst, std::string& error);
     bool interpolate_tta(const GpuFrame& a, const GpuFrame& b, float t, uint8_t* dst, std::string& error);
     bool rife_tta_rgb(const GpuFrame& a, const GpuFrame& b, float t, ncnn::VkMat& merged, std::string& error);
@@ -298,8 +305,8 @@ private:
     // Une identité nulle impose la copie (sources non identifiées). Les deux réseaux
     // possèdent chacun leurs tampons ; une adresse Vulkan recyclée ne sert jamais de clé.
     struct TrtInputs { uint64_t id[2] = {0, 0}; int flip = -1; };
-    TrtInputs trt_inputs[2];
-    NetworkTrace traces[2];
+    TrtInputs trt_inputs[3];
+    NetworkTrace traces[3];
     bool fingerprints_on = false;
     ModelFingerprint fingerprints[2];
     struct HeadCache
@@ -326,13 +333,12 @@ private:
                     if (e.id != a && e.id != b) e.release();
         }
     };
-    HeadCache head_cache[2]; // réseau normal et réseau à flux demi-résolution
+    HeadCache head_cache[3]; // par passe (RifePass)
     bool feature_cache_on = false;
     uint64_t head_reserve = 1ull << 30;
     int64_t head_hits = 0;
     int64_t head_cross_hits = 0;
-    TrtBackend* trt = nullptr;
-    TrtBackend* trt_lm = nullptr;
+    TrtBackend* trt[3] = {nullptr, nullptr, nullptr};   // par passe (RifePass)
     bool lm_loaded = false;
     float lm_lo = 16.f;
     float lm_floor = 0.f;   // poids minimal de la paire (mouvement d'ensemble)
@@ -434,12 +440,12 @@ private:
     // R1 à flux demi-résolution (--uhd), voir half_flow_wrong (sel_weights.comp)
     bool half_flow = false;
     bool halved_input = false;           // voir halved()
-    bool lm_halved = false;              // voir large_motion_halved()
     bool fine_warp = false;              // modèle à déformation bicubique : candidats MC et NV déplacés de même
     float half_flow_apart = 12.f;        // écart efficace |MC - R1| (codes)
     float half_flow_q = 10.f;            // erreur bilatérale de MC (codes)
     float half_flow_perio = -0.25f;      // périodicité de la source (log)
     float half_flow_nv = 0.6f;           // |NV - MC| rapporté à |MC - R1|
+    float wide_apart = 40.f;             // mouvement extrême : candidats MC et NV écartés (codes), voir sel_weights.comp
     ncnn::VkMat sel_models;          // paramètres des modèles (128 flottants chacun)
     std::vector<float> dense_f, dense_b;
     int dense_gw = 0;
@@ -458,6 +464,7 @@ private:
     int64_t sel_frames_nv = 0;
     // décision « grands mouvements » prise une fois par paire (champ de vecteurs relu)
     bool lm_active = false;
+    bool lm_extreme = false;   // mouvement extrême sur la dernière paire analysée
     uint64_t lm_a = 0;
     uint64_t lm_b = 0;
     int64_t lm_pairs_total = 0;

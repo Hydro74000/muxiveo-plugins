@@ -73,6 +73,8 @@ layout (push_constant) uniform parameter
     float half_q;         // ...MC bien expliqué : erreur bilatérale sous ce seuil (codes)...
     float half_perio;     // ...et motif répétitif (périodicité sous ce seuil, log, < 0)...
     float half_nv;        // ...ou NV d'accord avec MC : écart efficace sous cette part de celui de MC à R1
+    float wide;           // --uhd, mouvement extrême (R1 calculé sur les images entières ; 0 : non) : MC écartée au-delà de
+                          // cette erreur bilatérale, NV au-delà de cet écart efficace à R1 et à MC (codes)
 } p;
 
 const float NET_TEX = 10.f / 1023.f;   // réseau : texture minimale d'un motif répétitif (zones unies : 2 à 5 codes)
@@ -335,15 +337,27 @@ void main()
         drop_rb = (p.cands & 8) != 0 && db > p.net_abs && db > p.rb_ratio * dm && dm < p.rb_mc_max;
         drop_r05 = drop_r05 || ((p.cands & 18) == 18 && !drop_nv && d5 > p.net_abs && d5 > p.r05_net_ratio * max(dm, dn)
                                 && dm < p.r05_net_mc_max && dn < p.r05_net_nv_max);
+    }
+    // mouvement extrême : le choix appris mêle encore à R1 une compensation qui n'explique plus rien, ou un flux isolé
+    bool drop_mc = false;
+    if (p.wide > 0.f && p.net_on != 0)
+    {
+        int c = (by * p.nbx + bx) * 45;
+        drop_mc = stat(bx, by, 9) > p.wide;
+        drop_nv = drop_nv || ((p.cands & 16) != 0 && min(pairs[c + 3], pairs[c + 8]) * 1023.f > p.wide);
+    }
+    if (share > 0.f || (p.wide > 0.f && (drop_mc || drop_nv)))
+    {
         mx = -3.4e38f;
         for (int c = 0; c < k; c++)
-            if (!((drop_nv && slot[c] == 4) || (drop_r05 && slot[c] == 1) || (drop_rb && slot[c] == 3)))
+            if (!((drop_nv && slot[c] == 4) || (drop_r05 && slot[c] == 1) || (drop_rb && slot[c] == 3) || (drop_mc && slot[c] == 2)))
                 mx = max(mx, logit[c]);
     }
     float sum = 0.f;
     for (int c = 0; c < k; c++)
     {
-        logit[c] = ((drop_nv && slot[c] == 4) || (drop_r05 && slot[c] == 1) || (drop_rb && slot[c] == 3)) ? 0.f : exp(logit[c] - mx);
+        logit[c] = ((drop_nv && slot[c] == 4) || (drop_r05 && slot[c] == 1) || (drop_rb && slot[c] == 3) || (drop_mc && slot[c] == 2))
+                       ? 0.f : exp(logit[c] - mx);
         sum += logit[c];
     }
     int o = (by * p.nbx + bx) * 6;

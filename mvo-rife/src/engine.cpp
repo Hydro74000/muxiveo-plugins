@@ -94,6 +94,10 @@ static const int LARGE_MOTION_RADIUS = 4;      // dilatation du champ, en blocs 
 static const float LARGE_MOTION_TRIGGER = 1.5f;  // amplitude (x seuil) des blocs qui déclenchent la passe
 static const float LARGE_MOTION_GLOBAL_LO = 1.5f;
 static const float LARGE_MOTION_GLOBAL_HI = 2.5f;
+// Mouvement extrême (part des blocs, amplitude rapportée à la largeur) : le réseau sur images réduites s'y perd plus
+// souvent ; passe étendue (images entières) à sa place.
+static const float EXTREME_MOTION_WIDTH = 1.f / 48.f;
+static const float EXTREME_MOTION_SHARE = 0.05f;
 
 DEFINE_LAYER_CREATOR(Warp)
 
@@ -163,6 +167,7 @@ RifeEngine::~RifeEngine()
     sel_source_pairs.release();
     head_cache[0].release();
     head_cache[1].release();
+    head_cache[2].release();
 
     flownet.clear();
     flownet_lm.clear();
@@ -431,13 +436,16 @@ bool RifeEngine::load_model(const std::filesystem::path& dir, int _padding, bool
     fine_warp = final_blend(flownet) != nullptr;
     identify_head_blobs(flownet, 0);
     head_cache[0].shared = shared && head_cache[0].blob[0] >= 0 && head_cache[0].blob[1] >= 0;
+    // même graphe sur images réduites : têtes d'une autre taille, gardées à part
+    std::copy(head_cache[0].blob, head_cache[0].blob + 2, head_cache[2].blob);
+    head_cache[2].shared = head_cache[0].shared;
     return true;
 }
 
 bool RifeEngine::load_large_motion_model(const std::filesystem::path& dir, std::string& error)
 {
     bool shared = false;
-    lm_loaded = load_flownet(flownet_lm, opt, vkdev, dir, true, feature_cache_on, shared, &lm_halved,
+    lm_loaded = load_flownet(flownet_lm, opt, vkdev, dir, true, feature_cache_on, shared, nullptr,
                              fingerprints_on ? &fingerprints[1] : nullptr, error);
     if (!lm_loaded)
         flownet_lm.clear();
@@ -528,9 +536,11 @@ bool RifeEngine::configure(const FrameFormat& _fmt, const ColorParams& _color, s
     color = _color;
     head_cache[0].release();
     head_cache[1].release();
-    head_cache[0].warmed = head_cache[1].warmed = false;
+    head_cache[2].release();
+    head_cache[0].warmed = head_cache[1].warmed = head_cache[2].warmed = false;
     trt_inputs[0] = {};
     trt_inputs[1] = {};
+    trt_inputs[2] = {};
     dense_inc_cache.release();
     dense_maps_cache.release();
     sel_source_stats.release();
@@ -1369,7 +1379,7 @@ bool RifeEngine::record_timestep(ncnn::VkCompute& cmd, float t, int w, int h, nc
 
 bool RifeEngine::record_network(ncnn::Net& net, ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const ncnn::VkMat& in1,
                                 const ncnn::VkMat& timestep, ncnn::VkMat& out, std::string& error,
-                                uint64_t a_id, uint64_t b_id, int flip, ncnn::VkMat* motion)
+                                uint64_t a_id, uint64_t b_id, int flip, int role, ncnn::VkMat* motion)
 {
     ncnn::Extractor ex = net.create_extractor();
     ex.set_blob_vkallocator(blob_vkallocator);
@@ -1379,7 +1389,7 @@ bool RifeEngine::record_network(ncnn::Net& net, ncnn::VkCompute& cmd, const ncnn
     ex.input("in0", in0);
     ex.input("in1", in1);
     ex.input("in2", timestep);
-    HeadCache& cached = head_cache[&net == &flownet_lm ? 1 : 0];
+    HeadCache& cached = head_cache[role];
     const uint64_t ids[2] = {a_id, b_id};
     HeadCache::Entry* selected[2] = {nullptr, nullptr};
     int missing = 0;
@@ -1460,16 +1470,18 @@ bool RifeEngine::record_network(ncnn::Net& net, ncnn::VkCompute& cmd, const ncnn
 }
 
 bool RifeEngine::infer_rife(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const ncnn::VkMat& in1, float t,
-                            ncnn::VkMat& out, std::string& error, bool large, uint64_t a_id, uint64_t b_id, int flip)
+                            ncnn::VkMat& out, std::string& error, RifePass pass, uint64_t a_id, uint64_t b_id, int flip)
 {
-    TrtBackend*& backend = large ? trt_lm : trt;
-    NetworkTrace& trace = traces[large ? 1 : 0];
+    const int role = (int)pass;
+    ncnn::Net& net = pass == RifePass::Wide ? flownet_lm : flownet;
+    TrtBackend*& backend = trt[role];
+    NetworkTrace& trace = traces[role];
     if (backend)
     {
         const auto started = std::chrono::steady_clock::now();
         // Les entrées d'une même paire ne changent pas avec t. Une variante transformée
         // sans identité explicite invalide le cache avant toute réutilisation ultérieure.
-        TrtInputs& cached = trt_inputs[large ? 1 : 0];
+        TrtInputs& cached = trt_inputs[role];
         const uint64_t ids[2] = {a_id, b_id};
         // Ultra et TTA temporel : les mêmes deux tampons peuvent être reliés dans
         // l'ordre inverse au plugin, sans recopier les sources ni changer son ABI.
@@ -1502,7 +1514,7 @@ bool RifeEngine::infer_rife(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const 
         cached.flip = flip;
         std::string trt_error;
         // identités des images (caractéristiques réutilisées par le plugin) ; variantes en miroir : contenu transformé
-        const ncnn::Layer* ending = backend->flow_output() ? final_blend(large ? flownet_lm : flownet) : nullptr;
+        const ncnn::Layer* ending = backend->flow_output() ? final_blend(net) : nullptr;
         if (backend->flow_output() && !ending)
             trt_error = "fin de réseau absente du modèle";
         else if (backend->infer(t, trt_error, reverse, flip == 0 ? a_id : 0, flip == 0 ? b_id : 0))
@@ -1524,11 +1536,10 @@ bool RifeEngine::infer_rife(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const 
         trace.switched_at = trace.trt;
     }
     trace.vulkan++;
-    ncnn::Net& net = large ? flownet_lm : flownet;
     ncnn::VkMat timestep;
-    if (large ? !lm_halved : !halved_input)
+    if (pass == RifePass::Wide || (pass == RifePass::Main && !halved_input))
         return record_timestep(cmd, t, w_padded, h_padded, timestep, error)
-               && record_network(net, cmd, in0, in1, timestep, out, error, a_id, b_id, flip);
+               && record_network(net, cmd, in0, in1, timestep, out, error, a_id, b_id, flip, role);
     ncnn::VkMat small[2], motion[2];
     for (int i = 0; i < 2; i++)
     {
@@ -1541,7 +1552,7 @@ bool RifeEngine::infer_rife(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const 
         record_input(cmd, i == 0 ? in0 : in1, small[i]);
     }
     return record_timestep(cmd, t, w_padded / 2, h_padded / 2, timestep, error)
-           && record_network(net, cmd, small[0], small[1], timestep, out, error, a_id, b_id, flip, motion)
+           && record_network(net, cmd, small[0], small[1], timestep, out, error, a_id, b_id, flip, role, motion)
            && record_ending(final_blend(net), cmd, {in0, in1, motion[0], motion[1]}, out, error);
 }
 
@@ -1605,7 +1616,7 @@ bool RifeEngine::interpolate(const GpuFrame& a, const GpuFrame& b, float t, uint
         ncnn::VkCompute cmd(vkdev);
         if (engine_mode == InterpEngine::Hybrid && tta <= 1)
         {
-            if (!infer_rife(cmd, a.rgb, b.rgb, t, rife_rgb, error, false, a.id, b.id))
+            if (!infer_rife(cmd, a.rgb, b.rgb, t, rife_rgb, error, RifePass::Main, a.id, b.id))
                 return false;
         }
         if (before_mc)
@@ -1631,7 +1642,7 @@ bool RifeEngine::interpolate(const GpuFrame& a, const GpuFrame& b, float t, uint
 
     ncnn::VkCompute cmd(vkdev);
     ncnn::VkMat out_rgb;
-    if (!infer_rife(cmd, a.rgb, b.rgb, t, out_rgb, error, false, a.id, b.id))
+    if (!infer_rife(cmd, a.rgb, b.rgb, t, out_rgb, error, RifePass::Main, a.id, b.id))
         return false;
     return convert_and_download(cmd, out_rgb, dst, error);
 }
@@ -1666,6 +1677,9 @@ bool RifeEngine::decide_large_motion(ncnn::VkCompute& cmd, const GpuFrame& a, co
         mags[i] = std::hypot(v[2 * i], v[2 * i + 1]);
     const float fast = LARGE_MOTION_TRIGGER * lm_lo;
     const size_t fast_blocks = (size_t)std::count_if(mags.begin(), mags.end(), [fast](float m) { return m > fast; });
+    const float extreme = EXTREME_MOTION_WIDTH * (float)fmt.width;
+    lm_extreme = (float)std::count_if(mags.begin(), mags.end(), [extreme](float m) { return m >= extreme; })
+                 >= EXTREME_MOTION_SHARE * (float)mags.size();
     std::nth_element(mags.begin(), mags.begin() + mags.size() / 2, mags.end());
     const float median = mags[mags.size() / 2];
     lm_floor = std::clamp((median - LARGE_MOTION_GLOBAL_LO * lm_lo) / ((LARGE_MOTION_GLOBAL_HI - LARGE_MOTION_GLOBAL_LO) * lm_lo),
@@ -1674,7 +1688,7 @@ bool RifeEngine::decide_large_motion(ncnn::VkCompute& cmd, const GpuFrame& a, co
     lm_b = b.id;
     lm_active = lm_floor > 0.f || fast_blocks * 100 >= mags.size();
     lm_pairs_total++;
-    if (lm_active)
+    if (halved_input ? lm_extreme : lm_active)
         lm_pairs_active++;
     return true;
 }
@@ -1690,7 +1704,7 @@ bool RifeEngine::record_large_motion(ncnn::VkCompute& cmd, const GpuFrame& a, co
         return true;
 
     ncnn::VkMat r05;
-    if (!infer_rife(cmd, a.rgb, b.rgb, t, r05, error, true, a.id, b.id))
+    if (!infer_rife(cmd, a.rgb, b.rgb, t, r05, error, RifePass::Wide, a.id, b.id))
         return false;
     if (r05.w != w_padded || r05.h != h_padded || r05.c != 3 || r05.elemsize != out.elemsize)
     {
@@ -2116,7 +2130,7 @@ bool RifeEngine::record_selector(ncnn::VkCompute& cmd, const GpuFrame& a, const 
         bindings[3] = cached_field.empty() ? dummy : cached_field;
         bindings[4] = use_net ? delta : dummy;
         bindings[5] = use_net ? pairs : dummy;
-        std::vector<ncnn::vk_constant_type> constants(57);
+        std::vector<ncnn::vk_constant_type> constants(58);
         constants[0].i = nbx;
         constants[1].i = nby;
         constants[2].i = mi * 128;
@@ -2175,6 +2189,7 @@ bool RifeEngine::record_selector(ncnn::VkCompute& cmd, const GpuFrame& a, const 
         constants[54].f = half_flow_q;
         constants[55].f = half_flow_perio;
         constants[56].f = half_flow_nv;
+        constants[57].f = halved_input && lm_loaded && lm_extreme && tta <= 1 ? wide_apart : 0.f;
         ncnn::VkMat dispatcher;
         dispatcher.w = nbx;
         dispatcher.h = nby;
@@ -2253,13 +2268,16 @@ bool RifeEngine::record_selector(ncnn::VkCompute& cmd, const GpuFrame& a, const 
 bool RifeEngine::interpolate_selector(const GpuFrame& a, const GpuFrame& b, float t, uint8_t* dst, std::string& error,
                                       const std::function<void()>& before_mc)
 {
+    // Mode rapide : passe étendue sur les mouvements extrêmes, connus après la compensation par blocs ; le réseau est
+    // lancé d'avance tant que la paire précédente ne l'était pas.
+    const bool may_widen = halved_input && lm_loaded && tta <= 1;
     ncnn::VkMat r1;
     if (tta > 1 && !rife_tta_rgb(a, b, t, r1, error))
         return false;
     ncnn::VkCompute cmd(vkdev);
-    if (tta <= 1 && !infer_rife(cmd, a.rgb, b.rgb, t, r1, error, false, a.id, b.id))
+    if (tta <= 1 && !(may_widen && lm_extreme) && !infer_rife(cmd, a.rgb, b.rgb, t, r1, error, RifePass::Main, a.id, b.id))
         return false;
-    if (trt && !trt->flow_output() && ultra)
+    if (trt[0] && !trt[0]->flow_output() && ultra)
     {
         // sortie TensorRT : tampon unique de l'instance, écrasé par l'inférence inversée
         ncnn::VkMat own;
@@ -2280,17 +2298,19 @@ bool RifeEngine::interpolate_selector(const GpuFrame& a, const GpuFrame& b, floa
     ncnn::VkMat mc;
     if (!record_mc(cmd, a, b, t, ncnn::VkMat(), mc, error, half_flow ? nullptr : &r1))
         return false;
+    if (lm_loaded && !decide_large_motion(cmd, a, b, error))
+        return false;
+    if (may_widen && (lm_extreme || r1.empty())
+            && !infer_rife(cmd, a.rgb, b.rgb, t, r1, error, lm_extreme ? RifePass::Wide : RifePass::Main, a.id, b.id))
+        return false;
+    // Second réseau : images réduites (quatre fois moins de calcul), passe étendue sur les mouvements extrêmes
+    const bool reduced = lm_loaded && has_reduced() && !lm_extreme;
     ncnn::VkMat r05;
-    if (lm_loaded)
-    {
-        if (!decide_large_motion(cmd, a, b, error))
-            return false;
-        if (lm_active && !infer_rife(cmd, a.rgb, b.rgb, t, r05, error, true, a.id, b.id))
-            return false;
-    }
+    if (lm_loaded && lm_active && !halved_input
+            && !infer_rife(cmd, a.rgb, b.rgb, t, r05, error, reduced ? RifePass::Reduced : RifePass::Wide, a.id, b.id))
+        return false;
     ncnn::VkMat rb;
-    // réseau sur images réduites s'il est chargé : quatre fois moins de calcul, et plus différent de R1
-    if (ultra && !infer_rife(cmd, b.rgb, a.rgb, 1.f - t, rb, error, lm_loaded && lm_halved, b.id, a.id))
+    if (ultra && !infer_rife(cmd, b.rgb, a.rgb, 1.f - t, rb, error, reduced ? RifePass::Reduced : RifePass::Main, b.id, a.id))
         return false;
     ncnn::VkMat nv;
     ncnn::VkMat maps;
@@ -2407,7 +2427,7 @@ bool RifeEngine::rife_tta_rgb(const GpuFrame& a, const GpuFrame& b, float t, ncn
 
         ncnn::VkMat out;
         if (!infer_rife(cmd, in0, in1, reverse ? 1.f - t : t, out, error,
-                        false, reverse ? b.id : a.id, reverse ? a.id : b.id, flip))
+                        RifePass::Main, reverse ? b.id : a.id, reverse ? a.id : b.id, flip))
             return false;
         if (out.w != w_padded || out.h != h_padded || out.c != 3)
         {
