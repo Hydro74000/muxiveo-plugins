@@ -1,7 +1,7 @@
 // Muxiveo — sélecteur : choix d'un seul candidat. Deux candidats nets mais décalés d'une demi-période (lames, barreaux)
-// donnent une moyenne grise : là où le mélange des poids effacerait les contours d'un motif répétitif, le vote des
-// blocs voisins en désigne un, le même pour toute la zone. Structure isolée (montant de fenêtre) que MC explique bien :
-// de même, au profit de MC seul. MC jamais imposé sur une couture de son champ ; ailleurs, poids inchangés.
+// donnent une moyenne grise : là où le mélange des poids effacerait les contours, les blocs voisins en désignent un. Les
+// candidats concordants additionnent leurs voix : sinon ils se les partagent et un candidat faux, seul, l'emporte.
+// Admis : motif répétitif, ou structure isolée (montant) confirmée par tous les blocs voisins. Ailleurs, poids inchangés.
 // Énergie des contours du mélange, exacte : somme(w_i G_i) - somme(i < j ; w_i w_j D_ij), mesurée par sel_pairs.comp.
 
 #version 450
@@ -26,8 +26,8 @@ layout (push_constant) uniform parameter
     int mc_bw;       // dimensions du champ MC (0 : absent)
     int mc_bh;
     float seam_px;   // saut entre vecteurs voisins au-delà duquel MC a une couture (px)
-    float mc_q;      // MC bien expliqué : erreur bilatérale sous ce seuil (codes)...
-    float mc_q_rel;  // ...ou, sur un motif, sous cette part de |MC - R1| et de la texture
+    float mc_q_rel;  // MC explique le motif : erreur bilatérale sous cette part de |MC - R1| et de la texture
+    float mc_q_lone; // MC explique une structure isolée : erreur bilatérale sous ce seuil (codes ; 0 : motifs seulement)
 } p;
 
 const int PA[10] = int[10](0, 0, 0, 0, 1, 1, 1, 2, 2, 3);
@@ -35,17 +35,75 @@ const int PB[10] = int[10](1, 2, 3, 4, 2, 3, 4, 3, 4, 4);
 
 int cell(int bx, int by) { return clamp(by, 0, p.nby - 1) * p.nbx + clamp(bx, 0, p.nbx - 1); }
 
-// part de motif répétitif d'un bloc (périodicité fine ou au quart de résolution, sur texture suffisante) ; nulle si MC
-// n'explique pas le bloc : dans un grand mouvement flou, aucun candidat n'est juste et leur mélange reste préférable
-float motif(int c)
+// concordance des contours de la paire k : 1 identiques, 0 indépendants ou opposés ; -1 si un candidat manque
+float same(int c, int k)
 {
-    if (stats[c * 14 + 4] < p.tex_min)
-        return 0.f;
+    float ga = pairs[c * 45 + 34 + PA[k]];
+    float gb = pairs[c * 45 + 34 + PB[k]];
+    return ga > 0.f && gb > 0.f ? clamp(1.f - 2.f * pairs[c * 45 + 24 + k] / (ga + gb), 0.f, 1.f) : -1.f;
+}
+
+// confiance d'un bloc : x, motif répétitif ; y, structure isolée (-1 : bloc sans avis). Un bloc où tous les candidats
+// concordent (titre fixe) n'a pas d'avis : il imposerait au fond mobile voisin un candidat qu'il n'a pas départagé.
+vec2 trust(int c)
+{
+    float tex = stats[c * 14 + 4];
+    if (tex < p.tex_min)
+        return vec2(0.f, -1.f);
+    float apart = 0.f;     // plus grand écart entre candidats, NV exclu (coutures)
+    float proof = 0.f;     // concordance de deux méthodes indépendantes (MC ou NV avec un autre)
+    float proof_mc = 0.f;  // dont MC
+    for (int k = 0; k < 10; k++)
+    {
+        float v = same(c, k);
+        if (v < 0.f)
+            continue;
+        if (PB[k] != 4)
+            apart = max(apart, 1.f - v);
+        if (PA[k] == 2 || PB[k] == 2)
+            proof_mc = max(proof_mc, v);
+        else if (PB[k] == 4)
+            proof = max(proof, v);
+    }
+    apart = smoothstep(0.1f, 0.2f, apart);
+    if (apart <= 0.f)
+        return vec2(0.f, -1.f);
     float q = stats[c * 14 + 9];
-    if (q >= p.mc_q && q >= p.mc_q_rel * min(stats[c * 14 + 1], stats[c * 14 + 4]) * 1023.f)
-        return 0.f;
+    float lone = 0.f;
+    if (q < p.mc_q_lone)
+        lone = apart * smoothstep(0.5f, 0.8f, proof_mc) * (1.f - smoothstep(0.75f, 1.f, q / p.mc_q_lone));
     float pe = min(min(pairs[c * 45 + 22], pairs[c * 45 + 23]), min(stats[c * 14 + 10], stats[c * 14 + 11]));
-    return clamp((-pe - 0.1f) / 0.3f, 0.f, 1.f);
+    float motif = clamp((-pe - 0.1f) / 0.3f, 0.f, 1.f);
+    if (q >= p.mc_q_rel * min(stats[c * 14 + 1], tex) * 1023.f)
+        motif *= smoothstep(0.5f, 0.8f, max(proof, proof_mc));
+    return vec2(apart * motif, lone);
+}
+
+// structure isolée admise : tous les blocs voisins qui ont un avis la confirment
+float whole_lone(int bx, int by)
+{
+    float v = trust(cell(bx, by)).y;
+    for (int dy = -1; dy <= 1 && v > 0.f; dy++)
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            float n = trust(cell(bx + dx, by + dy)).y;
+            if (n >= 0.f)
+                v = min(v, n);
+        }
+    return max(v, 0.f);
+}
+
+// contour contrasté et immobile à proximité : titre incrusté, dont le fond mobile n'est pas une structure isolée
+bool titled(int bx, int by)
+{
+    for (int dy = -2; dy <= 2; dy++)
+        for (int dx = -2; dx <= 2; dx++)
+        {
+            int n = cell(bx + dx, by + dy) * 14;
+            if (stats[n + 4] >= 4.f * p.tex_min && stats[n + 5] < 0.5f * stats[n + 4])
+                return true;
+        }
+    return false;
 }
 
 // couture du champ MC (îlot calé sur la période voisine) dans le bloc ou à moins d'un demi-bloc de lui
@@ -76,12 +134,6 @@ bool torn(int bx, int by)
     return gap >= p.seam_px;
 }
 
-// part d'un bloc dans le vote : motif répétitif, ou structure isolée bien expliquée par MC
-float share(int c)
-{
-    return stats[c * 14 + 4] >= p.tex_min && stats[c * 14 + 9] < p.mc_q ? 1.f : motif(c);
-}
-
 void main()
 {
     int bx = int(gl_GlobalInvocationID.x);
@@ -91,47 +143,71 @@ void main()
     int c = cell(bx, by);
     // poids tels que l'interpolation entre centres de blocs les mélange : moyenne 3 × 3
     float m[5] = float[5](0.f, 0.f, 0.f, 0.f, 0.f);
-    float part = 0.f;
     for (int dy = -1; dy <= 1; dy++)
         for (int dx = -1; dx <= 1; dx++)
         {
-            int n = cell(bx + dx, by + dy);
             float g = float((2 - abs(dx)) * (2 - abs(dy))) / 16.f;
             for (int s = 0; s < 5; s++)
-                m[s] += g * win[n * 6 + s];
-            part = max(part, motif(n));
+                m[s] += g * win[cell(bx + dx, by + dy) * 6 + s];
         }
-    bool isolated = part < share(c);
-    part = max(part, share(c));
-    float firm = 0.f;
-    if (part > 0.f)
+    float whole = 1e-9f;
+    float lost = 0.f;
+    for (int s = 0; s < 5; s++)
+        whole += m[s] * pairs[c * 45 + 34 + s];
+    for (int k = 0; k < 10; k++)
+        lost += m[PA[k]] * m[PB[k]] * pairs[c * 45 + 24 + k];
+    float firm = smoothstep(p.loss_lo, p.loss_hi, lost / whole);
+    if (firm > 0.f)
     {
-        float whole = 1e-9f;
-        float lost = 0.f;
-        for (int s = 0; s < 5; s++)
-            whole += m[s] * pairs[c * 45 + 34 + s];
-        for (int k = 0; k < 10; k++)
-            lost += m[PA[k]] * m[PB[k]] * pairs[c * 45 + 24 + k];
-        firm = part * smoothstep(p.loss_lo, p.loss_hi, lost / whole);
+        float part = 0.f;
+        bool lone = p.mc_q_lone > 0.f && !titled(bx, by);
+        for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -1; dx <= 1; dx++)
+            {
+                part = max(part, trust(cell(bx + dx, by + dy)).x);
+                if (lone)
+                    part = max(part, whole_lone(bx + dx, by + dy));
+            }
+        firm *= part;
     }
     int best = 0;
     if (firm > 0.f)
     {
-        float v[5] = float[5](0.f, 0.f, 0.f, 0.f, 0.f);
+        float v[5] = float[5](0.f, 0.f, 0.f, 0.f, 0.f);      // voix, celles des candidats concordants comprises
+        float allies[5] = float[5](0.f, 0.f, 0.f, 0.f, 0.f); // nombre moyen de candidats concordants
+        float all = 1e-6f;
         for (int dy = -p.radius; dy <= p.radius; dy++)
             for (int dx = -p.radius; dx <= p.radius; dx++)
             {
                 int n = cell(bx + dx, by + dy);
-                float g = share(n);
+                vec2 u = trust(n);
+                float g = max(u.x, u.y);
+                if (g <= 0.f)
+                    continue;
+                all += g;
+                float own[5];
                 for (int s = 0; s < 5; s++)
-                    v[s] += g * win[n * 6 + s] * (s == 2 && stats[n * 14 + 12] < p.mc_obmc ? p.mc_bonus : 1.f);
+                {
+                    own[s] = g * win[n * 6 + s] * (s == 2 && stats[n * 14 + 12] < p.mc_obmc ? p.mc_bonus : 1.f);
+                    v[s] += own[s];
+                }
+                for (int k = 0; k < 10; k++)
+                {
+                    float w = max(same(n, k), 0.f);
+                    v[PA[k]] += w * own[PB[k]];
+                    v[PB[k]] += w * own[PA[k]];
+                    allies[PA[k]] += w * g;
+                    allies[PB[k]] += w * g;
+                }
             }
+        for (int s = 0; s < 5; s++)
+            v[s] *= 1.f + allies[s] / all;
         v[4] = 0.f;   // flux NVIDIA : coutures fréquentes sur les motifs, jamais seul
         for (int s = 1; s < 5; s++)
             if (v[s] > v[best])
                 best = s;
-        // couture : le mélange la masque, poids gardés ; structure isolée : MC seul sait la placer
-        if (best == 2 ? torn(bx, by) : isolated)
+        // couture : le mélange la masque, poids gardés
+        if (best == 2 && torn(bx, by))
             firm = 0.f;
     }
     for (int s = 0; s < 5; s++)

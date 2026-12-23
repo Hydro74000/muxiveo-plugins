@@ -32,8 +32,8 @@ Muxiveo : l'application retient la version la plus récente dont le contrat (`--
   mesure les motifs fins (2 à 24 px) en pleine résolution, invisibles au quart de résolution. Lames, barreaux et façades
   quadrillées suivent leur mouvement réel ; priorité MC étendue aux motifs très contrastés. Sa correction ne s'applique
   qu'aux motifs répétitifs et aux textures nettes ; ailleurs (zones unies, flou de bougé), le choix linéaire est gardé.
-  Là où le mélange de deux candidats décalés effacerait des lames ou des montants, un seul est retenu pour la zone
-  (si son mouvement est bien expliqué).
+  Là où le mélange de deux candidats décalés effacerait des lames, des barreaux ou un montant, un seul est retenu pour la
+  zone : celui que d'autres confirment, jamais un candidat isolé ; le fond d'un titre incrusté garde le mélange.
 - **Compensation de mouvement, tous les modèles hybrides** : un groupe de blocs resté calé sur la période voisine d'un
   motif répétitif est ramené au mouvement dominant du voisinage, seulement à coût presque égal ou meilleur.
 - **Passes de l'hybride allégées** (dépôt du flux NVIDIA cumulé par groupe, luminance des sources réutilisée, sommes

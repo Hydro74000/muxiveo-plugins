@@ -2140,8 +2140,8 @@ bool RifeEngine::record_selector(ncnn::VkCompute& cmd, const GpuFrame& a, const 
         constants[9].i = cached_field.empty() ? 0 : (lw[0] + 15) / 16;
         constants[10].i = cached_field.empty() ? 0 : (lh[0] + 15) / 16;
         constants[11].f = net_firm_seam;
-        constants[12].f = mc_prio_q;
-        constants[13].f = net_firm_q_rel;
+        constants[12].f = net_firm_q_rel;
+        constants[13].f = net_firm_q_lone;
         ncnn::VkMat dispatcher;
         dispatcher.w = nbx;
         dispatcher.h = nby;

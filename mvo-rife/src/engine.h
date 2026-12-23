@@ -422,6 +422,7 @@ private:
     float net_firm_mc = 2.f;             // poids des voix de MC là où son champ est cohérent
     float net_firm_seam = 2.5f;          // saut entre vecteurs voisins : couture de MC (px)
     float net_firm_q_rel = 0.6f;         // MC explique le motif : part de |MC - R1| et de la texture
+    float net_firm_q_lone = 8.f;         // MC explique une structure isolée (montant) : codes
     int net_firm_radius = 2;             // rayon du vote (blocs)
     ncnn::VkMat sel_models;          // paramètres des modèles (128 flottants chacun)
     std::vector<float> dense_f, dense_b;
