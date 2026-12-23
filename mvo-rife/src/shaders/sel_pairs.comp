@@ -1,0 +1,316 @@
+// Muxiveo — sélecteur : mesures par bloc lues par le réseau (sel_net.comp), même luminance et mêmes pixels utiles que
+// sel_stats.comp. 45 sorties :
+//   0 à 9   écart quadratique moyen entre candidats, deux à deux (R1-R05, R1-MC, R1-Rbwd, R1-NV, R05-MC, R05-Rbwd,
+//           R05-NV, MC-Rbwd, MC-NV, Rbwd-NV ; paire incomplète : 0) ;
+//   10 à 19 contraste horizontal |dx| des 5 candidats, puis vertical |dy| (candidat absent : 0) ;
+//   20, 21  les mêmes pour les sources (moyenne des deux) : des traits tordus en créent, un dédoublement en efface ;
+//   22, 23  périodicité fine de la source A, horizontale puis verticale, en pleine résolution (lames et barreaux de 2 à
+//           24 px, invisibles au niveau réduit de sel_stats.comp) : min sur s de log((D(s) + 1) / (max D(≤ s) + 1)),
+//           D(s) = |L(x) - L(x + s)| moyen sur 256 points de la fenêtre du bloc élargie d'un demi-bloc ;
+//   24 à 33 énergie des contours de l'écart entre candidats, mêmes paires : moyenne de |grad(i) - grad(j)|² ;
+//   34 à 38 énergie des contours de chaque candidat : moyenne de |grad(i)|² (sel_firm.comp) ;
+//   39 à 44 mesures reprises par sel_stats.comp : écart absolu moyen à R1 de R05, MC, Rbwd, NV, luminance de R1, pire
+//           quart de bloc de |R05 - R1|.
+
+#version 450
+
+#if NCNN_fp16_storage
+#extension GL_EXT_shader_16bit_storage: require
+#endif
+
+layout (binding = 0) readonly buffer r1_blob { sfp r1[]; };
+layout (binding = 1) readonly buffer r05_blob { sfp r05[]; };
+layout (binding = 2) readonly buffer mc_blob { sfp mc[]; };
+layout (binding = 3) readonly buffer rb_blob { sfp rb[]; };
+layout (binding = 4) readonly buffer nv_blob { sfp nv[]; };
+layout (binding = 5) readonly buffer a_blob { float a_lum[]; };     // luminance des sources, pleine résolution (codes)
+layout (binding = 6) readonly buffer b_blob { float b_lum[]; };
+layout (binding = 7) writeonly buffer pair_blob { float pairs[]; };   // (nby, nbx, 45)
+layout (binding = 8) readonly buffer source_blob { float source_pairs[]; };   // mesures 20 à 23 de la même paire de sources
+
+layout (push_constant) uniform parameter
+{
+    int w;
+    int h;
+    int pw;          // largeur paddée des images RGB
+    int nbx;
+    int nby;
+    int block;
+    int cands;       // bits : 2 R05, 8 Rbwd, 16 NV (R1 et MC toujours présents)
+    int cs_r1;       // pas des plans de chaque candidat
+    int cs_r05;
+    int cs_mc;
+    int cs_rb;
+    int cs_nv;
+    int reuse_sources;   // sorties 20 à 23 recopiées : elles ne dépendent que des sources
+    float src_scale;     // codes de a_lum -> étendue de la luminance
+    float kr;
+    float kb;
+    float yb;        // étendue et décalage de la luminance (ce dernier s'annule dans une différence)
+    float ya;
+} p;
+
+#define LUM(buf, cs, i) (p.yb * (p.kr * float(buf[i]) + (1.f - p.kr - p.kb) * float(buf[(cs) + (i)]) + p.kb * float(buf[2 * (cs) + (i)])))
+
+shared vec4 red[1024];
+vec4 part[4];   // jusqu'à quatre vecteurs réduits ensemble
+int lid;
+
+// somme de part[] sur les 256 invocations du groupe, en deux étages de 16
+void reduce_parts()
+{
+    for (int b = 0; b < 4; b++)
+        red[b * 256 + lid] = part[b];
+    barrier();
+    if (lid < 64)
+    {
+        vec4 t = red[lid * 16];
+        for (int k = 1; k < 16; k++)
+            t += red[lid * 16 + k];
+        red[lid * 16] = t;
+    }
+    barrier();
+    if (lid < 4)
+    {
+        vec4 t = red[lid * 256];
+        for (int k = 1; k < 16; k++)
+            t += red[lid * 256 + k * 16];
+        red[lid * 256] = t;
+    }
+    barrier();
+    for (int b = 0; b < 4; b++)
+        part[b] = red[b * 256];
+    barrier();
+}
+
+// nombre de valeurs entières x de [a, b) telles que (x - a) * 4 / bs == c (colonne ou ligne c d'un quart de bloc)
+int quarter_count(int a, int b, int bs, int c)
+{
+    int n = 0;
+    for (int x = a; x < b; x++)
+        n += (x - a) * 4 / bs == c ? 1 : 0;
+    return n;
+}
+
+void main()
+{
+    int bx = int(gl_WorkGroupID.x);
+    int by = int(gl_WorkGroupID.y);
+    lid = int(gl_LocalInvocationIndex);
+    if (bx >= p.nbx || by >= p.nby)
+        return;
+    int x0 = bx * p.block;
+    int y0 = by * p.block;
+    int x1 = min(x0 + p.block, p.w);
+    int y1 = min(y0 + p.block, p.h);
+    int npx = (x1 - x0) * (y1 - y0);
+    int tiles = (p.block + 15) / 16;
+    float per_px = 4.f / float(p.block);
+    bool has_r05 = (p.cands & 2) != 0;
+    bool has_rb = (p.cands & 8) != 0;
+    bool has_nv = (p.cands & 16) != 0;
+    vec4 s_r1 = vec4(0.f);    // R1 face à R05, MC, Rbwd, NV
+    vec4 s_mc = vec4(0.f);    // MC face à R05, Rbwd, NV ; Rbwd face à NV
+    vec4 s_r05 = vec4(0.f);   // R05 face à Rbwd, NV ; contrastes de R1
+    vec4 s_dx = vec4(0.f);    // |dx| et |dy| de R05, MC, Rbwd, NV
+    vec4 s_dy = vec4(0.f);
+    vec4 s_src = vec4(0.f);   // |dx|, |dy| des sources (codes) ; énergies des contours : R1, écart Rbwd - NV
+    vec4 s_g = vec4(0.f);     // R05, MC, Rbwd, NV
+    vec4 s_g1 = vec4(0.f);    // écarts R1 - (R05, MC, Rbwd, NV)
+    vec4 s_g2 = vec4(0.f);    // écarts R05 - MC, R05 - Rbwd, R05 - NV, MC - Rbwd
+    float s_g3 = 0.f;         // écart MC - NV
+    vec4 s_abs = vec4(0.f);   // |R05, MC, Rbwd, NV - R1|
+    float s_y = 0.f;          // R1
+    vec4 s_sub[4] = vec4[4](vec4(0.f), vec4(0.f), vec4(0.f), vec4(0.f));   // |R05 - R1| par quart de bloc
+    for (int tile = 0; tile < tiles * tiles; tile++)
+    {
+        // un pixel par invocation dans chaque carreau de 16 × 16 du bloc
+        int x = x0 + tile % tiles * 16 + (lid & 15);
+        int y = y0 + tile / tiles * 16 + (lid >> 4);
+        if (x >= x1 || y >= y1)
+            continue;
+        int i = y * p.pw + x;
+        int ix = x + 1 < p.w ? i + 1 : i;      // dernier pixel utile : contraste nul
+        int iy = y + 1 < p.h ? i + p.pw : i;
+        float c0 = LUM(r1, p.cs_r1, i);
+        vec4 c = vec4(c0);
+        c.y = LUM(mc, p.cs_mc, i);
+        vec2 g0 = vec2(LUM(r1, p.cs_r1, ix), LUM(r1, p.cs_r1, iy)) - c0;
+        vec4 gx = vec4(0.f, LUM(mc, p.cs_mc, ix) - c.y, 0.f, 0.f);
+        vec4 gy = vec4(0.f, LUM(mc, p.cs_mc, iy) - c.y, 0.f, 0.f);
+        if (has_r05)
+        {
+            c.x = LUM(r05, p.cs_r05, i);
+            gx.x = LUM(r05, p.cs_r05, ix) - c.x;
+            gy.x = LUM(r05, p.cs_r05, iy) - c.x;
+        }
+        if (has_rb)
+        {
+            c.z = LUM(rb, p.cs_rb, i);
+            gx.z = LUM(rb, p.cs_rb, ix) - c.z;
+            gy.z = LUM(rb, p.cs_rb, iy) - c.z;
+        }
+        if (has_nv)
+        {
+            c.w = LUM(nv, p.cs_nv, i);
+            gx.w = LUM(nv, p.cs_nv, ix) - c.w;
+            gy.w = LUM(nv, p.cs_nv, iy) - c.w;
+        }
+        s_r05.zw += abs(g0);
+        s_dx += abs(gx);
+        s_dy += abs(gy);
+        s_src.z += dot(g0, g0);
+        s_g += gx * gx + gy * gy;
+        vec4 ex = gx - g0.x;
+        vec4 ey = gy - g0.y;
+        s_g1 += ex * ex + ey * ey;
+        ex = vec4(gx.xxx - gx.yzw, gx.y - gx.z);
+        ey = vec4(gy.xxx - gy.yzw, gy.y - gy.z);
+        s_g2 += ex * ex + ey * ey;
+        ex = vec4(gx.y - gx.w, gy.y - gy.w, gx.z - gx.w, gy.z - gy.w);
+        s_g3 += dot(ex.xy, ex.xy);
+        s_src.w += dot(ex.zw, ex.zw);
+        vec4 d = c - c0;
+        s_r1 += d * d;
+        s_abs += abs(d);
+        s_y += c0;
+        if (has_r05)
+        {
+            // quart de bloc du pixel, sans indice dynamique
+            float col = floor((float(x - x0) + 0.5f) * per_px);
+            float row = floor((float(y - y0) + 0.5f) * per_px);
+            vec4 at = abs(d.x) * vec4(equal(vec4(col), vec4(0.f, 1.f, 2.f, 3.f)));
+            s_sub[0] += row == 0.f ? at : vec4(0.f);
+            s_sub[1] += row == 1.f ? at : vec4(0.f);
+            s_sub[2] += row == 2.f ? at : vec4(0.f);
+            s_sub[3] += row == 3.f ? at : vec4(0.f);
+        }
+        d = vec4(c.x - c.y, c.z - c.y, c.w - c.y, c.w - c.z);
+        s_mc += d * d;
+        d.xy = c.zw - c.x;
+        s_r05.xy += d.xy * d.xy;
+        if (p.reuse_sources == 0)
+        {
+            float ya = a_lum[i];
+            float yb = b_lum[i];
+            s_src.x += (abs(a_lum[ix] - ya) + abs(b_lum[ix] - yb)) / 2.f;
+            s_src.y += (abs(a_lum[iy] - ya) + abs(b_lum[iy] - yb)) / 2.f;
+        }
+    }
+    part[0] = s_r1;
+    part[1] = s_mc;
+    part[2] = s_r05;
+    part[3] = s_dx;
+    reduce_parts();
+    s_r1 = part[0];
+    s_mc = part[1];
+    s_r05 = part[2];
+    s_dx = part[3];
+    part[0] = s_dy;
+    part[1] = s_src;
+    part[2] = s_g;
+    part[3] = s_g1;
+    reduce_parts();
+    s_dy = part[0];
+    s_src = part[1];
+    s_g = part[2];
+    s_g1 = part[3];
+    part[0] = s_g2;
+    part[1] = vec4(s_g3, s_y, 0.f, 0.f);
+    part[2] = s_abs;
+    part[3] = vec4(0.f);
+    reduce_parts();
+    s_g2 = part[0];
+    s_g3 = part[1].x;
+    s_y = part[1].y;
+    s_abs = part[2];
+    if (has_r05)
+    {
+        for (int k = 0; k < 4; k++)
+            part[k] = s_sub[k];
+        reduce_parts();
+        for (int k = 0; k < 4; k++)
+            s_sub[k] = part[k];
+    }
+    float acc[48];   // périodicité fine : 24 décalages par direction
+    if (p.reuse_sources == 0)
+    {
+        for (int dir = 0; dir < 2; dir++)
+        {
+            // un point par invocation, lignes décalées entre elles : toutes les phases d'un motif sont vues
+            int st = max(p.block / 8, 1);
+            int u = (lid & 15) * st + (lid >> 4) % st - p.block / 2;
+            int v = (lid >> 4) * st - p.block / 2;
+            int x = clamp(x0 + (dir == 0 ? u : v), 0, p.w - 1);
+            int y = clamp(y0 + (dir == 0 ? v : u), 0, p.h - 1);
+            float c0 = a_lum[y * p.pw + x];
+            for (int j = 0; j < 24; j++)
+            {
+                int sh = j + 1;
+                int x2 = dir == 0 ? (x + sh < p.w ? x + sh : max(x - sh, 0)) : x;
+                int y2 = dir == 0 ? y : (y + sh < p.h ? y + sh : max(y - sh, 0));
+                acc[dir * 24 + j] = abs(a_lum[y2 * p.pw + x2] - c0);
+            }
+        }
+        for (int o = 0; o < 48; o += 16)
+        {
+            for (int k = 0; k < 16; k++)
+                part[k >> 2][k & 3] = acc[o + k];
+            reduce_parts();
+            for (int k = 0; k < 16; k++)
+                acc[o + k] = part[k >> 2][k & 3] / 256.f;
+        }
+    }
+    if (lid != 0)
+        return;
+    vec2 fine = vec2(0.f);
+    if (p.reuse_sources == 0)
+        for (int dir = 0; dir < 2; dir++)
+        {
+            float hi = 0.f;
+            for (int j = 0; j < 24; j++)
+            {
+                float d = acc[dir * 24 + j];
+                hi = max(hi, d);
+                fine[dir] = min(fine[dir], log((d + 1.f) / (hi + 1.f)));
+            }
+        }
+    float a = has_r05 ? 1.f : 0.f;
+    float b = has_rb ? 1.f : 0.f;
+    float v = has_nv ? 1.f : 0.f;
+    float n = float(max(npx, 1));
+    float s[10] = float[10](s_r1.x * a, s_r1.y, s_r1.z * b, s_r1.w * v, s_mc.x * a, s_r05.x * a * b, s_r05.y * a * v,
+                            s_mc.y * b, s_mc.z * v, s_mc.w * b * v);
+    float g[12] = float[12](s_r05.z, s_dx.x, s_dx.y, s_dx.z, s_dx.w, s_r05.w, s_dy.x, s_dy.y, s_dy.z, s_dy.w, p.src_scale * s_src.x, p.src_scale * s_src.y);
+    int o = (by * p.nbx + bx) * 45;
+    for (int k = 0; k < 10; k++)
+        pairs[o + k] = sqrt(s[k] / n);
+    for (int k = 0; k < 12; k++)
+        pairs[o + 10 + k] = g[k] / n;
+    pairs[o + 22] = fine.x;
+    pairs[o + 23] = fine.y;
+    if (p.reuse_sources != 0)
+        for (int k = 20; k < 24; k++)
+            pairs[o + k] = source_pairs[o + k];
+    float e[15] = float[15](s_g1.x, s_g1.y, s_g1.z, s_g1.w, s_g2.x, s_g2.y, s_g2.z, s_g2.w, s_g3, s_src.w,
+                            s_src.z, s_g.x, s_g.y, s_g.z, s_g.w);
+    for (int k = 0; k < 15; k++)
+        pairs[o + 24 + k] = e[k] / n;
+    vec4 dist = s_abs * vec4(a, 1.f, b, v) / n;
+    for (int k = 0; k < 4; k++)
+        pairs[o + 39 + k] = dist[k];
+    pairs[o + 43] = p.ya + s_y / n;
+    float worst = 0.f;
+    if (has_r05)
+    {
+        vec4 cols;
+        for (int k = 0; k < 4; k++)
+            cols[k] = float(quarter_count(x0, x1, p.block, k));
+        for (int k = 0; k < 4; k++)
+        {
+            vec4 q = s_sub[k] / max(cols * float(quarter_count(y0, y1, p.block, k)), vec4(1.f));
+            worst = max(worst, max(max(q.x, q.y), max(q.z, q.w)));
+        }
+    }
+    pairs[o + 44] = worst;
+}

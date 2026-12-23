@@ -89,8 +89,8 @@ endif()
 set(MUXIVEO_RIFE_SHADERS
     yuv_to_rgb rgb_to_yuv pack_samples rife_v4_timestep warp warp_pack4 warp_rgb3
     tta_flip tta_accumulate tta_resolve
-    mc_luma mc_down mc_blur mc_search mc_median mc_recon mc_filter mc_region mc_blend mc_motion
-    nv_flow nv_splat nv_warp sel_stats sel_weights sel_blend
+    mc_luma mc_down mc_blur mc_search mc_median mc_wide_median mc_island mc_recon mc_filter mc_region mc_blend mc_motion
+    nv_flow nv_splat nv_warp sel_stats sel_pairs sel_net sel_weights sel_firm sel_blend
     trt_pack residual_add warp_blend unit_clamp
     restore_yuv_to_rgb restore_luma_area restore_resize restore_assemble restore_tile restore_rgb_to_yuv_aa restore_copy restore_fixed16 restore_median_luma restore_flow_compose
     sharpen_blur sharpen_tensor sharpen_hist sharpen_sigma sharpen_maxrgb sharpen_apply

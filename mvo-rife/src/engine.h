@@ -122,8 +122,10 @@ public:
     // Moteur hybride : sélecteur appris (choix par bloc entre les candidats RIFE, RIFE demi-résolution, MC,
     // RIFE inversé, NV) ; désactivé = ancienne règle fixe (diagnostic). family : jeu de poids (« v415 », « v46 »),
     // weights : modèles lus par load_selector_weights (vide = sélecteur désactivé).
-    void set_selector(bool on, const std::string& family, std::vector<SelectorModel> weights)
+    // network : réseau correcteur des scores propre au modèle RIFE (vide = modèle linéaire seul).
+    void set_selector(bool on, const std::string& family, std::vector<SelectorModel> weights, SelectorNetwork network = {})
     {
+        sel_network = std::move(network);
         selector_on = on && !weights.empty();
         sel_family = family;
         sel_weights = std::move(weights);
@@ -131,6 +133,8 @@ public:
     bool selector() const { return selector_on && engine_mode == InterpEngine::Hybrid; }
     // Jeu de poids réellement utilisé : sel_family s'il figure dans le fichier, sinon « v415 » (repli).
     std::string selector_weights_family() const;
+    // Réseau correcteur des scores en service (selector.txt, section « network »).
+    bool selector_network() const { return !sel_network.values.empty(); }
     // Mode Ultra : candidat supplémentaire RIFE inversé (sources échangées, 1 - t).
     void set_ultra(bool on) { ultra = on; }
     // Flux NVIDIA denses de la paire courante (S10.5 à la résolution analysée, grille gw × gh) : candidat NV.
@@ -141,6 +145,7 @@ public:
         dense_inc_cache.release();
         dense_maps_cache.release();
         sel_source_stats.release();
+        sel_source_pairs.release();
     }
     int64_t selector_frames_nv() const { return sel_frames_nv; }
     bool large_motion() const { return lm_loaded; }
@@ -266,6 +271,8 @@ private:
     ncnn::Pipeline* pipeline_mc_blur = nullptr;
     ncnn::Pipeline* pipeline_mc_search;
     ncnn::Pipeline* pipeline_mc_median;
+    ncnn::Pipeline* pipeline_mc_wide_median = nullptr;
+    ncnn::Pipeline* pipeline_mc_island = nullptr;
     ncnn::Pipeline* pipeline_mc_recon;
     ncnn::Pipeline* pipeline_mc_filter;
     ncnn::Pipeline* pipeline_mc_region;
@@ -275,6 +282,9 @@ private:
     ncnn::Pipeline* pipeline_nv_warp = nullptr;
     ncnn::Pipeline* pipeline_nv_splat = nullptr;
     ncnn::Pipeline* pipeline_sel_stats = nullptr;
+    ncnn::Pipeline* pipeline_sel_pairs = nullptr;
+    ncnn::Pipeline* pipeline_sel_net = nullptr;
+    ncnn::Pipeline* pipeline_sel_firm = nullptr;
     ncnn::Pipeline* pipeline_sel_weights = nullptr;
     ncnn::Pipeline* pipeline_sel_blend = nullptr;
     ncnn::Pipeline* pipeline_trt_pack;
@@ -391,6 +401,28 @@ private:
     // Sinon, sur un motif périodique, MC reprend l'appariement à la période voisine de NVOF et le confirme.
     float mc_hint_penalty = 20.f;
     std::vector<SelectorModel> sel_weights;
+    SelectorNetwork sel_network;     // réseau correcteur des scores (vide : aucun)
+    ncnn::VkMat sel_net_values;
+    // Garde-fous associés au réseau (sel_weights.comp) : Rbwd aberrant face à R1 et MC concordants, R05 isolé face à
+    // R1, MC et NV concordants (écarts en luma 10 bits / 1023, rapports à |MC - R1| et |NV - R1|)
+    float net_guard_abs = 4.f / 1023.f;
+    float net_guard_rb_ratio = 6.f;
+    float net_guard_rb_mc = 12.f / 1023.f;
+    float net_guard_r05_ratio = 3.f;
+    float net_guard_r05_mc = 9.f / 1023.f;
+    float net_guard_r05_nv = 12.f / 1023.f;
+    // Priorité MC avec le réseau : périodicité mesurée aussi en pleine résolution, seuil abaissé, erreur bilatérale jugée
+    // face à |MC - R1| et à la texture (lames très contrastées : 13 codes d'erreur pour 140 d'écart et 60 de texture)
+    float net_prio_perio = -0.8f;
+    float net_prio_q_rel = 0.4f;
+    // choix d'un seul candidat là où leur mélange effacerait les contours (sel_firm.comp) : part de leur énergie perdue
+    float net_firm_lo = 0.05f;
+    float net_firm_hi = 0.15f;
+    float net_firm_tex = 5.f / 1023.f;   // texture minimale
+    float net_firm_mc = 2.f;             // poids des voix de MC là où son champ est cohérent
+    float net_firm_seam = 2.5f;          // saut entre vecteurs voisins : couture de MC (px)
+    float net_firm_q_rel = 0.6f;         // MC explique le motif : part de |MC - R1| et de la texture
+    int net_firm_radius = 2;             // rayon du vote (blocs)
     ncnn::VkMat sel_models;          // paramètres des modèles (128 flottants chacun)
     std::vector<float> dense_f, dense_b;
     int dense_gw = 0;
@@ -402,6 +434,7 @@ private:
     ncnn::VkMat dense_inc_cache, dense_maps_cache;
     // Canaux invariants du sélecteur (texture, écart des sources et cartes NVOF).
     ncnn::VkMat sel_source_stats;
+    ncnn::VkMat sel_source_pairs;
     uint64_t sel_stats_a = 0;
     uint64_t sel_stats_b = 0;
     bool sel_stats_nv = false;

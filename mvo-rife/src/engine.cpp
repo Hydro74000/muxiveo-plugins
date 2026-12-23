@@ -38,11 +38,16 @@
 #include "mc_filter.comp.hex.h"
 #include "mc_luma.comp.hex.h"
 #include "mc_median.comp.hex.h"
+#include "mc_island.comp.hex.h"
+#include "mc_wide_median.comp.hex.h"
 #include "mc_motion.comp.hex.h"
 #include "nv_flow.comp.hex.h"
 #include "nv_warp.comp.hex.h"
 #include "nv_splat.comp.hex.h"
 #include "sel_blend.comp.hex.h"
+#include "sel_firm.comp.hex.h"
+#include "sel_net.comp.hex.h"
+#include "sel_pairs.comp.hex.h"
 #include "sel_stats.comp.hex.h"
 #include "sel_weights.comp.hex.h"
 #include "mc_recon.comp.hex.h"
@@ -72,6 +77,10 @@ static const float MC_SMALL_TEX = 15.f;         // ...sur structure contrastée 
 static const float MC_SMALL_SKIP = 8.f;         // blocs dont le champ principal reste sous 8 px : hypothèse inutile
 static const float MC_FINE_REL = 0.05f;         // cohérence pleine résolution : médiane 3×3 si coût +5 %...
 static const float MC_FINE_ABS = 0.5f;          // ...et +0,5 code au plus
+static const float MC_ISLAND_GAP = 3.f;          // îlot de période : bloc à plus de 3 px du mouvement dominant voisin...
+static const float MC_ISLAND_REL[2] = {0.05f, 0.3f};   // ...ramené à celui-ci (affiné) si son coût ne dépasse le sien que de 5 %
+static const float MC_ISLAND_ABS[2] = {0.5f, 1.f};     // et 0,5 code (reste d'îlot, 5 × 5 blocs : 30 % et 1 code)...
+static const float MC_ISLAND_FIT = 0.4f;        // ...et reste sous 40 % de la texture (bien expliqué), sur structure contrastée
 static const float MC_OUTSIDE_COST = MC_Q_THRESHOLD;   // échantillon hors de l'image : pixel mal expliqué
 static const float MC_DENSITY = 0.25f;         // densité au-delà de laquelle RIFE prend la main
 static const float MC_AGREE = 20.f;            // écart MC / RIFE sous lequel les deux sont moyennés
@@ -123,6 +132,8 @@ RifeEngine::~RifeEngine()
     delete pipeline_mc_blur;
     delete pipeline_mc_search;
     delete pipeline_mc_median;
+    delete pipeline_mc_wide_median;
+    delete pipeline_mc_island;
     delete pipeline_mc_recon;
     delete pipeline_mc_filter;
     delete pipeline_mc_region;
@@ -132,6 +143,9 @@ RifeEngine::~RifeEngine()
     delete pipeline_nv_warp;
     delete pipeline_nv_splat;
     delete pipeline_sel_stats;
+    delete pipeline_sel_pairs;
+    delete pipeline_sel_net;
+    delete pipeline_sel_firm;
     delete pipeline_sel_weights;
     delete pipeline_sel_blend;
     delete pipeline_trt_pack;
@@ -139,11 +153,13 @@ RifeEngine::~RifeEngine()
     hints_gpu.release();
     cached_field.release();
     sel_models.release();
+    sel_net_values.release();
     dense_f_gpu.release();
     dense_b_gpu.release();
     dense_inc_cache.release();
     dense_maps_cache.release();
     sel_source_stats.release();
+    sel_source_pairs.release();
     head_cache[0].release();
     head_cache[1].release();
 
@@ -502,6 +518,7 @@ bool RifeEngine::configure(const FrameFormat& _fmt, const ColorParams& _color, s
     dense_inc_cache.release();
     dense_maps_cache.release();
     sel_source_stats.release();
+    sel_source_pairs.release();
 
     // Padding fourni par l'utilisateur : calcul en 64 bits avant conversion
     // vers les dimensions int de ncnn et les index des shaders.
@@ -553,6 +570,8 @@ bool RifeEngine::configure(const FrameFormat& _fmt, const ColorParams& _color, s
         pipeline_mc_blur = make_pipeline(mc_blur_comp_data, sizeof(mc_blur_comp_data), 8, 8, 1);
         pipeline_mc_search = make_pipeline(mc_search_comp_data, sizeof(mc_search_comp_data), 16, 16, 1);
         pipeline_mc_median = make_pipeline(mc_median_comp_data, sizeof(mc_median_comp_data), 8, 8, 1);
+        pipeline_mc_wide_median = make_pipeline(mc_wide_median_comp_data, sizeof(mc_wide_median_comp_data), 8, 8, 1);
+        pipeline_mc_island = make_pipeline(mc_island_comp_data, sizeof(mc_island_comp_data), 16, 16, 1);
         pipeline_mc_recon = make_pipeline(mc_recon_comp_data, sizeof(mc_recon_comp_data), 8, 8, 1);
         pipeline_mc_filter = make_pipeline(mc_filter_comp_data, sizeof(mc_filter_comp_data), 8, 8, 1);
         pipeline_mc_region = make_pipeline(mc_region_comp_data, sizeof(mc_region_comp_data), 64, 1, 1);
@@ -560,14 +579,22 @@ bool RifeEngine::configure(const FrameFormat& _fmt, const ColorParams& _color, s
         pipeline_mc_motion = make_pipeline(mc_motion_comp_data, sizeof(mc_motion_comp_data), 8, 8, 1);
         pipeline_nv_flow = make_pipeline(nv_flow_comp_data, sizeof(nv_flow_comp_data), 8, 8, 1);
         pipeline_nv_warp = make_pipeline(nv_warp_comp_data, sizeof(nv_warp_comp_data), 8, 8, 1);
-        pipeline_nv_splat = make_pipeline(nv_splat_comp_data, sizeof(nv_splat_comp_data), 8, 8, 1);
+        pipeline_nv_splat = make_pipeline(nv_splat_comp_data, sizeof(nv_splat_comp_data), 16, 16, 1);
         pipeline_sel_stats = make_pipeline(sel_stats_comp_data, sizeof(sel_stats_comp_data), 16, 16, 1);
         pipeline_sel_weights = make_pipeline(sel_weights_comp_data, sizeof(sel_weights_comp_data), 8, 8, 1);
+        if (!sel_network.values.empty())
+        {
+            pipeline_sel_pairs = make_pipeline(sel_pairs_comp_data, sizeof(sel_pairs_comp_data), 16, 16, 1);
+            pipeline_sel_net = make_pipeline(sel_net_comp_data, sizeof(sel_net_comp_data), 8, 8, 1);
+            pipeline_sel_firm = make_pipeline(sel_firm_comp_data, sizeof(sel_firm_comp_data), 8, 8, 1);
+        }
         pipeline_sel_blend = make_pipeline(sel_blend_comp_data, sizeof(sel_blend_comp_data), 8, 8, 1);
-        if (!pipeline_mc_luma || !pipeline_mc_down || !pipeline_mc_blur || !pipeline_mc_search || !pipeline_mc_median
+        if (!pipeline_mc_luma || !pipeline_mc_down || !pipeline_mc_blur || !pipeline_mc_search || !pipeline_mc_median || !pipeline_mc_wide_median
+                || !pipeline_mc_island
                 || !pipeline_mc_recon || !pipeline_mc_filter || !pipeline_mc_region || !pipeline_mc_blend
                 || !pipeline_mc_motion || !pipeline_nv_flow || !pipeline_nv_warp || !pipeline_nv_splat || !pipeline_sel_stats
-                || !pipeline_sel_weights || !pipeline_sel_blend)
+                || !pipeline_sel_weights || !pipeline_sel_blend
+                || (!sel_network.values.empty() && (!pipeline_sel_pairs || !pipeline_sel_net || !pipeline_sel_firm)))
         {
             error = "compilation des shaders de compensation de mouvement impossible";
             return false;
@@ -915,6 +942,49 @@ bool RifeEngine::record_mc(ncnn::VkCompute& cmd, const GpuFrame& a, const GpuFra
         fd.c = 1;
         cmd.record_pipeline(pipeline_mc_search, fb, fc, fd);
         field[0] = next;
+
+        // îlot entier resté sur la période voisine (la médiane 3 × 3 y est aveugle) : mouvement dominant du voisinage
+        // (17 × 17 blocs, puis 5 × 5 pour les restes, plus tolérant), affiné, à coût quasi égal ou meilleur
+        for (int it = 0; it < 2; it++)
+        {
+            ncnn::VkMat wide = float_mat(bw * bh * 2);
+            ncnn::VkMat repaired = float_mat(bw * bh * 2);
+            if (wide.empty() || repaired.empty())
+            {
+                error = "allocation mémoire GPU impossible (vecteurs)";
+                return false;
+            }
+            std::vector<ncnn::VkMat> wb(2);
+            wb[0] = field[0];
+            wb[1] = wide;
+            std::vector<ncnn::vk_constant_type> wc(3);
+            wc[0].i = bw;
+            wc[1].i = bh;
+            wc[2].i = it == 0 ? 4 : 1;
+            ncnn::VkMat wd;
+            wd.w = bw;
+            wd.h = bh;
+            wd.c = 1;
+            cmd.record_pipeline(pipeline_mc_wide_median, wb, wc, wd);
+            fb[2] = field[0];
+            fb[3] = repaired;
+            fb[4] = wide;
+            std::vector<ncnn::vk_constant_type> ic(12);
+            ic[0].i = lw[0];
+            ic[1].i = fmt.width;
+            ic[2].i = fmt.height;
+            ic[3].i = bw;
+            ic[4].i = MC_MARGIN_FINE;
+            ic[5].f = 0.5f;
+            ic[6].f = MC_ISLAND_GAP;
+            ic[7].f = MC_ISLAND_REL[it];
+            ic[8].f = MC_ISLAND_ABS[it];
+            ic[9].f = MC_ISLAND_FIT;
+            ic[10].f = MC_SMALL_TEX;
+            ic[11].f = MC_OUTSIDE_COST;
+            cmd.record_pipeline(pipeline_mc_island, fb, ic, fd);
+            field[0] = repaired;
+        }
     }
     if (!reuse)
     {
@@ -1465,6 +1535,7 @@ bool RifeEngine::interpolate(const GpuFrame& a, const GpuFrame& b, float t, uint
         dense_inc_cache.release();
         dense_maps_cache.release();
         sel_source_stats.release();
+        sel_source_pairs.release();
     }
     for (HeadCache& cached : head_cache)
         cached.keep_sources(a.id, b.id);
@@ -1652,7 +1723,32 @@ bool RifeEngine::upload_selector_models(std::string& error)
     ncnn::Mat m((int)host.size(), host.data(), (size_t)4u, 1);   // 128 flottants par modèle : multiple de 16 octets
     ncnn::VkCompute cmd(vkdev);
     cmd.record_clone(m, sel_models, staging_option(opt, blob_vkallocator, staging_vkallocator));
-    if (cmd.submit_and_wait() != 0 || sel_models.empty())
+    // sel_net.comp lit des vec4 : chaque ligne (mu, sd, poids d'un neurone, biais) complétée à un multiple de 4
+    std::vector<float> values;
+    if (!sel_network.values.empty())
+    {
+        const float* from = sel_network.values.data();
+        auto rows = [&](int count, int width) {
+            for (int r = 0; r < count; r++, from += width)
+            {
+                values.insert(values.end(), from, from + width);
+                values.resize((values.size() + 3) / 4 * 4, 0.f);
+            }
+        };
+        const int nin = sel_network.nin;
+        const int nh = sel_network.nh;
+        rows(2, nin);
+        rows(nh, nin);
+        rows(1, nh);
+        rows(nh, nh);
+        rows(1, nh);
+        rows(5, nh);
+        rows(1, 5);
+    }
+    ncnn::Mat nm((int)values.size(), values.data(), (size_t)4u, 1);
+    if (!values.empty())
+        cmd.record_clone(nm, sel_net_values, staging_option(opt, blob_vkallocator, staging_vkallocator));
+    if (cmd.submit_and_wait() != 0 || sel_models.empty() || (!values.empty() && sel_net_values.empty()))
     {
         error = "chargement des poids du sélecteur impossible";
         return false;
@@ -1665,6 +1761,7 @@ void RifeEngine::set_dense_flow(const int16_t* fwd, const int16_t* bwd, int gw, 
     dense_inc_cache.release();
     dense_maps_cache.release();
     sel_source_stats.release();
+    sel_source_pairs.release();
     const size_t n = (size_t)gw * gh * 2;
     const size_t padded = (n + 3) / 4 * 4;   // copie hôte -> GPU alignée sur 16 octets (ncnn)
     dense_f.assign(padded, 0.f);
@@ -1825,28 +1922,74 @@ bool RifeEngine::record_selector(ncnn::VkCompute& cmd, const GpuFrame& a, const 
     ncnn::VkMat stats = float_mat(nbx * nby * 14);
     ncnn::VkMat weights = float_mat(nbx * nby * 6);
     out.create(w_padded, h_padded, 3, cand[0]->elemsize, 1, blob_vkallocator);
-    if (stats.empty() || weights.empty() || out.empty())
+    const bool use_net = !sel_net_values.empty();
+    const bool reuse_pairs = reuse_sources && !sel_source_pairs.empty();
+    const float lum_range = color.full_range ? 1.f : 876.f / 1023.f;   // luminance d'apprentissage : codes 10 bits / 1023
+    ncnn::VkMat pairs, delta, mixed;
+    if (use_net)
+    {
+        pairs = float_mat(nbx * nby * 45);
+        delta = float_mat(nbx * nby * 6);
+        mixed = float_mat(nbx * nby * 6);
+    }
+    if (stats.empty() || weights.empty() || out.empty() || (use_net && (pairs.empty() || delta.empty() || mixed.empty())))
     {
         error = "allocation mémoire GPU impossible (sélecteur)";
         return false;
     }
     auto cs = [](const ncnn::VkMat* m) { return m ? (int)m->cstep : 0; };
     auto bind = [this](const ncnn::VkMat* m) { return m ? *m : dummy; };
+    if (use_net)
     {
-        std::vector<ncnn::VkMat> bindings(12);
+        std::vector<ncnn::VkMat> bindings(9);
         bindings[0] = *cand[0];
         bindings[1] = bind(cand[1]);
         bindings[2] = *cand[2];
         bindings[3] = bind(cand[3]);
         bindings[4] = bind(cand[4]);
-        bindings[5] = a.rgb;
-        bindings[6] = b.rgb;
+        bindings[5] = a.lum[0];
+        bindings[6] = b.lum[0];
+        bindings[7] = pairs;
+        bindings[8] = reuse_pairs ? sel_source_pairs : dummy;
+        std::vector<ncnn::vk_constant_type> constants(18);
+        constants[0].i = w;
+        constants[1].i = h;
+        constants[2].i = w_padded;
+        constants[3].i = nbx;
+        constants[4].i = nby;
+        constants[5].i = block;
+        constants[6].i = (int)bits;
+        for (int c = 0; c < 5; c++)
+            constants[7 + c].i = cs(cand[c]);
+        constants[12].i = reuse_pairs ? 1 : 0;
+        constants[13].f = lum_range / MC_LUM_SCALE;
+        constants[14].f = color.kr;
+        constants[15].f = color.kb;
+        constants[16].f = lum_range;
+        constants[17].f = color.full_range ? 0.f : 64.f / 1023.f;
+        ncnn::VkMat dispatcher;
+        dispatcher.w = nbx * 16;   // un groupe de 16 × 16 par bloc
+        dispatcher.h = nby * 16;
+        dispatcher.c = 1;
+        cmd.record_pipeline(pipeline_sel_pairs, bindings, constants, dispatcher);
+        sel_source_pairs = pairs;
+    }
+    {
+        std::vector<ncnn::VkMat> bindings(13);
+        bindings[0] = *cand[0];
+        bindings[1] = bind(cand[1]);
+        bindings[2] = *cand[2];
+        bindings[3] = bind(cand[3]);
+        bindings[4] = bind(cand[4]);
+        bindings[5] = a.lum[0];
+        bindings[6] = b.lum[0];
         bindings[7] = cand[4] ? maps : dummy;
         bindings[8] = stats;
         bindings[9] = reuse_sources ? sel_source_stats : dummy;
         bindings[10] = a.lum[plevel].empty() ? dummy : a.lum[plevel];
         bindings[11] = cached_field.empty() ? dummy : cached_field;
-        std::vector<ncnn::vk_constant_type> constants(28);
+        bindings[12] = use_net ? pairs : dummy;
+        std::vector<ncnn::vk_constant_type> constants(29);
         constants[0].i = w;
         constants[1].i = h;
         constants[2].i = w_padded;
@@ -1859,11 +2002,11 @@ bool RifeEngine::record_selector(ncnn::VkCompute& cmd, const GpuFrame& a, const 
         constants[9].i = cs(cand[2]);
         constants[10].i = cs(cand[3]);
         constants[11].i = cs(cand[4]);
-        constants[12].i = (int)a.rgb.cstep;
+        constants[12].f = lum_range / MC_LUM_SCALE;
         constants[13].f = color.kr;
         constants[14].f = color.kb;
         constants[15].f = color.full_range ? 0.f : 64.f / 1023.f;   // luminance d'apprentissage : codes 10 bits / 1023
-        constants[16].f = color.full_range ? 1.f : 876.f / 1023.f;
+        constants[16].f = lum_range;
         constants[17].i = reuse_sources ? 1 : 0;
         constants[18].i = a.lum[plevel].empty() ? 0 : 1;
         constants[19].i = plevel;
@@ -1875,6 +2018,7 @@ bool RifeEngine::record_selector(ncnn::VkCompute& cmd, const GpuFrame& a, const 
         constants[25].i = cached_field.empty() ? 0 : (lh[0] + 15) / 16;
         constants[26].f = mc_prio_perio;
         constants[27].f = std::min(mc_prio_dis, mc_prio_dis_ext);
+        constants[28].i = use_net ? 1 : 0;
         ncnn::VkMat dispatcher;
         dispatcher.w = nbx * 16;   // un groupe de 16 × 16 par bloc
         dispatcher.h = nby * 16;
@@ -1885,13 +2029,36 @@ bool RifeEngine::record_selector(ncnn::VkCompute& cmd, const GpuFrame& a, const 
     sel_stats_a = a.id;
     sel_stats_b = b.id;
     sel_stats_nv = use_nv;
+    if (use_net)
     {
-        std::vector<ncnn::VkMat> bindings(4);
+        std::vector<ncnn::VkMat> net_bindings(4);
+        net_bindings[0] = stats;
+        net_bindings[1] = pairs;
+        net_bindings[2] = sel_net_values;
+        net_bindings[3] = delta;
+        std::vector<ncnn::vk_constant_type> net_constants(8);
+        net_constants[0].i = nbx;
+        net_constants[1].i = nby;
+        net_constants[2].i = w;
+        net_constants[3].i = h;
+        net_constants[4].i = block;
+        net_constants[5].i = (int)bits;
+        net_constants[6].f = std::log2((float)block / 16.f);
+        net_constants[7].i = sel_network.nh;
+        ncnn::VkMat dispatcher;
+        dispatcher.c = 1;
+        dispatcher.w = nbx * 8;   // un groupe de 8 × 8 par bloc
+        dispatcher.h = nby * 8;
+        cmd.record_pipeline(pipeline_sel_net, net_bindings, net_constants, dispatcher);
+    }
+    {
+        std::vector<ncnn::VkMat> bindings(5);
         bindings[0] = stats;
         bindings[1] = sel_models;
-        bindings[2] = weights;
+        bindings[2] = use_net ? mixed : weights;
         bindings[3] = cached_field.empty() ? dummy : cached_field;
-        std::vector<ncnn::vk_constant_type> constants(45);
+        bindings[4] = use_net ? delta : dummy;
+        std::vector<ncnn::vk_constant_type> constants(53);
         constants[0].i = nbx;
         constants[1].i = nby;
         constants[2].i = mi * 128;
@@ -1917,7 +2084,7 @@ bool RifeEngine::record_selector(ncnn::VkCompute& cmd, const GpuFrame& a, const 
         constants[21].f = lm_lo * (float)w / 3840.f;
         constants[22].f = r05_guard_slow_tex;
         constants[23].f = r05_guard_slow_ratio;
-        constants[24].f = cached_field.empty() || a.lum[plevel].empty() ? 0.f : mc_prio_perio;
+        constants[24].f = cached_field.empty() || a.lum[plevel].empty() ? 0.f : use_net ? net_prio_perio : mc_prio_perio;
         constants[25].f = mc_prio_q;
         constants[26].f = mc_prio_dis;
         constants[27].i = mc_prio_nmin;
@@ -1938,11 +2105,51 @@ bool RifeEngine::record_selector(ncnn::VkCompute& cmd, const GpuFrame& a, const 
         constants[42].f = r05_guard_clamp_cons;
         constants[43].f = r05_guard_clamp_iso;
         constants[44].f = r05_guard_clamp_iso_perio;
+        constants[45].i = use_net ? 1 : 0;
+        constants[46].f = net_guard_abs;
+        constants[47].f = net_guard_rb_ratio;
+        constants[48].f = net_guard_rb_mc;
+        constants[49].f = net_guard_r05_ratio;
+        constants[50].f = net_guard_r05_mc;
+        constants[51].f = net_guard_r05_nv;
+        constants[52].f = use_net ? net_prio_q_rel : 0.f;
         ncnn::VkMat dispatcher;
         dispatcher.w = nbx;
         dispatcher.h = nby;
         dispatcher.c = 1;
         cmd.record_pipeline(pipeline_sel_weights, bindings, constants, dispatcher);
+    }
+    if (use_net)
+    {
+        std::vector<ncnn::VkMat> bindings(5);
+        bindings[0] = mixed;
+        bindings[1] = pairs;
+        bindings[2] = stats;
+        bindings[3] = weights;
+        bindings[4] = cached_field.empty() ? dummy : cached_field;
+        std::vector<ncnn::vk_constant_type> constants(14);
+        constants[0].i = nbx;
+        constants[1].i = nby;
+        constants[2].i = net_firm_radius;
+        constants[3].f = net_firm_lo;
+        constants[4].f = net_firm_hi;
+        constants[5].f = net_firm_tex;
+        constants[6].f = net_firm_mc;
+        constants[7].f = mc_prio_obmc;
+        constants[8].i = block;
+        constants[9].i = cached_field.empty() ? 0 : (lw[0] + 15) / 16;
+        constants[10].i = cached_field.empty() ? 0 : (lh[0] + 15) / 16;
+        constants[11].f = net_firm_seam;
+        constants[12].f = mc_prio_q;
+        constants[13].f = net_firm_q_rel;
+        ncnn::VkMat dispatcher;
+        dispatcher.w = nbx;
+        dispatcher.h = nby;
+        dispatcher.c = 1;
+        cmd.record_pipeline(pipeline_sel_firm, bindings, constants, dispatcher);
+        std::swap(bindings[0], bindings[3]);   // seconde passe : frontières nées de la première
+        cmd.record_pipeline(pipeline_sel_firm, bindings, constants, dispatcher);
+        weights = mixed;
     }
     {
         std::vector<ncnn::VkMat> bindings(7);

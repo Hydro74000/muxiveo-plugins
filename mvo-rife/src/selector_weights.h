@@ -13,6 +13,11 @@
 //   sd <nfeat réels>
 //   weight <nfeat réels>          (ncand lignes, candidat par candidat)
 //   bias <ncand réels>
+// Format 2 : réseau facultatif corrigeant les scores linéaires d'une famille (sel_net.comp), pour les modèles RIFE qui
+// le désignent (selector_network_family) :
+//   network <famille> <nin> <nh>            (nin : 102, voir sel_net.comp ; nh : 4 à 64)
+//   mu / sd <nin réels>
+//   layer <n réels>                         (3 lignes : nin → nh, nh → nh, nh → 5 ; poids par sortie, puis biais)
 #pragma once
 #include <cstdint>
 #include <filesystem>
@@ -33,11 +38,23 @@ struct SelectorModel
     float bias[5];
 };
 
-// Version du format lue ; un fichier d'une autre version est refusé.
-constexpr int SELECTOR_WEIGHTS_FORMAT = 1;
+constexpr int SELECTOR_NET_INPUTS = 102;   // indices calculés par sel_net.comp
+
+struct SelectorNetwork
+{
+    std::string family;         // variante du modèle RIFE (v415mvo2)
+    int nin = 0;
+    int nh = 0;
+    std::vector<float> values;  // mu, sd, puis les trois couches, comme lu par sel_net.comp
+    size_t expected() const { return (size_t)(2 * nin + (nin + 1) * nh + (nh + 1) * nh + (nh + 1) * 5); }
+};
+
+// Versions du format lues : 1 à SELECTOR_WEIGHTS_FORMAT ; toute autre est refusée.
+constexpr int SELECTOR_WEIGHTS_FORMAT = 2;
 
 // Lit et valide le fichier de poids (dimensions cohérentes avec les candidats, réels finis).
-bool load_selector_weights(const std::filesystem::path& path, std::vector<SelectorModel>& models, std::string& error);
+bool load_selector_weights(const std::filesystem::path& path, std::vector<SelectorModel>& models,
+                           std::vector<SelectorNetwork>& networks, std::string& error);
 
 // Familles distinctes du fichier, dans l'ordre de première apparition.
 std::vector<std::string> selector_families(const std::vector<SelectorModel>& models);

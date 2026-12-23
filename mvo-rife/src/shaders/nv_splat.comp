@@ -42,45 +42,77 @@ vec2 flow_at(int which, float px, float py)
                mix(grid_at(which, x0, y0 + 1), grid_at(which, x0 + 1, y0 + 1), fx), fy);
 }
 
-void deposit(int side, vec2 target, vec2 val, float weight)
+// Cumul local : les pixels d'un groupe de 16 × 16 visent presque toujours les mêmes cellules ; elles sont sommées en
+// mémoire partagée (fenêtre de 24 × 24 centrée sur la cible du pixel central) puis ajoutées une fois à l'accumulateur.
+// Cellule hors de la fenêtre : ajout direct. Sommes entières : même résultat dans tous les cas.
+const int WIN = 24;
+shared int local_acc[3 * WIN * WIN];
+shared ivec2 origin;
+
+void add(int side, ivec2 cell, ivec3 v)
 {
     int plane = p.w * p.h;
-    int x0 = int(floor(target.x));
-    int y0 = int(floor(target.y));
-    for (int k = 0; k < 4; k++)
+    int o = side * 3 * plane + cell.y * p.w + cell.x;
+    if (v.x != 0)
+        atomicAdd(acc[o], v.x);
+    if (v.y != 0)
+        atomicAdd(acc[o + plane], v.y);
+    if (v.z != 0)
+        atomicAdd(acc[o + 2 * plane], v.z);
+}
+
+void deposit(int side, bool used, vec2 target, vec2 val, float weight)
+{
+    int lid = int(gl_LocalInvocationIndex);
+    ivec2 c0 = ivec2(floor(target));
+    if (lid == 8 * 16 + 8)
+        origin = clamp(c0, ivec2(-64), ivec2(p.w, p.h) + 64) - (WIN / 2 - 1);
+    for (int i = lid; i < 3 * WIN * WIN; i += 256)
+        local_acc[i] = 0;
+    barrier();
+    for (int k = 0; k < 4 && used; k++)
     {
-        int cx = x0 + (k & 1);
-        int cy = y0 + (k >> 1);
-        if (cx < 0 || cy < 0 || cx >= p.w || cy >= p.h)
+        ivec2 c = c0 + ivec2(k & 1, k >> 1);
+        if (c.x < 0 || c.y < 0 || c.x >= p.w || c.y >= p.h)
             continue;
-        float kw = (1.f - abs(target.x - float(cx))) * (1.f - abs(target.y - float(cy))) * weight;
+        float kw = (1.f - abs(target.x - float(c.x))) * (1.f - abs(target.y - float(c.y))) * weight;
         if (kw <= 0.f)
             continue;
-        int i = cy * p.w + cx;
-        int base = side * 3 * plane;
-        atomicAdd(acc[base + i], int(round(kw * val.x * FLOW_FX)));
-        atomicAdd(acc[base + plane + i], int(round(kw * val.y * FLOW_FX)));
-        atomicAdd(acc[base + 2 * plane + i], int(round(kw * DENS_FX)));
+        ivec3 v = ivec3(round(kw * val.x * FLOW_FX), round(kw * val.y * FLOW_FX), round(kw * DENS_FX));
+        ivec2 at = c - origin;
+        if (at.x < 0 || at.y < 0 || at.x >= WIN || at.y >= WIN)
+        {
+            add(side, c, v);
+            continue;
+        }
+        int o = 3 * (at.y * WIN + at.x);
+        atomicAdd(local_acc[o], v.x);
+        atomicAdd(local_acc[o + 1], v.y);
+        atomicAdd(local_acc[o + 2], v.z);
     }
+    barrier();
+    for (int i = lid; i < WIN * WIN; i += 256)
+        add(side, origin + ivec2(i % WIN, i / WIN), ivec3(local_acc[3 * i], local_acc[3 * i + 1], local_acc[3 * i + 2]));
+    barrier();
 }
 
 void main()
 {
     int gx = int(gl_GlobalInvocationID.x);
     int gy = int(gl_GlobalInvocationID.y);
-    if (gx >= p.w || gy >= p.h)
-        return;
+    bool used = gx < p.w && gy < p.h;
     int i = gy * p.w + gx;
     if (p.mode == 0)
     {
-        for (int s = 0; s < 6; s++)
+        for (int s = 0; s < 6 && used; s++)
             acc[s * p.w * p.h + i] = 0;
         return;
     }
+    // hors de l'image : invocation présente aux barrières, sans dépôt
     vec2 x = vec2(float(gx), float(gy));
     float t = p.t;
     vec2 f01 = flow_at(0, x.x, x.y);
     vec2 f10 = flow_at(1, x.x, x.y);
-    deposit(0, x + t * f01, -t * f01, exp(-inc[i]));
-    deposit(1, x + (1.f - t) * f10, -(1.f - t) * f10, exp(-inc[p.w * p.h + i]));
+    deposit(0, used, x + t * f01, -t * f01, used ? exp(-inc[i]) : 0.f);
+    deposit(1, used, x + (1.f - t) * f10, -(1.f - t) * f10, used ? exp(-inc[p.w * p.h + i]) : 0.f);
 }

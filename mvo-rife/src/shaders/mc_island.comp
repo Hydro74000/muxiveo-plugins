@@ -1,0 +1,157 @@
+// Muxiveo — MC : îlot de blocs resté sur la période voisine d'un motif répétitif. Un bloc dont le vecteur s'écarte de
+// plus de `gap` px du mouvement dominant du voisinage (mc_wide_median.comp) prend ce dernier, affiné (±1 px au
+// demi-pixel, 25 candidats), si son coût ne dépasse le sien que de `rel` (relatif) et `abs_` (codes) et reste sous
+// `fit` × texture. Autres blocs, dont ceux sans structure contrastée : recopiés. Coût : celui de mc_search.comp.
+
+#version 450
+
+layout (binding = 0) readonly buffer l0_blob { float l0[]; };
+layout (binding = 1) readonly buffer l1_blob { float l1[]; };
+layout (binding = 2) readonly buffer own_blob { vec2 own_field[]; };
+layout (binding = 3) writeonly buffer field_blob { vec2 field[]; };
+layout (binding = 4) readonly buffer wide_blob { vec2 wide[]; };
+
+layout (push_constant) uniform parameter
+{
+    int w;           // largeur de ligne des luminances
+    int iw;          // dimensions utiles de l'image
+    int ih;
+    int bw;
+    int margin;      // marge de la fenêtre autour du bloc
+    float t;
+    float gap;
+    float rel;
+    float abs_;
+    float fit;
+    float tex_min;   // texture minimale (|dx| + |dy| moyen de l0, codes)
+    float outside;   // erreur d'un échantillon hors de l'image
+} p;
+
+shared float s_diff[256];
+shared float s_cnt[256];
+shared float s_in[256];
+shared float s_cost[8];
+shared float s_tex;
+shared float s_own_cost;
+shared float s_best_cost;
+shared vec2 s_best;
+
+float bilinear(int which, float x, float y)
+{
+    int x0 = int(floor(x));
+    int y0 = int(floor(y));
+    float ax = x - float(x0);
+    float ay = y - float(y0);
+    int x1 = min(x0 + 1, p.iw - 1);
+    int y1 = min(y0 + 1, p.ih - 1);
+    x0 = clamp(x0, 0, p.iw - 1);
+    y0 = clamp(y0, 0, p.ih - 1);
+    ivec4 at = ivec4(y0, y0, y1, y1) * p.w + ivec4(x0, x1, x0, x1);
+    vec4 v = which == 0 ? vec4(l0[at.x], l0[at.y], l0[at.z], l0[at.w]) : vec4(l1[at.x], l1[at.y], l1[at.z], l1[at.w]);
+    return mix(mix(v.x, v.y, ax), mix(v.z, v.w, ax), ay);
+}
+
+void main()
+{
+    int bx = int(gl_WorkGroupID.x);
+    int by = int(gl_WorkGroupID.y);
+    int lid = int(gl_LocalInvocationIndex);
+    int at = by * p.bw + bx;
+    vec2 own = own_field[at];
+    vec2 far = abs(own - wide[at]);
+    if (max(far.x, far.y) <= p.gap)
+    {
+        if (lid == 0)
+            field[at] = own;
+        return;
+    }
+    int side = 16 + 2 * p.margin;
+    int npx = side * side;
+    float tx = 0.f;
+    for (int q = lid; q < npx; q += 256)
+    {
+        int x = clamp(bx * 16 - p.margin + q % side, 0, p.iw - 2);
+        int y = clamp(by * 16 - p.margin + q / side, 0, p.ih - 2);
+        float c0 = l0[y * p.w + x];
+        tx += abs(l0[y * p.w + x + 1] - c0) + abs(l0[(y + 1) * p.w + x] - c0);
+    }
+    s_diff[lid] = tx;
+    barrier();
+    if (lid == 0)
+    {
+        float sum = 0.f;
+        for (int i = 0; i < 256; i++)
+            sum += s_diff[i];
+        s_tex = sum / float(npx);
+        s_own_cost = 0.f;
+        s_best_cost = 3.4e38f;
+        s_best = own;
+        if (s_tex < p.tex_min)
+            field[at] = own;
+    }
+    barrier();
+    if (s_tex < p.tex_min)
+        return;
+    // candidat 0 : vecteur du bloc ; 1 à 25 : dominant affiné. 8 candidats à la fois, 32 invocations chacun
+    int team = lid >> 5;
+    int lane = lid & 31;
+    for (int base = 0; base < 26; base += 8)
+    {
+        int k = base + team;
+        float diff = 0.f;
+        float cnt = 0.f;
+        float inside = 0.f;
+        if (k < 26)
+        {
+            vec2 v = k == 0 ? own : wide[at] + 0.5f * vec2(float((k - 1) % 5 - 2), float((k - 1) / 5 - 2));
+            for (int q = lane; q < npx; q += 32)
+            {
+                int x = bx * 16 - p.margin + q % side;
+                int y = by * 16 - p.margin + q / side;
+                if (x < 0 || y < 0 || x >= p.iw || y >= p.ih)
+                    continue;
+                inside += 1.f;
+                vec2 a = vec2(float(x), float(y)) - p.t * v;
+                vec2 b = vec2(float(x), float(y)) + (1.f - p.t) * v;
+                vec2 hi = vec2(float(p.iw - 1), float(p.ih - 1));
+                if (any(lessThan(min(a, b), vec2(0.f))) || any(greaterThan(max(a, b), hi)))
+                    continue;
+                diff += abs(bilinear(0, a.x, a.y) - bilinear(1, b.x, b.y));
+                cnt += 1.f;
+            }
+        }
+        s_diff[lid] = diff;
+        s_cnt[lid] = cnt;
+        s_in[lid] = inside;
+        barrier();
+        if (lane == 0)
+        {
+            float d = 0.f;
+            float c = 0.f;
+            float n = 0.f;
+            for (int i = 0; i < 32; i++)
+            {
+                d += s_diff[lid + i];
+                c += s_cnt[lid + i];
+                n += s_in[lid + i];
+            }
+            s_cost[team] = k >= 26 ? 3.4e38f : n > 0.25f * float(npx) ? (d + (n - c) * p.outside) / n : 0.f;
+        }
+        barrier();
+        if (lid == 0)
+            for (int i = 0; i < 8; i++)
+            {
+                if (base + i == 0)
+                    s_own_cost = s_cost[0];
+                else if (s_cost[i] < s_best_cost)   // premier minimum strict
+                {
+                    int j = base + i - 1;
+                    s_best_cost = s_cost[i];
+                    s_best = wide[at] + 0.5f * vec2(float(j % 5 - 2), float(j / 5 - 2));
+                }
+            }
+        barrier();
+    }
+    if (lid == 0)
+        field[at] = s_best_cost <= s_own_cost * (1.f + p.rel) + p.abs_ && s_best_cost <= p.fit * s_tex ? s_best : own;
+}

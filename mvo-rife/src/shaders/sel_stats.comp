@@ -22,13 +22,14 @@ layout (binding = 1) readonly buffer r05_blob { sfp r05[]; };
 layout (binding = 2) readonly buffer mc_blob { sfp mc[]; };
 layout (binding = 3) readonly buffer rb_blob { sfp rb[]; };
 layout (binding = 4) readonly buffer nv_blob { sfp nv[]; };
-layout (binding = 5) readonly buffer a_blob { sfp a_data[]; };
-layout (binding = 6) readonly buffer b_blob { sfp b_data[]; };
+layout (binding = 5) readonly buffer a_blob { float a_lum[]; };      // luminance des sources, pleine résolution (codes)
+layout (binding = 6) readonly buffer b_blob { float b_lum[]; };
 layout (binding = 7) readonly buffer map_blob { float maps[]; };      // nvinc, nvmag (w × h), si NV
 layout (binding = 8) writeonly buffer stat_blob { float stats[]; };   // (nby, nbx, 14)
 layout (binding = 9) readonly buffer source_stat_blob { float source_stats[]; };
 layout (binding = 10) readonly buffer plum_blob { float plum[]; };     // pyramide MC de la source A, niveau plevel
 layout (binding = 11) readonly buffer field_blob { vec2 field[]; };   // champ MC pleine résolution (blocs de 16 px)
+layout (binding = 12) readonly buffer pair_blob { float pairs[]; };   // (nby, nbx, 45), sel_pairs.comp, si pairs_on
 
 layout (push_constant) uniform parameter
 {
@@ -44,7 +45,7 @@ layout (push_constant) uniform parameter
     int cs_mc;
     int cs_rb;
     int cs_nv;
-    int cs_src;
+    float src_scale;  // codes de a_lum -> étendue de la luminance d'apprentissage (décalage sans effet : différences)
     float kr;
     float kb;
     float ya;
@@ -61,6 +62,7 @@ layout (push_constant) uniform parameter
     float mcp_perio;   // seuil de périodicité du garde-fou « priorité MC » (sel_weights.comp)
     float mcp_dis;     // |MC - R1| minimal d'un bloc candidat ou prolongé ; ailleurs, erreur bilatérale et désaccord OBMC
                        // non calculés
+    int pairs_on;      // candidats déjà mesurés par sel_pairs.comp : non relus ici
 } p;
 
 float lum(float r, float g, float b)
@@ -81,37 +83,41 @@ float lum_at(int which, float x, float y)
     int y1 = min(y0 + 1, p.h - 1);
     float fx = x - float(x0);
     float fy = y - float(y0);
-    float v00, v01, v10, v11;
-    if (which == 0)
-    {
-        v00 = LUM(a_data, p.cs_src, y0 * p.pw + x0); v01 = LUM(a_data, p.cs_src, y0 * p.pw + x1);
-        v10 = LUM(a_data, p.cs_src, y1 * p.pw + x0); v11 = LUM(a_data, p.cs_src, y1 * p.pw + x1);
-    }
-    else
-    {
-        v00 = LUM(b_data, p.cs_src, y0 * p.pw + x0); v01 = LUM(b_data, p.cs_src, y0 * p.pw + x1);
-        v10 = LUM(b_data, p.cs_src, y1 * p.pw + x0); v11 = LUM(b_data, p.cs_src, y1 * p.pw + x1);
-    }
-    return mix(mix(v00, v01, fx), mix(v10, v11, fx), fy);
+    ivec4 at = ivec4(y0, y0, y1, y1) * p.pw + ivec4(x0, x1, x0, x1);
+    vec4 v = which == 0 ? vec4(a_lum[at.x], a_lum[at.y], a_lum[at.z], a_lum[at.w])
+                        : vec4(b_lum[at.x], b_lum[at.y], b_lum[at.z], b_lum[at.w]);
+    return p.src_scale * mix(mix(v.x, v.y, fx), mix(v.z, v.w, fx), fy);
 }
 
-shared vec4 red[256];
+shared vec4 red[1024];
+vec4 part[4];   // jusqu'à quatre vecteurs réduits ensemble
 int lid;
 
-// somme de quatre valeurs sur les 256 invocations du groupe
-vec4 reduce4(vec4 v)
+// somme de part[] sur les 256 invocations du groupe, en deux étages de 16
+void reduce_parts()
 {
-    red[lid] = v;
+    for (int b = 0; b < 4; b++)
+        red[b * 256 + lid] = part[b];
     barrier();
-    for (int s = 128; s > 0; s >>= 1)
+    if (lid < 64)
     {
-        if (lid < s)
-            red[lid] += red[lid + s];
-        barrier();
+        vec4 t = red[lid * 16];
+        for (int k = 1; k < 16; k++)
+            t += red[lid * 16 + k];
+        red[lid * 16] = t;
     }
-    vec4 r = red[0];
     barrier();
-    return r;
+    if (lid < 4)
+    {
+        vec4 t = red[lid * 256];
+        for (int k = 1; k < 16; k++)
+            t += red[lid * 256 + k * 16];
+        red[lid * 256] = t;
+    }
+    barrier();
+    for (int b = 0; b < 4; b++)
+        part[b] = red[b * 256];
+    barrier();
 }
 
 // nombre de valeurs entières x de [a, b) telles que (x - a) * 4 / bs == c (colonne ou ligne c d'un quart de bloc)
@@ -136,6 +142,8 @@ void main()
     int y1 = min(y0 + p.block, p.h);
     int bwid = x1 - x0;
     int npx = bwid * (y1 - y0);
+    int tiles = (p.block + 15) / 16;
+    bool measured = p.pairs_on != 0;
     bool has_r05 = (p.cands & 2) != 0;
     bool has_rb = (p.cands & 8) != 0;
     bool has_nv = (p.cands & 16) != 0;
@@ -145,41 +153,48 @@ void main()
     float sub05[16];
     for (int k = 0; k < 16; k++)
         sub05[k] = 0.f;
-    for (int q = lid; q < npx; q += 256)
+    for (int tile = 0; tile < tiles * tiles && (!measured || p.reuse_sources == 0); tile++)
     {
-        int x = x0 + q % bwid;
-        int y = y0 + q / bwid;
+        // un pixel par invocation dans chaque carreau de 16 × 16 du bloc
+        int x = x0 + tile % tiles * 16 + (lid & 15);
+        int y = y0 + tile / tiles * 16 + (lid >> 4);
+        if (x >= x1 || y >= y1)
+            continue;
         int i = y * p.pw + x;
-        float yr = LUM(r1, p.cs_r1, i);
-        if (has_r05)
+        if (!measured)
         {
-            float d = abs(LUM(r05, p.cs_r05, i) - yr);
-            s[0] += d;
-            sub05[((y - y0) * 4 / p.block) * 4 + (x - x0) * 4 / p.block] += d;
+            float yr = LUM(r1, p.cs_r1, i);
+            if (has_r05)
+            {
+                float d = abs(LUM(r05, p.cs_r05, i) - yr);
+                s[0] += d;
+                sub05[((y - y0) * 4 / p.block) * 4 + (x - x0) * 4 / p.block] += d;
+            }
+            s[1] += abs(LUM(mc, p.cs_mc, i) - yr);
+            if (has_rb)
+                s[2] += abs(LUM(rb, p.cs_rb, i) - yr);
+            if (has_nv)
+                s[3] += abs(LUM(nv, p.cs_nv, i) - yr);
+            s[6] += yr;
         }
-        s[1] += abs(LUM(mc, p.cs_mc, i) - yr);
-        if (has_rb)
-            s[2] += abs(LUM(rb, p.cs_rb, i) - yr);
-        if (has_nv)
-            s[3] += abs(LUM(nv, p.cs_nv, i) - yr);
         if (p.reuse_sources == 0)
         {
-            float ya = LUM(a_data, p.cs_src, i);
-            float yb = LUM(b_data, p.cs_src, i);
+            float ya = a_lum[i];
+            float yb = b_lum[i];
             float ga = 0.f;
             float gb = 0.f;
             if (x + 1 < p.w)
             {
-                ga += abs(LUM(a_data, p.cs_src, i + 1) - ya);
-                gb += abs(LUM(b_data, p.cs_src, i + 1) - yb);
+                ga += abs(a_lum[i + 1] - ya);
+                gb += abs(b_lum[i + 1] - yb);
             }
             if (y + 1 < p.h)
             {
-                ga += abs(LUM(a_data, p.cs_src, i + p.pw) - ya);
-                gb += abs(LUM(b_data, p.cs_src, i + p.pw) - yb);
+                ga += abs(a_lum[i + p.pw] - ya);
+                gb += abs(b_lum[i + p.pw] - yb);
             }
-            s[4] += (ga + gb) / 2.f;
-            s[5] += abs(ya - yb);
+            s[4] += p.src_scale * (ga + gb) / 2.f;
+            s[5] += p.src_scale * abs(ya - yb);
             if (has_nv)
             {
                 int j = y * p.w + x;
@@ -187,20 +202,29 @@ void main()
                 s[8] += maps[p.w * p.h + j] / 64.f;
             }
         }
-        s[6] += yr;
     }
-    vec4 r0 = reduce4(vec4(s[0], s[1], s[2], s[3]));
-    vec4 r1_ = reduce4(vec4(s[4], s[5], s[6], s[7]));
-    float s8 = reduce4(vec4(s[8], 0.f, 0.f, 0.f)).x;
-    s[0] = r0.x; s[1] = r0.y; s[2] = r0.z; s[3] = r0.w;
-    s[4] = r1_.x; s[5] = r1_.y; s[6] = r1_.z; s[7] = r1_.w;
-    s[8] = s8;
-    for (int k = 0; k < 16; k += 4)
+    if (!measured || p.reuse_sources == 0)
     {
-        vec4 r = reduce4(vec4(sub05[k], sub05[k + 1], sub05[k + 2], sub05[k + 3]));
-        sub05[k] = r.x; sub05[k + 1] = r.y; sub05[k + 2] = r.z; sub05[k + 3] = r.w;
+        part[0] = vec4(s[0], s[1], s[2], s[3]);
+        part[1] = vec4(s[4], s[5], s[6], s[7]);
+        part[2] = vec4(s[8], 0.f, 0.f, 0.f);
+        part[3] = vec4(0.f);
+        reduce_parts();
+        for (int k = 0; k < 9; k++)
+            s[k] = part[k >> 2][k & 3];
+    }
+    if (has_r05 && !measured)
+    {
+        for (int k = 0; k < 16; k++)
+            part[k >> 2][k & 3] = sub05[k];
+        reduce_parts();
+        for (int k = 0; k < 16; k++)
+            sub05[k] = part[k >> 2][k & 3];
     }
     float n = float(max(npx, 1));
+    int op = (by * p.nbx + bx) * 45 + 39;
+    if (measured)
+        s[1] = pairs[op + 1] * n;
     // périodicité de la source A (statistique de sources : calculée une fois par paire) ; D(s) : somme répartie sur les
     // invocations, nombre de couples calculé directement
     if (p.reuse_sources == 0 && p.lum_on != 0)
@@ -234,11 +258,11 @@ void main()
                         acc[j] += abs(c0 - plum[y2 * p.lw + x2]);
                 }
             }
-            for (int j = 0; j < 16; j += 4)
-            {
-                vec4 rr = reduce4(vec4(acc[j], acc[j + 1], acc[j + 2], acc[j + 3]));
-                acc[j] = rr.x; acc[j + 1] = rr.y; acc[j + 2] = rr.z; acc[j + 3] = rr.w;
-            }
+            for (int j = 0; j < 16; j++)
+                part[j >> 2][j & 3] = acc[j];
+            reduce_parts();
+            for (int j = 0; j < 16; j++)
+                acc[j] = part[j >> 2][j & 3];
             float dmin = 3.4e38f;
             float d0 = 0.f;
             for (int j = 0; j < 16; j++)
@@ -262,10 +286,12 @@ void main()
     {
         float s9 = 0.f;
         float s12 = 0.f;
-        for (int q = lid; q < npx; q += 256)
+        for (int tile = 0; tile < tiles * tiles; tile++)
         {
-            int x = x0 + q % bwid;
-            int y = y0 + q / bwid;
+            int x = x0 + tile % tiles * 16 + (lid & 15);
+            int y = y0 + tile / tiles * 16 + (lid >> 4);
+            if (x >= x1 || y >= y1)
+                continue;
             // erreur bilatérale du champ MC (même voisinage que mc_recon.comp), codes 10 bits
             float cy = (float(y) - 7.5f) / 16.f;
             float cx = (float(x) - 7.5f) / 16.f;
@@ -296,9 +322,10 @@ void main()
             s9 += qb * 1023.f;
             s12 += dev / max(ws, 1e-6f) * 1023.f;
         }
-        vec4 rq = reduce4(vec4(s9, s12, 0.f, 0.f));
-        s[9] = rq.x;
-        s[12] = rq.y;
+        part[0] = vec4(s9, s12, 0.f, 0.f);
+        reduce_parts();
+        s[9] = part[0].x;
+        s[12] = part[0].y;
     }
     else
     {
@@ -312,6 +339,13 @@ void main()
         int c = quarter_count(x0, x1, p.block, k & 3) * quarter_count(y0, y1, p.block, k >> 2);
         if (c > 0)
             s[13] = max(s[13], sub05[k] / float(c) * n);
+    }
+    if (measured)
+    {
+        for (int k = 0; k < 4; k++)
+            s[k] = pairs[op + k] * n;
+        s[6] = pairs[op + 4] * n;
+        s[13] = pairs[op + 5] * n;
     }
     int o = (by * p.nbx + bx) * 14;
     for (int k = 0; k < 14; k++)

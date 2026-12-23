@@ -1,0 +1,46 @@
+// Muxiveo — MC : mouvement dominant du voisinage : médiane (par composante) de 25 vecteurs pris tous les `step` blocs
+// (4 : 17 × 17 blocs ; 1 : 5 × 5). Un îlot resté sur la période voisine d'un motif répétitif y est minoritaire.
+
+#version 450
+
+layout (binding = 0) readonly buffer src_blob { vec2 src[]; };
+layout (binding = 1) writeonly buffer dst_blob { vec2 dst[]; };
+
+layout (push_constant) uniform parameter
+{
+    int bw;
+    int bh;
+    int step;
+} p;
+
+vec2 at(int bx, int by, int k)
+{
+    return src[clamp(by + (k / 5 - 2) * p.step, 0, p.bh - 1) * p.bw + clamp(bx + (k % 5 - 2) * p.step, 0, p.bw - 1)];
+}
+
+#define ORDER(i, j) { vec2 lo = min(a[i], a[j]); a[j] = max(a[i], a[j]); a[i] = lo; }
+
+void main()
+{
+    int bx = int(gl_GlobalInvocationID.x);
+    int by = int(gl_GlobalInvocationID.y);
+    if (bx >= p.bw || by >= p.bh)
+        return;
+    // sélection par éliminations : le minimum et le maximum de 14 valeurs ne peuvent être la médiane de 25 ; ils cèdent
+    // la place à la valeur suivante, jusqu'aux trois dernières (deux composantes à la fois)
+    vec2 a[14];
+    for (int k = 0; k < 14; k++)
+        a[k] = at(bx, by, k);
+    for (int n = 14; n > 2; n--)
+    {
+        for (int i = 0; i < n / 2; i++)
+            ORDER(i, n - 1 - i)
+        for (int i = 1; i < (n + 1) / 2; i++)
+            ORDER(0, i)
+        for (int i = n / 2; i < n - 1; i++)
+            ORDER(i, n - 1)
+        if (n > 3)
+            a[0] = at(bx, by, 28 - n);
+    }
+    dst[by * p.bw + bx] = a[1];
+}

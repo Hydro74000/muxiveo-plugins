@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -44,16 +45,36 @@ def test_capabilities_describe_contract_and_options():
 
 def test_selector_weights_file_is_read():
     caps = _capabilities("--selector-weights", str(WEIGHTS))
-    assert caps["selector"]["status"] == "ok" and caps["selector"]["format"] == 1
+    assert caps["selector"]["status"] == "ok" and caps["selector"]["format"] == 2
     assert {"v415", "v415mvo", "v46"} <= set(caps["selector"]["families"])
+
+
+def _network(family: str = "essai", bias: tuple[float, ...] = (0, 0, 0, 0, 0)) -> str:
+    """Réseau correcteur minimal (102 indices, couches de 4) : correction constante « bias »."""
+    zeros = lambda n: " ".join(["0"] * n)  # noqa: E731
+    return (f"network {family} 102 4\nmu {zeros(102)}\nsd {' '.join(['1'] * 102)}\nlayer {zeros(103 * 4)}\nlayer {zeros(5 * 4)}\n"
+            f"layer {zeros(4 * 5)} {' '.join(map(str, bias))}\n")
+
+
+def test_selector_network_is_read(tmp_path):
+    path = tmp_path / "selector.txt"
+    base = WEIGHTS.read_text(encoding="utf-8").split("\nnetwork ")[0]
+    path.write_text(re.sub(r"^muxiveo-rife-selector \d+", "muxiveo-rife-selector 2", base) + "\n" + _network(), encoding="utf-8")
+    selector = _capabilities("--selector-weights", str(path))["selector"]
+    assert selector["status"] == "ok" and selector["networks"] == ["essai"]
+    assert {"v415", "v415mvo", "v46"} <= set(selector["families"])
 
 
 @pytest.mark.parametrize(("mutate", "message"), [
     (lambda text: "", "vide"),
-    (lambda text: text.replace("muxiveo-rife-selector 1", "muxiveo-rife-selector 2", 1), "format 2"),
+    (lambda text: re.sub(r"^muxiveo-rife-selector \d+", "muxiveo-rife-selector 3", text), "format 3"),
     (lambda text: text.replace("model v415mvo 5 0 0 7 2", "model v415mvo 5 0 0 8 2", 1), "nfeat"),
     (lambda text: text.replace("mu -5.8423319", "mu nan", 1), "mu"),
-    (lambda text: text.rsplit("bias", 1)[0], "incomplet"),
+    (lambda text: text.split("\nnetwork ")[0].rsplit("bias", 1)[0], "incomplet"),
+    (lambda text: text.split("\nnetwork ")[0] + "\n" + _network().rsplit("layer", 1)[0], "incomplet"),
+    (lambda text: text.split("\nnetwork ")[0] + "\n" + _network().replace("sd 1", "sd 0", 1), "sd nul"),
+    (lambda text: text.split("\nnetwork ")[0] + "\n" + _network().replace(" 102 4", " 101 4", 1), "network"),
+    (lambda text: text.split("\nnetwork ")[0] + "\n" + _network().replace("layer 0 ", "layer ", 1), "nombre de réels"),
 ])
 def test_invalid_selector_weights_are_reported(tmp_path, mutate, message):
     bad = tmp_path / "selector.txt"

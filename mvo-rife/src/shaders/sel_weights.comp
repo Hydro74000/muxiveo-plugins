@@ -10,6 +10,7 @@ layout (binding = 0) readonly buffer stat_blob { float stats[]; };
 layout (binding = 1) readonly buffer model_blob { float model[]; };   // 128 flottants par modèle
 layout (binding = 2) writeonly buffer w_blob { float weights[]; };    // (nby, nbx, 6) : 5 poids, écrêtage de R05
 layout (binding = 3) readonly buffer field_blob { vec2 field[]; };    // champ MC pleine résolution (blocs de 16 px)
+layout (binding = 4) readonly buffer net_blob { float delta[]; };     // réseau (nby, nbx, 6 : corrections, périodicité fine), si net_on
 
 layout (push_constant) uniform parameter
 {
@@ -59,17 +60,79 @@ layout (push_constant) uniform parameter
     float r05_clamp_cons; // ...et |MC - R1| du bloc sous ce seuil, ou R05 isolé (|R05 - R1| au moins ce multiple de |MC - R1|,
     float r05_clamp_iso;  // 0 : sans) sur source périodique (périodicité sous ce seuil, < 0 ; 0 : sans condition) : barreaux
     float r05_clamp_iso_perio; // texturés où R1 et MC s'écartent davantage sans se tromper
+    int net_on;           // scores corrigés par le réseau (sel_net.comp) et garde-fous à trois candidats concordants :
+    float net_abs;        // candidat écarté si son écart à R1 dépasse ce seuil...
+    float rb_ratio;       // ...Rbwd : et ce multiple de |MC - R1|...
+    float rb_mc_max;      // ...lui-même sous ce seuil ;
+    float r05_net_ratio;  // ...R05 : et ce multiple de |MC - R1| et de |NV - R1|...
+    float r05_net_mc_max; // ...eux-mêmes sous ces seuils
+    float r05_net_nv_max;
+    float mcp_q_rel;      // priorité MC avec le réseau : erreur bilatérale admise aussi sous cette part de |MC - R1| (motif contrasté)
 } p;
+
+const float NET_TEX = 10.f / 1023.f;   // réseau : texture minimale d'un motif répétitif (zones unies : 2 à 5 codes)
 
 float stat(int bx, int by, int k)
 {
     return stats[(clamp(by, 0, p.nby - 1) * p.nbx + clamp(bx, 0, p.nbx - 1)) * 14 + k];
 }
 
+// périodicité au quart de résolution : sur une zone presque unie (flou de mouvement, aplat), rapport de deux bruits
+float quarter_perio(int bx, int by)
+{
+    float v = min(stat(bx, by, 10), stat(bx, by, 11));
+    return p.net_on != 0 && stat(bx, by, 4) < NET_TEX ? 0.f : v;
+}
+
+float fine_perio(int bx, int by)
+{
+    return delta[(clamp(by, 0, p.nby - 1) * p.nbx + clamp(bx, 0, p.nbx - 1)) * 6 + 5];
+}
+
+// Part de la correction du réseau : entière sur un motif répétitif (bloc ou voisin), ou sur une texture nette au
+// mouvement bien expliqué. Ailleurs (flou de mouvement, zones découvertes), aucun candidat n'est juste : trancher y
+// pose un rectangle net là où le mélange des scores linéaires reste discret.
+float net_share(int bx, int by)
+{
+    float pe = 0.f;
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++)
+            pe = min(pe, min(fine_perio(bx + dx, by + dy), quarter_perio(bx + dx, by + dy)));
+    float motif = clamp((-pe - 0.1f) / 0.3f, 0.f, 1.f);
+    float tex = clamp(stat(bx, by, 4) * 1023.f / 8.f - 1.f, 0.f, 1.f);
+    return max(motif, tex * clamp(2.f - stat(bx, by, 9) / 12.f, 0.f, 1.f));
+}
+
+// champ MC bien expliqué : erreur bilatérale faible, dans l'absolu ou (réseau) face à l'écart entre MC et R1 et à la
+// texture (erreur de l'ordre de la texture : motif calé sur la période voisine) ; jamais ainsi près d'un bord que le
+// mouvement voisin traverse : ce qui entre dans le cadre n'a pas de correspondance
+bool mc_explained(int bx, int by)
+{
+    float q = stat(bx, by, 9);
+    if (q < p.mcp_q)
+        return true;
+    if (q >= p.mcp_q_rel * min(stat(bx, by, 1), stat(bx, by, 4)) * 1023.f)
+        return false;
+    vec2 reach = vec2(0.f);
+    for (int dy = -2; dy <= 2; dy++)
+        for (int dx = -2; dx <= 2; dx++)
+        {
+            int mx = clamp(((bx + dx) * p.block + p.block / 2) / 16, 0, p.mc_bw - 1);
+            int my = clamp(((by + dy) * p.block + p.block / 2) / 16, 0, p.mc_bh - 1);
+            reach = max(reach, abs(field[my * p.mc_bw + mx]));
+        }
+    vec2 lo = vec2(float(bx * p.block), float(by * p.block));
+    vec2 hi = vec2(float(p.w), float(p.h)) - lo - float(p.block);
+    return all(greaterThanEqual(min(lo, hi), reach));
+}
+
 // condition « priorité MC » d'un bloc (statistiques du bloc seul)
 bool mc_prio_at(int bx, int by)
 {
-    return min(stat(bx, by, 10), stat(bx, by, 11)) < p.mcp_perio && stat(bx, by, 9) < p.mcp_q && stat(bx, by, 1) > p.mcp_dis
+    float perio = quarter_perio(bx, by);
+    if (p.net_on != 0)
+        perio = stat(bx, by, 4) < NET_TEX ? 0.f : min(perio, fine_perio(bx, by));   // motif fin, invisible au niveau réduit
+    return perio < p.mcp_perio && mc_explained(bx, by) && stat(bx, by, 1) > p.mcp_dis
            && stat(bx, by, 12) < p.mcp_obmc;
 }
 
@@ -145,11 +208,14 @@ void main()
     if ((p.cands & 16) != 0) slot[k++] = 4;
     float logit[5];
     float mx = -3.4e38f;
+    float share = p.net_on != 0 ? net_share(bx, by) : 0.f;
     for (int c = 0; c < k; c++)
     {
         float z = model[p.offset + 112 + c];
         for (int i = 0; i < p.nfeat; i++)
             z += model[p.offset + 32 + c * p.nfeat + i] * ((f[i] - model[p.offset + i]) / model[p.offset + 16 + i]);
+        if (p.net_on != 0)
+            z += share * delta[(by * p.nbx + bx) * 6 + slot[c]];
         logit[c] = z;
         mx = max(mx, z);
     }
@@ -225,10 +291,27 @@ void main()
     bool drop_r05 = (p.cands & 2) != 0 && p.r05_abs > 0.f && stat(bx, by, 0) > p.r05_abs
                     && stat(bx, by, 0) > p.r05_ratio * r05_cons
                     && (r05_max <= 0.f || r05_cons < r05_max);
+    // Rbwd aberrant face à R1 et MC concordants ; R05 isolé face à R1, MC et NV concordants : seulement là où le réseau
+    // agit (ailleurs, R1 et MC peuvent se tromper ensemble : zones découvertes)
+    bool drop_rb = false;
+    if (share > 0.f)
+    {
+        float d5 = stat(bx, by, 0);
+        float dm = stat(bx, by, 1);
+        float db = stat(bx, by, 2);
+        float dn = stat(bx, by, 3);
+        drop_rb = (p.cands & 8) != 0 && db > p.net_abs && db > p.rb_ratio * dm && dm < p.rb_mc_max;
+        drop_r05 = drop_r05 || ((p.cands & 18) == 18 && !drop_nv && d5 > p.net_abs && d5 > p.r05_net_ratio * max(dm, dn)
+                                && dm < p.r05_net_mc_max && dn < p.r05_net_nv_max);
+        mx = -3.4e38f;
+        for (int c = 0; c < k; c++)
+            if (!((drop_nv && slot[c] == 4) || (drop_r05 && slot[c] == 1) || (drop_rb && slot[c] == 3)))
+                mx = max(mx, logit[c]);
+    }
     float sum = 0.f;
     for (int c = 0; c < k; c++)
     {
-        logit[c] = ((drop_nv && slot[c] == 4) || (drop_r05 && slot[c] == 1)) ? 0.f : exp(logit[c] - mx);
+        logit[c] = ((drop_nv && slot[c] == 4) || (drop_r05 && slot[c] == 1) || (drop_rb && slot[c] == 3)) ? 0.f : exp(logit[c] - mx);
         sum += logit[c];
     }
     int o = (by * p.nbx + bx) * 6;
@@ -260,7 +343,7 @@ void main()
     bool mc_prio = p.mcp_perio < 0.f && p.mc_bw > 0 && mc_prio_full(bx, by);
     // prolongement : bloc voisin d'une zone retenue (motif moins net, bord de la zone : le gravier du toit au-dessus du
     // bardage), MC bien expliqué et cohérent, nettement différent de R1
-    if (!mc_prio && p.mcp_perio < 0.f && p.mc_bw > 0 && p.mcp_dil > 0 && stat(bx, by, 9) < p.mcp_q
+    if (!mc_prio && p.mcp_perio < 0.f && p.mc_bw > 0 && p.mcp_dil > 0
         && stat(bx, by, 12) < p.mcp_obmc && stat(bx, by, 1) > p.mcp_dis_ext)
     {
         int cnt = 0;
@@ -272,7 +355,8 @@ void main()
                 if ((dx != 0 || dy != 0) && xx >= 0 && yy >= 0 && xx < p.nbx && yy < p.nby && mc_prio_full(xx, yy))
                     cnt++;
             }
-        mc_prio = cnt >= p.mcp_dil;
+        // réseau : un trou de la zone (au moins 5 voisins retenus) la suit même mal expliqué (changement de lumière)
+        mc_prio = cnt >= (mc_explained(bx, by) ? p.mcp_dil : p.net_on != 0 ? 5 : 9);
     }
     if (mc_prio)
     {

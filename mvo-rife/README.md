@@ -22,11 +22,22 @@ Muxiveo : l'application retient la version la plus récente dont le contrat (`--
 - **Traitement en 16 bits** (`--work-depth 16`, entrée 10 bits 4:2:0) : débruitage, interpolation et netteté s'enchaînent
   sans arrondi intermédiaire ; la trame est arrondie une seule fois, à l'écriture (10 bits, ou 8 avec
   `--output-depth 8`), avec un tramage de ±½ code en 10 bits. Les codes non modifiés sont rendus exactement.
-- Sans ces options, sorties identiques à la 1.15.1.
+- Sans ces options, étages de débruitage et de netteté identiques à la 1.15.1.
 - **Modèle `rife-v4.15-mvo2`** : mvo1 réappris avec deux déformations finales bicubiques ; grain et détail fin de la
   source mieux conservés sur les images interpolées. Fin du réseau en une passe (`mvo.WarpBlend`), images bornées à
   [0, 1] à l'entrée du réseau comme à l'apprentissage (`mvo.Clamp`) ; sur-blancs et couleurs hors gamut de la source
-  conservés en sortie. Autres modèles inchangés au bit près.
+  conservés en sortie.
+- **Sélecteur de mvo2** : petit réseau par bloc (section `network` de `selector.txt`, format 2, actif avec ce seul
+  modèle) ajouté aux scores linéaires ; il compare aussi les candidats entre eux, leur contraste et celui des sources, et
+  mesure les motifs fins (2 à 24 px) en pleine résolution, invisibles au quart de résolution. Lames, barreaux et façades
+  quadrillées suivent leur mouvement réel ; priorité MC étendue aux motifs très contrastés. Sa correction ne s'applique
+  qu'aux motifs répétitifs et aux textures nettes ; ailleurs (zones unies, flou de bougé), le choix linéaire est gardé.
+  Là où le mélange de deux candidats décalés effacerait des lames ou des montants, un seul est retenu pour la zone
+  (si son mouvement est bien expliqué).
+- **Compensation de mouvement, tous les modèles hybrides** : un groupe de blocs resté calé sur la période voisine d'un
+  motif répétitif est ramené au mouvement dominant du voisinage, seulement à coût presque égal ou meilleur.
+- **Passes de l'hybride allégées** (dépôt du flux NVIDIA cumulé par groupe, luminance des sources réutilisée, sommes
+  regroupées) : le nouveau sélecteur ne coûte rien de plus que l'ancien.
 - TensorRT réservé aux modèles livrés : `flownet.param` et `flownet.bin` doivent porter les empreintes de
   `models.json`, sinon Vulkan (`auto`) ou refus (`tensorrt`). Un dossier homonyme aux poids différents donnait
   l'image de l'extension, pas la sienne.
@@ -267,7 +278,8 @@ zone par zone, le mélange des candidats calculés pour chaque image :
 - Poids appris par famille de modèle RIFE (`rife-v4.6`, `rife-v4.15`, `rife-v4.15-mvo1`), avec et sans flux
   NVIDIA, et par bande de taille de bloc quand c'est utile : fichier de données `selector/selector.txt`, livré
   dans `rife-models/selector.txt` et lu au lancement (format : `src/selector_weights.h` ; autre fichier :
-  `--selector-weights`). Améliorer le sélecteur revient à remplacer ce fichier. Fichier absent ou invalide :
+  `--selector-weights`). `rife-v4.15-mvo2` y ajoute un réseau de 102 entrées par bloc (section `network`,
+  `src/shaders/sel_net.comp`). Améliorer le sélecteur revient à remplacer ce fichier. Fichier absent ou invalide :
   règle fixe, raison affichée sur la ligne `info: moteur` ; `--ultra` est alors refusé (code 3).
 - `--ultra` ajoute le candidat Rbwd (une inférence RIFE de plus, environ 1,5 × le temps du préréglage
   Qualité) ; exige le moteur hybride et le sélecteur, incompatible avec `--uhd` et `--tta`.

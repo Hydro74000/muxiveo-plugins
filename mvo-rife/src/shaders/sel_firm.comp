@@ -1,0 +1,140 @@
+// Muxiveo — sélecteur : choix d'un seul candidat. Deux candidats nets mais décalés d'une demi-période (lames, barreaux)
+// donnent une moyenne grise : là où le mélange des poids effacerait les contours d'un motif répétitif, le vote des
+// blocs voisins en désigne un, le même pour toute la zone. Structure isolée (montant de fenêtre) que MC explique bien :
+// de même, au profit de MC seul. MC jamais imposé sur une couture de son champ ; ailleurs, poids inchangés.
+// Énergie des contours du mélange, exacte : somme(w_i G_i) - somme(i < j ; w_i w_j D_ij), mesurée par sel_pairs.comp.
+
+#version 450
+
+layout (binding = 0) readonly buffer in_blob { float win[]; };       // (nby, nbx, 6), sel_weights.comp
+layout (binding = 1) readonly buffer pair_blob { float pairs[]; };   // (nby, nbx, 45), sel_pairs.comp
+layout (binding = 2) readonly buffer stat_blob { float stats[]; };   // (nby, nbx, 14), sel_stats.comp
+layout (binding = 3) writeonly buffer out_blob { float wout[]; };    // (nby, nbx, 6)
+layout (binding = 4) readonly buffer field_blob { vec2 field[]; };   // champ MC pleine résolution (blocs de 16 px)
+
+layout (push_constant) uniform parameter
+{
+    int nbx;
+    int nby;
+    int radius;      // rayon du vote (blocs)
+    float loss_lo;   // part de l'énergie des contours effacée par le mélange : début...
+    float loss_hi;   // ...et fin de la transition vers le choix unique
+    float tex_min;   // texture minimale d'un motif
+    float mc_bonus;  // voix de MC multipliées là où son champ est cohérent (désaccord des prédictions OBMC...
+    float mc_obmc;   // ...sous ce seuil, codes)
+    int block;
+    int mc_bw;       // dimensions du champ MC (0 : absent)
+    int mc_bh;
+    float seam_px;   // saut entre vecteurs voisins au-delà duquel MC a une couture (px)
+    float mc_q;      // MC bien expliqué : erreur bilatérale sous ce seuil (codes)...
+    float mc_q_rel;  // ...ou, sur un motif, sous cette part de |MC - R1| et de la texture
+} p;
+
+const int PA[10] = int[10](0, 0, 0, 0, 1, 1, 1, 2, 2, 3);
+const int PB[10] = int[10](1, 2, 3, 4, 2, 3, 4, 3, 4, 4);
+
+int cell(int bx, int by) { return clamp(by, 0, p.nby - 1) * p.nbx + clamp(bx, 0, p.nbx - 1); }
+
+// part de motif répétitif d'un bloc (périodicité fine ou au quart de résolution, sur texture suffisante) ; nulle si MC
+// n'explique pas le bloc : dans un grand mouvement flou, aucun candidat n'est juste et leur mélange reste préférable
+float motif(int c)
+{
+    if (stats[c * 14 + 4] < p.tex_min)
+        return 0.f;
+    float q = stats[c * 14 + 9];
+    if (q >= p.mc_q && q >= p.mc_q_rel * min(stats[c * 14 + 1], stats[c * 14 + 4]) * 1023.f)
+        return 0.f;
+    float pe = min(min(pairs[c * 45 + 22], pairs[c * 45 + 23]), min(stats[c * 14 + 10], stats[c * 14 + 11]));
+    return clamp((-pe - 0.1f) / 0.3f, 0.f, 1.f);
+}
+
+// couture du champ MC (îlot calé sur la période voisine) dans le bloc ou à moins d'un demi-bloc de lui
+bool torn(int bx, int by)
+{
+    if (p.mc_bw <= 0)
+        return true;
+    int x0 = max((bx * p.block - p.block / 2) / 16, 0);
+    int y0 = max((by * p.block - p.block / 2) / 16, 0);
+    int x1 = min(((bx + 1) * p.block + p.block / 2 - 1) / 16, p.mc_bw - 1);
+    int y1 = min(((by + 1) * p.block + p.block / 2 - 1) / 16, p.mc_bh - 1);
+    float gap = 0.f;
+    for (int y = y0; y <= y1; y++)
+        for (int x = x0; x <= x1; x++)
+        {
+            vec2 v = field[y * p.mc_bw + x];
+            if (x < x1)
+            {
+                vec2 d = abs(field[y * p.mc_bw + x + 1] - v);
+                gap = max(gap, max(d.x, d.y));
+            }
+            if (y < y1)
+            {
+                vec2 d = abs(field[(y + 1) * p.mc_bw + x] - v);
+                gap = max(gap, max(d.x, d.y));
+            }
+        }
+    return gap >= p.seam_px;
+}
+
+// part d'un bloc dans le vote : motif répétitif, ou structure isolée bien expliquée par MC
+float share(int c)
+{
+    return stats[c * 14 + 4] >= p.tex_min && stats[c * 14 + 9] < p.mc_q ? 1.f : motif(c);
+}
+
+void main()
+{
+    int bx = int(gl_GlobalInvocationID.x);
+    int by = int(gl_GlobalInvocationID.y);
+    if (bx >= p.nbx || by >= p.nby)
+        return;
+    int c = cell(bx, by);
+    // poids tels que l'interpolation entre centres de blocs les mélange : moyenne 3 × 3
+    float m[5] = float[5](0.f, 0.f, 0.f, 0.f, 0.f);
+    float part = 0.f;
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            int n = cell(bx + dx, by + dy);
+            float g = float((2 - abs(dx)) * (2 - abs(dy))) / 16.f;
+            for (int s = 0; s < 5; s++)
+                m[s] += g * win[n * 6 + s];
+            part = max(part, motif(n));
+        }
+    bool isolated = part < share(c);
+    part = max(part, share(c));
+    float firm = 0.f;
+    if (part > 0.f)
+    {
+        float whole = 1e-9f;
+        float lost = 0.f;
+        for (int s = 0; s < 5; s++)
+            whole += m[s] * pairs[c * 45 + 34 + s];
+        for (int k = 0; k < 10; k++)
+            lost += m[PA[k]] * m[PB[k]] * pairs[c * 45 + 24 + k];
+        firm = part * smoothstep(p.loss_lo, p.loss_hi, lost / whole);
+    }
+    int best = 0;
+    if (firm > 0.f)
+    {
+        float v[5] = float[5](0.f, 0.f, 0.f, 0.f, 0.f);
+        for (int dy = -p.radius; dy <= p.radius; dy++)
+            for (int dx = -p.radius; dx <= p.radius; dx++)
+            {
+                int n = cell(bx + dx, by + dy);
+                float g = share(n);
+                for (int s = 0; s < 5; s++)
+                    v[s] += g * win[n * 6 + s] * (s == 2 && stats[n * 14 + 12] < p.mc_obmc ? p.mc_bonus : 1.f);
+            }
+        v[4] = 0.f;   // flux NVIDIA : coutures fréquentes sur les motifs, jamais seul
+        for (int s = 1; s < 5; s++)
+            if (v[s] > v[best])
+                best = s;
+        // couture : le mélange la masque, poids gardés ; structure isolée : MC seul sait la placer
+        if (best == 2 ? torn(bx, by) : isolated)
+            firm = 0.f;
+    }
+    for (int s = 0; s < 5; s++)
+        wout[c * 6 + s] = mix(win[c * 6 + s], s == best ? 1.f : 0.f, firm);
+    wout[c * 6 + 5] = win[c * 6 + 5];
+}

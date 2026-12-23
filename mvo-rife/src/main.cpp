@@ -831,7 +831,8 @@ static int print_capabilities(const Options& o, const fs::path& exe_dir)
     std::sort(models.begin(), models.end());
     std::vector<SelectorModel> weights;
     std::string weights_error;
-    const bool weights_ok = load_selector_weights(selector_weights_path(o, exe_dir), weights, weights_error);
+    std::vector<SelectorNetwork> networks;
+    const bool weights_ok = load_selector_weights(selector_weights_path(o, exe_dir), weights, networks, weights_error);
 
     std::string json = "{\"name\": \"muxiveo-rife\", \"version\": \"" MUXIVEO_RIFE_VERSION "\", \"contract\": "
                        + std::to_string(MUXIVEO_RIFE_CONTRACT) + ", \"ncnn\": \"" + json_escape(MUXIVEO_RIFE_NCNN_VERSION)
@@ -853,6 +854,9 @@ static int print_capabilities(const Options& o, const fs::path& exe_dir)
     const std::vector<std::string> families = selector_families(weights);
     for (size_t i = 0; i < families.size(); i++)
         json += std::string(i ? ", " : "") + "\"" + json_escape(families[i]) + "\"";
+    json += "], \"networks\": [";
+    for (size_t i = 0; i < networks.size(); i++)
+        json += std::string(i ? ", " : "") + "\"" + json_escape(networks[i].family) + "\"";
     json += "]}";
     // Restauration : niveaux et graphes présents (<exe>/restore-models/<nom>/r2_{flow,body}.ncnn.{param,bin})
     std::vector<std::string> restore_models;
@@ -1336,9 +1340,10 @@ static int run(const Options& o, const fs::path& exe_dir)
         sel_family += "mvo";
     // poids lus seulement quand le sélecteur sert ; illisibles : règle fixe (Ultra, qui l'exige, est refusé)
     std::vector<SelectorModel> sel_weights;
+    std::vector<SelectorNetwork> sel_networks;
     std::string sel_weights_status;
     const bool want_selector = o.engine == "hybrid" && o.selector == "auto" && !o.uhd;
-    if (want_selector && !load_selector_weights(selector_weights_path(o, exe_dir), sel_weights, sel_weights_status))
+    if (want_selector && !load_selector_weights(selector_weights_path(o, exe_dir), sel_weights, sel_networks, sel_weights_status))
     {
         sel_weights_status = "poids indisponibles : " + sel_weights_status;
         if (o.ultra)
@@ -1347,7 +1352,13 @@ static int run(const Options& o, const fs::path& exe_dir)
             return EXIT_GPU;
         }
     }
-    engine.set_selector(want_selector, sel_family, std::move(sel_weights));
+    // réseau correcteur des scores : propre à une variante affinée (« -mvo2 ») dont les images le demandent
+    SelectorNetwork sel_network;
+    if (model_name.find("-mvo2") != std::string::npos)
+        for (SelectorNetwork& n : sel_networks)
+            if (n.family == sel_family + "2")
+                sel_network = std::move(n);
+    engine.set_selector(want_selector, sel_family, std::move(sel_weights), std::move(sel_network));
     engine.set_ultra(o.ultra);
     const bool needs_gpu = ra != rb || o.roundtrip;
     // moteur hybride : second réseau à flux demi-résolution (padding x2) pour les grands mouvements
@@ -1468,7 +1479,8 @@ static int run(const Options& o, const fs::path& exe_dir)
             extra = " | grands mouvements : " + large_motion_status;
             const std::string weights = engine.selector_weights_family();
             const std::string label = std::string(weights.rfind("v46", 0) == 0 ? "v4.6" : "v4.15")
-                                      + (weights.size() > 3 && weights.compare(weights.size() - 3, 3, "mvo") == 0 ? " MVO" : "");
+                                      + (weights.size() > 3 && weights.compare(weights.size() - 3, 3, "mvo") == 0 ? " MVO" : "")
+                                      + (engine.selector_network() ? "2" : "");
             extra += engine.selector() ? std::string(" | sélecteur : appris (") + label
                                              + (weights != sel_family ? ", poids de repli" : "")
                                              + (o.ultra ? ", Ultra" : "") + ")"

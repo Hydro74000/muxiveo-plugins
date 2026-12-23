@@ -1,0 +1,182 @@
+// Muxiveo — sélecteur : correction, par un petit réseau, des scores du modèle linéaire (sel_weights.comp), par bloc.
+// Indices (ordre de l'apprentissage) : les 15 du modèle linéaire, tous candidats confondus ; écarts efficaces entre
+// candidats, deux à deux ; erreur bilatérale du champ MC, périodicités, désaccord OBMC, pire quart de bloc de R05 ;
+// puis moyenne, maximum et minimum 3 × 3 de 16 de ces cartes ; contraste horizontal et vertical de chaque candidat
+// rapporté à celui des sources (bloc, puis moyenne 3 × 3) ; périodicité fine (h, v, moyenne et minimum 3 × 3). Tout
+// indice qui dépend d'un candidat absent vaut 0 une fois normalisé. Deux couches cachées (ReLU), 5 sorties (R1, R05,
+// MC, Rbwd, NV).
+
+#version 450
+
+layout (binding = 0) readonly buffer stat_blob { float stats[]; };    // (nby, nbx, 14), sel_stats.comp
+layout (binding = 1) readonly buffer pair_blob { float pairs[]; };    // (nby, nbx, 45), sel_pairs.comp
+layout (binding = 2) readonly buffer net_blob { vec4 net[]; };        // engine.cpp : lignes complétées à un multiple de 4
+layout (binding = 3) writeonly buffer out_blob { float outd[]; };     // (nby, nbx, 6) : 5 corrections, périodicité fine
+
+layout (push_constant) uniform parameter
+{
+    int nbx;
+    int nby;
+    int w;           // image utile
+    int h;
+    int block;
+    int cands;       // bits : 1 R1, 2 R05, 4 MC, 8 Rbwd, 16 NV
+    float scale;     // log2(bloc / 16)
+    int nh;          // largeur des couches cachées (au plus 64)
+} p;
+
+const int NIN = 102;
+const int ROW = 26;   // vec4 par ligne d'indices
+const int PA[10] = int[10](0, 0, 0, 0, 1, 1, 1, 2, 2, 3);
+const int PB[10] = int[10](1, 2, 3, 4, 2, 3, 4, 3, 4, 4);
+
+bool has(int c) { return (p.cands & (1 << c)) != 0; }
+
+int cell(int bx, int by) { return clamp(by, 0, p.nby - 1) * p.nbx + clamp(bx, 0, p.nbx - 1); }
+
+float code_log(float v) { return log(1.f + clamp(v, 0.f, 200.f)); }
+
+// carte k du voisinage : écarts à R1 (0 à 3), écarts efficaces (4 à 13), erreur bilatérale (14), désaccord OBMC (15)
+float map_at(int c, int k)
+{
+    if (k < 4)
+        return log(stats[c * 14 + k] + 1e-3f);
+    if (k < 14)
+        return log(1.f + pairs[c * 45 + k - 4] * 1023.f);
+    return code_log(stats[c * 14 + (k == 14 ? 9 : 12)]);
+}
+
+// contraste du candidat (k : 0 à 4 horizontal, 5 à 9 vertical) face à celui des sources, échelle logarithmique
+float contrast_at(int c, int k)
+{
+    return log((1.f + pairs[c * 45 + 10 + k] * 1023.f) / (1.f + pairs[c * 45 + 20 + k / 5] * 1023.f));
+}
+
+bool map_valid(int k)
+{
+    if (k < 4)
+        return has(k + 1);
+    if (k < 14)
+        return has(PA[k - 4]) && has(PB[k - 4]);
+    return k < 16 || has((k - 16) % 5);
+}
+
+shared float f[4 * ROW];
+shared float a[64];
+shared float b[64];
+
+float net_at(int row, int i) { return net[row + (i >> 2)][i & 3]; }
+
+void put(int i, bool ok, float v)
+{
+    f[i] = ok ? clamp((v - net_at(0, i)) / net_at(ROW, i), -6.f, 6.f) : 0.f;
+}
+
+// un groupe de 64 invocations par bloc : une carte, un indice ou un neurone chacune
+void main()
+{
+    int bx = int(gl_WorkGroupID.x);
+    int by = int(gl_WorkGroupID.y);
+    int lid = int(gl_LocalInvocationIndex);
+    int c = cell(bx, by);
+    if (lid >= 62)
+        f[NIN + lid - 62] = 0.f;   // complément de la dernière ligne
+    if (lid < 26)
+    {
+        // cartes 0 à 15, puis contrastes (16 à 25) : valeur du bloc et résumé 3 × 3
+        float mid = 0.f;
+        float sum = 0.f;
+        float hi = -3.4e38f;
+        float lo = 3.4e38f;
+        for (int k = 0; k < 9; k++)
+        {
+            int n = cell(bx + k % 3 - 1, by + k / 3 - 1);
+            float v = lid < 16 ? map_at(n, lid) : contrast_at(n, lid - 16);
+            mid = k == 4 ? v : mid;
+            sum += v;
+            hi = max(hi, v);
+            lo = min(lo, v);
+        }
+        bool ok = map_valid(lid);
+        if (lid < 16)
+        {
+            put(lid < 4 ? lid : lid < 14 ? 11 + lid : lid == 14 ? 25 : 28, ok, mid);
+            if (lid < 4)
+                put(7 + lid, ok, hi);
+            put(30 + lid, ok, sum / 9.f);
+            put(46 + lid, ok, hi);
+            put(62 + lid, ok, lo);
+        }
+        else
+        {
+            put(62 + lid, ok, mid);
+            put(72 + lid, ok, sum / 9.f);
+        }
+    }
+    else if (lid < 31)
+    {
+        int k = lid - 26;   // texture, écart des sources, luminance ; incohérence et amplitude NVOF
+        put(k < 3 ? 4 + k : 8 + k, k < 3 || has(4), log(stats[c * 14 + 4 + k] + 1e-3f));
+    }
+    else if (lid == 31)
+    {
+        int x0 = bx * p.block;
+        int y0 = by * p.block;
+        int hblk = p.block / 2;
+        put(13, true, (x0 < hblk || y0 < hblk || p.w - min(x0 + p.block, p.w) < hblk || p.h - min(y0 + p.block, p.h) < hblk) ? 1.f : 0.f);
+        put(14, true, p.scale);
+        put(26, true, stats[c * 14 + 10]);
+        put(27, true, stats[c * 14 + 11]);
+        put(29, has(1), log(1.f + max(stats[c * 14 + 13], 0.f) * 1023.f));
+    }
+    else if (lid == 32)
+    {
+        float sum = 0.f;
+        float lo = 0.f;
+        for (int k = 0; k < 9; k++)
+        {
+            int e = cell(bx + k % 3 - 1, by + k / 3 - 1) * 45 + 22;
+            float m = min(pairs[e], pairs[e + 1]);
+            sum += m / 9.f;
+            lo = min(lo, m);
+        }
+        float h = pairs[c * 45 + 22];
+        float v = pairs[c * 45 + 23];
+        put(98, true, h);
+        put(99, true, v);
+        put(100, true, sum);
+        put(101, true, lo);
+        outd[c * 6 + 5] = min(h, v);
+    }
+    barrier();
+    // couche : une ligne de poids par neurone, puis les biais
+    int o = 2 * ROW;
+    int nh4 = (p.nh + 3) / 4;
+    a[lid] = 0.f;
+    b[lid] = 0.f;
+    if (lid < p.nh)
+    {
+        float z = net_at(o + ROW * p.nh, lid);
+        for (int i = 0; i < ROW; i++)
+            z += dot(net[o + lid * ROW + i], vec4(f[4 * i], f[4 * i + 1], f[4 * i + 2], f[4 * i + 3]));
+        a[lid] = max(z, 0.f);
+    }
+    barrier();
+    o += ROW * p.nh + nh4;
+    if (lid < p.nh)
+    {
+        float z = net_at(o + nh4 * p.nh, lid);
+        for (int i = 0; i < nh4; i++)
+            z += dot(net[o + lid * nh4 + i], vec4(a[4 * i], a[4 * i + 1], a[4 * i + 2], a[4 * i + 3]));
+        b[lid] = max(z, 0.f);
+    }
+    barrier();
+    o += nh4 * p.nh + nh4;
+    if (lid < 5)
+    {
+        float z = net_at(o + nh4 * 5, lid);
+        for (int i = 0; i < nh4; i++)
+            z += dot(net[o + lid * nh4 + i], vec4(b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]));
+        outd[c * 6 + lid] = z;
+    }
+}

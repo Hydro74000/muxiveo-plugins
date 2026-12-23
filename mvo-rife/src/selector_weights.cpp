@@ -40,9 +40,11 @@ bool read_floats(std::istringstream& in, float* dst, int count)
 
 }   // namespace
 
-bool load_selector_weights(const std::filesystem::path& path, std::vector<SelectorModel>& models, std::string& error)
+bool load_selector_weights(const std::filesystem::path& path, std::vector<SelectorModel>& models,
+                           std::vector<SelectorNetwork>& networks, std::string& error)
 {
     models.clear();
+    networks.clear();
     std::ifstream file(path);
     if (!file)
     {
@@ -53,14 +55,19 @@ bool load_selector_weights(const std::filesystem::path& path, std::vector<Select
     int line_no = 0;
     bool header = false;
     SelectorModel* current = nullptr;
+    SelectorNetwork* net = nullptr;   // réseau en cours de lecture (exclusif de current)
+    int net_rows = 0;                 // mu, sd, puis les trois couches
     int weights_read = 0;
     bool mu = false, sd = false, bias = false;
     auto fail = [&](const std::string& what) {
         error = "ligne " + std::to_string(line_no) + " : " + what;
         models.clear();
+        networks.clear();
         return false;
     };
-    auto complete = [&]() { return !current || (mu && sd && bias && weights_read == current->ncand); };
+    auto complete = [&]() {
+        return net ? net_rows == 5 : !current || (mu && sd && bias && weights_read == current->ncand);
+    };
     while (std::getline(file, line))
     {
         line_no++;
@@ -76,8 +83,8 @@ bool load_selector_weights(const std::filesystem::path& path, std::vector<Select
             std::string v;
             if (key != "muxiveo-rife-selector" || !(in >> v) || !parse_int64_strict(v, 0, 1000, version))
                 return fail("en-tête « muxiveo-rife-selector <version> » attendu");
-            if (version != SELECTOR_WEIGHTS_FORMAT)
-                return fail("format " + v + " non pris en charge (" + std::to_string(SELECTOR_WEIGHTS_FORMAT) + " attendu)");
+            if (version < 1 || version > SELECTOR_WEIGHTS_FORMAT)
+                return fail("format " + v + " non pris en charge (" + std::to_string(SELECTOR_WEIGHTS_FORMAT) + " au plus)");
             header = true;
             continue;
         }
@@ -112,8 +119,44 @@ bool load_selector_weights(const std::filesystem::path& path, std::vector<Select
             std::fill(std::begin(m.sd), std::end(m.sd), 1.f);
             models.push_back(m);
             current = &models.back();
+            net = nullptr;
             weights_read = 0;
             mu = sd = bias = false;
+            continue;
+        }
+        if (key == "network")
+        {
+            if (!complete())
+                return fail("modèle précédent incomplet");
+            SelectorNetwork n;
+            std::string nin, nh;
+            int64_t vin = 0, vh = 0;
+            if (!(in >> n.family >> nin >> nh) || !parse_int64_strict(nin, SELECTOR_NET_INPUTS, SELECTOR_NET_INPUTS, vin)
+                    || !parse_int64_strict(nh, 4, 64, vh))
+                return fail("network <famille> <102> <4 à 64> attendu");
+            n.nin = (int)vin;
+            n.nh = (int)vh;
+            networks.push_back(n);
+            net = &networks.back();
+            net_rows = 0;
+            current = nullptr;
+            continue;
+        }
+        if (net)
+        {
+            static const char* const ROWS[5] = {"mu", "sd", "layer", "layer", "layer"};
+            const int sizes[5] = {net->nin, net->nin, (net->nin + 1) * net->nh, (net->nh + 1) * net->nh, (net->nh + 1) * 5};
+            if (net_rows >= 5 || key != ROWS[net_rows])
+                return fail("entrée inattendue : " + key);
+            const size_t start = net->values.size();
+            net->values.resize(start + (size_t)sizes[net_rows]);
+            if (!read_floats(in, net->values.data() + start, sizes[net_rows]))
+                return fail(key + " : nombre de réels incorrect");
+            if (net_rows == 1)
+                for (size_t i = start; i < net->values.size(); i++)
+                    if (net->values[i] <= 0.f)
+                        return fail("sd nul ou négatif (réseau " + net->family + ")");
+            net_rows++;
             continue;
         }
         if (!current)
@@ -147,6 +190,7 @@ bool load_selector_weights(const std::filesystem::path& path, std::vector<Select
             {
                 error = "sd nul ou négatif (famille " + m.family + ")";
                 models.clear();
+                networks.clear();
                 return false;
             }
     return true;
