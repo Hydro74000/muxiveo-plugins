@@ -314,11 +314,11 @@ static const ncnn::Layer* find_warp_blend(const ncnn::Net& net)
 }
 
 // Fin séparable du réseau chargé (flux et masque lus à part, appliqués à d'autres images), nulle sinon : modèle sans
-// mvo.WarpBlend, ou dont flux et masque ne font qu'un tenseur.
+// mvo.WarpBlend, dont flux et masque ne font qu'un tenseur, ou qui retouche encore l'image ensuite.
 static const ncnn::Layer* final_blend(const ncnn::Net& net)
 {
     const ncnn::Layer* layer = find_warp_blend(net);
-    return layer && layer->bottoms.size() == 4 ? layer : nullptr;
+    return layer && layer->bottoms.size() == 4 && net.blobs()[layer->tops[0]].name == "out0" ? layer : nullptr;
 }
 
 // Même question sur le texte du graphe, avant chargement.
@@ -328,9 +328,13 @@ static bool has_separable_ending(const std::string& param)
     if (at == std::string::npos)
         return false;
     std::istringstream line(param.substr(at + 1, param.find('\n', at + 1) - at - 1));
-    std::string type, name;
-    int bottoms = 0;
-    return line >> type >> name >> bottoms && bottoms == 4;
+    std::string type, name, blob;
+    int bottoms = 0, tops = 0;
+    if (!(line >> type >> name >> bottoms >> tops) || bottoms != 4 || tops != 1)
+        return false;
+    for (int i = 0; i < bottoms + tops; i++)
+        line >> blob;
+    return blob == "out0";
 }
 
 // Réseau RIFE v4 (param + poids) ; uhd : flux à demi-résolution, graphe réécrit, sauf si `halved` est fourni et le

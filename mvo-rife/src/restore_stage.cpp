@@ -124,7 +124,7 @@ std::vector<uint16_t> RestoreStage::luma10(const std::vector<uint8_t>& frame) co
     return y;
 }
 
-bool RestoreStage::push(const uint8_t* frame)
+bool RestoreStage::push(const uint8_t* frame, bool shot_start)
 {
     if (!err.empty())
         return false;
@@ -132,7 +132,7 @@ bool RestoreStage::push(const uint8_t* frame)
     std::vector<uint8_t> buf = take_buffer(spare_src);
     std::copy(frame, frame + fmt.frame_bytes(), buf.begin());
     const std::vector<uint16_t> y = luma10(buf);
-    cuts_.push(y.data(), fmt.width, fmt.height, fmt.width);
+    cuts_.push(y.data(), fmt.width, fmt.height, fmt.width, shot_start);
     src[n_in] = std::move(buf);
     n_in++;
     // contre-pression : au-delà de max_hold trames tenues, attendre le GPU ; condition réévaluée dans pump, qui rend la main

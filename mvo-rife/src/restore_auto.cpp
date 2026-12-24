@@ -680,7 +680,7 @@ float residual_sigma_fx(const uint8_t* src, int bytes_per_sample, const uint16_t
 
 CutDetector::CutDetector(int past, int look, double factor, double floor) : past_(past), look_(look), factor_(factor), floor_(floor) {}
 
-void CutDetector::push(const uint16_t* y, int w, int h, std::ptrdiff_t stride)
+void CutDetector::push(const uint16_t* y, int w, int h, std::ptrdiff_t stride, bool known)
 {
     const int dw = w / 4, dh = h / 4;
     const std::vector<float> t = luma_float(y, w, h, stride);
@@ -691,7 +691,7 @@ void CutDetector::push(const uint16_t* y, int w, int h, std::ptrdiff_t stride)
         for (std::size_t i = 0; i < sm.size(); i++)
             s += std::fabs(sm[i] - prev_[i]);
     diff_.push_back(frames_ > 0 ? (float)(s / sm.size()) : 0.f);
-    cut_.push_back(frames_ == 0 ? 1 : 0);
+    cut_.push_back(frames_ == 0 || known ? 1 : 0);
     prev_ = std::move(sm);
     frames_++;
     decide();

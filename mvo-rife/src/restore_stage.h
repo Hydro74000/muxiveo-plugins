@@ -45,8 +45,8 @@ public:
     ~RestoreStage();
     // net : réseau configuré pour le format ; fmt : format des trames (8 à 16 bits, 4:2:0, 4:2:2 ou 4:4:4).
     bool init(RestoreNet* net, const FrameFormat& fmt, const ColorParams& color, const RestoreOptions& opt, std::string& error);
-    // Trame brute (frame_bytes octets, tampon recopié). Faux en cas d'erreur (error()).
-    bool push(const uint8_t* frame);
+    // Trame brute (frame_bytes octets, tampon recopié), shot_start : début de plan annoncé. Faux en cas d'erreur (error()).
+    bool push(const uint8_t* frame, bool shot_start = false);
     // Fin du flux : toutes les trames restantes deviennent disponibles.
     bool finish();
     // Prochaine trame restaurée (format d'entrée, tampon padded_frame_bytes), si disponible.

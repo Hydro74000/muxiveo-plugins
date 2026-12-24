@@ -275,3 +275,16 @@ def test_restore_never_goes_beyond_the_source():
         i = j + size
     for a, b, r in zip(leger, fort, raw):
         assert np.all(np.abs(a - r) <= np.abs(b - r) + 1)  # arrondis
+
+
+def test_upstream_cut_is_obeyed_by_restoration_and_interpolation():
+    """Début de plan annoncé au milieu d'un défilement continu : aucune voisine prise de l'autre côté, aucune image mêlée."""
+    head, *frames = _source().split(b"FRAME\n")
+    data = lambda marked: head + b"".join((b"FRAME XMVOCUT\n" if marked and i == 15 else b"FRAME\n") + f for i, f in enumerate(frames))  # noqa: E731
+    args = ("--factor", "2", "--restore", "fort", "--scene-marks")
+    plain, marked = _run(data(False), *args)[0], _run(data(True), *args)[0]
+    assert len(plain) == len(marked) == 2 * N
+    assert np.array_equal(marked[29], marked[28]) and not np.array_equal(plain[29], plain[28])
+    # plan coupé en deux : la première moitié ne dépend plus de la seconde
+    alone = _run(head + b"".join(b"FRAME\n" + f for f in frames[:15]), *args)[0]
+    assert np.array_equal(marked[28], alone[28]) and not np.array_equal(plain[28], alone[28])

@@ -20,6 +20,7 @@ except ModuleNotFoundError as missing:   # scipy : seuls les tests confrontés �
     if missing.name != "scipy":
         raise
     oracle = None
+needs_oracle = pytest.mark.skipif(oracle is None, reason="scipy requis par l'oracle")
 
 RIFE_BIN = os.environ.get("MUXIVEO_RIFE_BIN") or shutil.which("muxiveo-rife") or ""
 
@@ -85,6 +86,7 @@ def _pattern(w: int, h: int, depth: int, full: bool, seed: int = 0, shift: float
     return luma, u, c
 
 
+@needs_oracle
 @pytest.mark.parametrize("w,h,depth,full,siting,k", [
     (640, 360, 10, False, "topleft", 1.0),
     (640, 360, 10, False, "left", 3.0),
@@ -93,8 +95,6 @@ def _pattern(w: int, h: int, depth: int, full: bool, seed: int = 0, shift: float
     (640, 360, 8, True, "topleft", 1.5),
 ])
 def test_matches_the_oracle(w, h, depth, full, siting, k):
-    if oracle is None:
-        pytest.skip("scipy requis")
     y, u, v = _pattern(w, h, depth, full)
     r = _run([(y, u, v)], depth, "--factor", "1", "--sharpen", str(k), "--range", "full" if full else "limited",
              "--chroma-loc", siting)
@@ -137,6 +137,7 @@ def _clip(n: int = 6, w: int = 320, h: int = 192) -> list[Planes]:
     return frames
 
 
+@needs_oracle
 def test_every_emitted_frame_is_sharpened_and_nothing_else_changes():
     w, h = 320, 192
     clip = _clip()
@@ -191,14 +192,12 @@ def test_output_depth_8_on_flat_codes(full, siting, token, work):
         assert np.abs(per_code - reachable[None, None, :, None])[:, :, ~exact].max() < 1.5 + 1e-6
 
 
-def test_output_depth_8_is_the_last_step(tmp_path):
+def test_output_depth_8_is_the_last_step():
     """Une seule réduction : mêmes trames 10 bits que sans l'option, réduites après tous les traitements."""
     w, h = 320, 192
     common = ("--factor", "2", "--sharpen", "2", "--range", "limited", "--chroma-loc", "topleft")
     _, ten = _frames(_run(_clip(), 10, *common).stdout, w, h, 10)
-    stats = tmp_path / "s.jsonl"
-    data = _run(_clip(), 10, *common, "--output-depth", "8", "--transfer", "pq", "--frame-statistics", str(stats)).stdout
-    _, eight = _frames(data, w, h, 8)
+    _, eight = _frames(_run(_clip(), 10, *common, "--output-depth", "8").stdout, w, h, 8)
     assert len(ten) == len(eight)
     off_grid = 0.0
     for a, b in zip(ten, eight):
@@ -208,6 +207,15 @@ def test_output_depth_8_is_the_last_step(tmp_path):
             assert (q[exact] == p[exact] >> 2).all()
             off_grid = max(off_grid, float((~exact).mean()))
     assert off_grid > 0.5
+
+
+@needs_oracle
+def test_statistics_describe_the_picture_written_in_8_bits(tmp_path):
+    w, h = 320, 192
+    stats = tmp_path / "s.jsonl"
+    data = _run(_clip(), 10, "--factor", "2", "--sharpen", "2", "--range", "limited", "--chroma-loc", "topleft", "--output-depth", "8",
+                "--transfer", "pq", "--frame-statistics", str(stats)).stdout
+    _, eight = _frames(data, w, h, 8)
     frames = [json.loads(line) for line in stats.read_text().splitlines() if '"frame"' in line]
     fmt = oracle.Fmt(w, h, depth=8)
     peak = max(oracle.MaxRGB(fmt, eight[0][1], eight[0][2])(eight[0][0].astype(np.int64)).max(), 0)

@@ -407,6 +407,8 @@ struct MvoTrtSession
             return;
         {
             ContextScope scope(*cu, ctx);
+            if (stream)
+                cu->cuStreamSynchronize(stream);   // travail soumis avant un échec : terminé avant de rendre les tampons
             full.release(*cu);
             body.release(*cu);
             features.reset();
@@ -523,6 +525,26 @@ bool load_or_build_engine(MvoTrtSession& s, TrtNet& n, const fs::path& model, co
     return true;
 }
 
+// Tampons échangés avec l'appelant et entre réseaux : fp16, 1 × canaux × hauteur × largeur de la session, tous les tenseurs.
+bool tensors_fit(const MvoTrtSession& s, const TrtNet& n, std::string& error)
+{
+    for (int i = 0; i < n.engine->getNbIOTensors(); i++)
+    {
+        const char* name = n.engine->getIOTensorName(i);
+        const nvinfer1::Dims d = n.context->getTensorShape(name);
+        if (d.nbDims == 4 && d.d[0] == 1 && d.d[1] > 0 && d.d[2] == s.height && d.d[3] == s.width
+            && n.engine->getTensorDataType(name) == nvinfer1::DataType::kHALF)
+            continue;
+        std::string shape;
+        for (int k = 0; k < d.nbDims; k++)
+            shape += (k ? " x " : "") + std::to_string(d.d[k]);
+        error = std::string("tenseur ") + name + " du modèle : " + shape + " au lieu de 1 x canaux x " + std::to_string(s.height)
+                + " x " + std::to_string(s.width) + " (fp16)";
+        return false;
+    }
+    return true;
+}
+
 // Réseau prêt : moteur (cache ou construction), configuration d'exécution, cache des noyaux, formes des entrées
 // (1 × canaux × hauteur × largeur) et mémoire de travail.
 bool prepare_net(MvoTrtSession& s, TrtNet& n, const fs::path& model, std::string& error, const std::string& cache_name = "")
@@ -577,7 +599,7 @@ bool prepare_net(MvoTrtSession& s, TrtNet& n, const fs::path& model, std::string
         }
         n.context->setDeviceMemoryV2(reinterpret_cast<void*>(n.workspace), static_cast<int64_t>(workspace_size));
     }
-    return true;
+    return tensors_fit(s, n, error);
 }
 
 // Le tampon de sortie appartient à l'appelant : jamais un graphe qui écrirait au-delà.
@@ -599,7 +621,8 @@ bool output_fits(const MvoTrtSession& s, const TrtNet& n, std::string& error)
 bool run_net(MvoTrtSession& s, TrtNet& n, std::string& error)
 {
     const auto t0 = std::chrono::steady_clock::now();
-    if (!n.context->enqueueV3(reinterpret_cast<cudaStream_t>(s.stream)) || s.cu->cuStreamSynchronize(s.stream) != 0)
+    const bool queued = n.context->enqueueV3(reinterpret_cast<cudaStream_t>(s.stream));
+    if (s.cu->cuStreamSynchronize(s.stream) != 0 || !queued)   // attendu aussi après un refus : rien ne reste en cours
     {
         error = "échec d'inférence TensorRT : " + s.logger.take_error();
         return false;

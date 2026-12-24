@@ -62,7 +62,8 @@ class CutDetector
 {
 public:
     explicit CutDetector(int past = 48, int look = 12, double factor = 4.0, double floor = 8.0);
-    void push(const uint16_t* y, int w, int h, std::ptrdiff_t stride);
+    // known : début de plan annoncé en amont, jamais remis en cause.
+    void push(const uint16_t* y, int w, int h, std::ptrdiff_t stride, bool known = false);
     void finish();
     int frames() const { return frames_; }
     int decided() const { return decided_; }

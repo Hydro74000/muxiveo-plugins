@@ -28,6 +28,12 @@ def clip():
     return make_y4m('testsrc2=size=320x192:rate=25', frames=5, pix_fmt='yuv420p10le')
 
 
+@pytest.fixture(scope='module')
+def fast_clip():
+    """Défilement de 16 px par image, au-delà d'un quarante-huitième de la largeur : mouvement extrême partout."""
+    return make_y4m('testsrc2=size=320x192:rate=25,loop=-1:1,gblur=2,scroll=horizontal=0.05', frames=5, pix_fmt='yuv420p10le')
+
+
 def run(clip, cache, backend, *extra, plugin=TRT_PLUGIN, env=None):
     return subprocess.run(
         [RIFE_BIN, '-g', str(_trt_gpu()), '--model', MODEL, '--backend', backend, '--trt-plugin', str(plugin),
@@ -38,13 +44,18 @@ def run(clip, cache, backend, *extra, plugin=TRT_PLUGIN, env=None):
 @needs_trt_plugin
 @needs_model
 @needs_flow
-@pytest.mark.parametrize('mode', [['--engine', 'rife'], ['--engine', 'hybrid', '--uhd'],
-                                  ['--engine', 'hybrid', '--ultra', '--large-motion', '1'], ['--engine', 'rife', '--tta', '8']])
-def test_same_image_as_vulkan(clip, cache, mode):
+@pytest.mark.parametrize('mode,expected', [
+    (['--engine', 'rife'], {'principal'}), (['--engine', 'hybrid', '--uhd'], {'principal', 'des grands mouvements'}),
+    (['--engine', 'hybrid', '--ultra', '--large-motion', '1'], {'principal', 'sur images réduites'}),
+    (['--engine', 'hybrid', '--ultra', '--large-motion', '1'], {'principal', 'des grands mouvements'}),
+    (['--engine', 'rife', '--tta', '8'], {'principal'})])
+def test_same_image_as_vulkan(clip, fast_clip, cache, mode, expected):
+    clip = fast_clip if 'des grands mouvements' in expected else clip
     trt, vulkan = run(clip, cache, 'tensorrt', *mode), run(clip, cache, 'vulkan', *mode)
     assert trt.returncode == vulkan.returncode == 0, trt.stderr.decode()
-    passes = re.findall(r'(\d+) inférence\(s\) TensorRT, (\d+) Vulkan', trt.stderr.decode())
-    assert passes and all(int(done) > 0 and int(other) == 0 for done, other in passes), trt.stderr.decode()
+    passes = re.findall(r'réseau (.+?) : (\d+) inférence\(s\) TensorRT, (\d+) Vulkan', trt.stderr.decode())
+    assert {name for name, _, _ in passes} == expected, trt.stderr.decode()
+    assert all(int(done) > 0 and int(other) == 0 for _, done, other in passes), trt.stderr.decode()
     a, b = parse_y4m(trt.stdout).frames, parse_y4m(vulkan.stdout).frames
     assert a[0::3] == b[0::3] == parse_y4m(clip).frames
     # Même couche finale : seul le réseau (FP16, deux bibliothèques) diffère. Mire à très grands mouvements.

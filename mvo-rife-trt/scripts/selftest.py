@@ -89,7 +89,13 @@ def main() -> None:
         f0 = rng.random((1, 3, h, w), dtype=np.float32).astype(np.float16)
         f1 = np.roll(f0, 8, axis=3)
 
-    log = LOG(lambda _u, lvl, msg: print(("info" if lvl == 0 else "warning") + ":", msg.decode(), flush=True))
+    said = []
+
+    def tell(_user, level, message):
+        said.append(message.decode())
+        print(("info" if level == 0 else "warning") + ":", said[-1], flush=True)
+
+    log = LOG(tell)
     channels = 5 if model.parent.name in ("models-flow", "flow") else 3
     params = CreateParams(ctypes.sizeof(CreateParams), 0, str(model).encode(), str(cache).encode(), w, h, log, None, channels)
     t0 = time.perf_counter()
@@ -97,6 +103,9 @@ def main() -> None:
     if not session:
         sys.exit("création impossible : " + err.value.decode())
     print(f"session prête en {time.perf_counter() - t0:.1f} s ({w}x{h})")
+
+    split = model.with_name(model.stem + "-body.onnx").is_file()
+    assert split == any("encodeur séparé)" in line for line in said), "encodeur séparé fourni mais non employé"
 
     nbytes, out_bytes = 3 * w * h * 2, channels * w * h * 2
     ptrs = []
@@ -130,6 +139,8 @@ def main() -> None:
     o = outs[1]
     gap = np.abs(outs[0] - outs[1])
     print(f"écart entre les deux formes : moyenne {gap.mean():.5f}, 99,9 % {np.quantile(gap[..., ::7], 0.999):.5f}")
+    image = gap[:, :3].mean() if channels == 3 else gap[:, 4:].mean()   # flux en pixels : seul le masque est à l'échelle d'une image
+    assert image < 0.005, "les deux formes ne rendent pas la même image"
     print(f"sortie : min {o.min():.3f} max {o.max():.3f} moyenne {o.mean():.3f} ; entrées {f0.astype(np.float32).mean():.3f} / {f1.astype(np.float32).mean():.3f}")
     api.destroy(session)
     print("ok")

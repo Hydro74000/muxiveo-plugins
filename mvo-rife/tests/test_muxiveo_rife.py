@@ -313,12 +313,15 @@ def test_highest_threshold_leaves_structure_out() -> None:
 def test_range_is_announced_as_used() -> None:
     data = make_y4m("testsrc2=size=96x64:rate=25", frames=2, pix_fmt="yuv420p10le")
     head, body = data.split(b"\n", 1)
-    head = re.sub(rb" XCOLORRANGE=\w+", b"", head) + b" XCOLORRANGE=FULL"
-    for args, expected in (((), "FULL"), (("--range", "limited"), "LIMITED"), (("--range", "limited", "--output-depth", "8"), "LIMITED")):
-        proc = run_rife(head + b"\n" + body, "--factor", "1", "--matrix", "bt709", *args)
+    head = re.sub(rb" XCOLORRANGE=\w+", b"", head)
+    full, limited, eight = ("--range", "full"), ("--range", "limited"), ("--output-depth", "8")
+    for received, args, expected in ((["FULL"], (), "FULL"), (["FULL"], limited, "LIMITED"), (["FULL"], (*limited, *eight), "LIMITED"),
+                                     (["LIMITED", "FULL"], (), None), ([], (), ""), ([], full, "FULL"), ([], (*full, *eight), "FULL")):
+        tokens = b"".join(b" XCOLORRANGE=" + token.encode() for token in received)
+        proc = run_rife(head + tokens + b"\n" + body, "--factor", "1", "--matrix", "bt709", *args)
         assert proc.returncode == 0, proc.stderr.decode()
-        assert proc.stdout.split(b"\n", 1)[0].count(b"XCOLORRANGE=") == 1
-        assert f"XCOLORRANGE={expected}".encode() in proc.stdout.split(b"\n", 1)[0]
+        found = re.findall(rb"XCOLORRANGE=(\w+)", proc.stdout.split(b"\n", 1)[0])
+        assert len(found) == (expected != "") and (not expected or found == [expected.encode()]), (received, args, found)
 
 
 def _blend(a: bytes, b: bytes) -> bytes:

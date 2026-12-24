@@ -1404,9 +1404,16 @@ static int run(const Options& o, const fs::path& exe_dir)
             fprintf(stderr, "error: %s\n", error.c_str());
             return EXIT_GPU;
         }
+        // réductions et agrandissements successifs du réseau : tailles exactes seulement à ce multiple
+        const int padding_step = model_padding(model_name) * (o.uhd || large_motion ? 2 : 1);
+        if (o.padding % padding_step != 0)
+        {
+            fprintf(stderr, "error: --padding %d : multiple de %d requis par le modèle et le mode choisis\n", o.padding, padding_step);
+            return EXIT_USAGE;
+        }
         if (!engine.init(o.gpu, o.fp32, o.threads, error)
                 || !engine.load_model(model_dir,
-                                      o.padding > 0 ? o.padding : model_padding(model_name) * (o.uhd || large_motion ? 2 : 1),
+                                      o.padding > 0 ? o.padding : padding_step,
                                       o.uhd, error)
                 || !engine.configure(fmt, color, error))
         {
@@ -1564,10 +1571,13 @@ static int run(const Options& o, const fs::path& exe_dir)
     Y4mWriter writer(out);
     writer.set_scene_marks(o.scene_marks);
     std::vector<std::string> out_tokens = reader.passthrough_tokens();
-    // plage imposée par --range : annoncée telle qu'employée
-    for (std::string& tok : out_tokens)
-        if (tok.compare(0, 12, "XCOLORRANGE=") == 0)
-            tok = color.full_range ? "XCOLORRANGE=FULL" : "XCOLORRANGE=LIMITED";
+    // plage annoncée une fois, telle qu'employée ; ni reçue ni demandée : en-tête laissé muet
+    const auto ranges = std::remove_if(out_tokens.begin(), out_tokens.end(),
+                                       [](const std::string& tok) { return tok.compare(0, 12, "XCOLORRANGE=") == 0; });
+    const bool announced = ranges != out_tokens.end() || !o.range.empty();
+    out_tokens.erase(ranges, out_tokens.end());
+    if (announced)
+        out_tokens.push_back(color.full_range ? "XCOLORRANGE=FULL" : "XCOLORRANGE=LIMITED");
     if (o.output_depth == 8)
     {
         // en-tête 8 bits : position de chroma dans le jeton d'espace, comme FFmpeg
@@ -1696,6 +1706,7 @@ static int run(const Options& o, const fs::path& exe_dir)
             {
                 FrameBuffer buf;
                 bool cut = false;
+                bool marked = false;   // début de plan annoncé par un moteur amont
             };
             BoundedQueue<Restored> restored_queue(4);
             std::thread delivery_thread([&] {
@@ -1709,7 +1720,7 @@ static int run(const Options& o, const fs::path& exe_dir)
                             break;
                         memcpy(engine.input_slot(slot), rf.buf->data(), fmt.padded_frame_bytes());
                     }
-                    if (!deliver(rf.buf, slot, rf.cut))
+                    if (!deliver(rf.buf, slot, rf.cut, rf.marked))
                         break;
                     rf = Restored();
                 }
@@ -1718,6 +1729,7 @@ static int run(const Options& o, const fs::path& exe_dir)
             });
             std::vector<uint8_t> raw(fmt.padded_frame_bytes()), restored;
             int restored_index = 0;
+            std::deque<bool> marks;   // des trames lues, pas encore rendues
             for (;;)
             {
                 std::string err;
@@ -1734,7 +1746,9 @@ static int run(const Options& o, const fs::path& exe_dir)
                     break;
                 if (deep && r > 0)
                     raise_to_16bit(raw.data(), input_fmt, color.full_range);
-                if (!(r > 0 ? restore_stage.push(raw.data()) : restore_stage.finish()))
+                if (r > 0)
+                    marks.push_back(reader.last_frame_cut());
+                if (!(r > 0 ? restore_stage.push(raw.data(), marks.back()) : restore_stage.finish()))
                 {
                     read_error = restore_stage.error();
                     restore_failed = true;
@@ -1747,7 +1761,8 @@ static int run(const Options& o, const fs::path& exe_dir)
                 {
                     FrameBuffer buf = pool.acquire();
                     memcpy(buf->data(), restored.data(), fmt.padded_frame_bytes());
-                    closed = !restored_queue.push(Restored{buf, restore_stage.shot_starts_at(restored_index++)});
+                    closed = !restored_queue.push(Restored{buf, restore_stage.shot_starts_at(restored_index++), marks.front()});
+                    marks.pop_front();
                 }
                 if (r == 0 || closed)
                     break;
