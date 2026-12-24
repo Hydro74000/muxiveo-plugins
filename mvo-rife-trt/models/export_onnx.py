@@ -12,6 +12,9 @@ Modèles à fin séparée (« output: flow » dans models.json, ex. rife-v4.15-m
 cinq canaux, flux (4, pixels) puis logits du masque ; muxiveo-rife calcule les deux déformations finales et le mélange.
 « <modèle>-extreme » : cascade des mouvements extrêmes (deux échelles, poids propres), sans variante ni séparation.
 
+Graphes écrits pour coûter moins, à calcul égal : images réduites avant d'être assemblées, image et caractéristiques
+déformées ensemble, déformation limitée aux pixels que lit la réduction qui suit, canaux inutiles jamais produits.
+
 Usage : python export_onnx.py <dossier des poids> <dossier de sortie>
 Les poids (models.json) sont vérifiés par SHA-256 avant usage.
 """
@@ -21,6 +24,8 @@ import sys
 import urllib.request
 from pathlib import Path
 
+import onnx
+import onnx.numpy_helper
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -67,24 +72,99 @@ class IFBlock(nn.Module):
         self.convblock = nn.Sequential(*[ResConv(c) for _ in range(8)])
         self.lastconv = nn.Sequential(nn.ConvTranspose2d(c, 4 * outc, 4, 2, 1), nn.PixelShuffle(2))
 
-    def forward(self, x, flow, scale: float):
-        x = F.interpolate(x, scale_factor=1.0 / scale, mode="bilinear")
-        if flow is not None:
-            flow = F.interpolate(flow, scale_factor=1.0 / scale, mode="bilinear") / scale
-            x = torch.cat((x, flow), 1)
-        feat = self.convblock(self.conv0(x))
-        tmp = F.interpolate(self.lastconv(feat), scale_factor=scale, mode="bilinear")
-        return tmp[:, :4] * scale, tmp[:, 4:5], tmp[:, 5:]
+    def forward(self, x, scale: float):
+        """Entrées déjà réduites ; flux (pixels), masque et cartes restantes agrandis à la définition des images."""
+        out = self.lastconv(self.convblock(self.conv0(x)))
+        if scale != 1:
+            out = F.interpolate(out, scale_factor=scale, mode="bilinear")
+        flow = out[:, :4] if scale == 1 else out[:, :4] * scale
+        return (flow, out[:, 4:5], out[:, 5:]) if out.shape[1] > 5 else (flow, out[:, 4:5])
 
 
-def warp(x, flow):
-    """Déformation arrière par flux en pixels (bilinéaire, bord répliqué), grille au type de x."""
+def read_offsets(s: float):
+    """Pixels lus par la réduction bilinéaire paire dans chaque maille de s."""
+    k = int(s)
+    return k // 2 - 1, k // 2
+
+
+def mean4(parts):
+    """Moyenne de quatre tenseurs, arrondie une seule fois (somme en fp32)."""
+    p, q, r, t = [v.float() for v in parts]
+    return ((p + q + r + t) * 0.25).to(parts[0].dtype)
+
+
+def down(x, s: float):
+    """Réduction bilinéaire par s : à partir de 4, moyenne des quatre pixels lus par pas, jamais un « Resize ».
+    TensorRT for RTX 1.6.1 ne calcule l'entrée d'un « Resize » qu'aux points lus, même si une autre opération la lit
+    entière (entrée du réseau, calcul par pixel) : image ou flux faux, sans erreur. Défaut absent en dessous de 4."""
+    if s == 1:
+        return x
+    if s < 4:
+        return F.interpolate(x, scale_factor=1.0 / s, mode="bilinear")
+    k = int(s)
+    return mean4([x[:, :, oy::k, ox::k] for oy in read_offsets(s) for ox in read_offsets(s)])
+
+
+def down_time(t, s: float):
+    """Carte de temps, constante, réduite par s."""
+    return t if s == 1 else t[:, :, ::int(s), ::int(s)]
+
+
+def warp(x, flow, s: float = 1):
+    """Déformation arrière par flux en pixels (bilinéaire, bord répliqué), grille au type de x, puis réduction par s :
+    à partir de 4, seuls sont déformés les quatre pixels que lit la réduction bilinéaire, rangés en hauteur."""
     b, _, h, w = x.shape
     gx = torch.linspace(-1.0, 1.0, w, dtype=x.dtype).view(1, 1, 1, w).expand(b, 1, h, w)
     gy = torch.linspace(-1.0, 1.0, h, dtype=x.dtype).view(1, 1, h, 1).expand(b, 1, h, w)
-    g = torch.cat([gx + flow[:, 0:1] / ((w - 1.0) / 2.0), gy + flow[:, 1:2] / ((h - 1.0) / 2.0)], 1)
-    return F.grid_sample(x, g.permute(0, 2, 3, 1).to(x.dtype), mode="bilinear", padding_mode="border",
-                         align_corners=True)
+
+    def grid(part):
+        fx, fy = part(flow[:, 0:1]) / ((w - 1.0) / 2.0), part(flow[:, 1:2]) / ((h - 1.0) / 2.0)
+        return torch.cat([part(gx) + fx, part(gy) + fy], 1)
+
+    def sample(g):
+        return F.grid_sample(x, g.permute(0, 2, 3, 1).to(x.dtype), mode="bilinear", padding_mode="border",
+                             align_corners=True)
+
+    if s < 4:
+        return down(sample(grid(lambda v: v)), s)
+    k = int(s)
+    grids = [grid(lambda v, oy=oy, ox=ox: v[:, :, oy::k, ox::k]) for oy in read_offsets(s) for ox in read_offsets(s)]
+    return mean4(sample(torch.cat(grids, 2)).chunk(4, 2))
+
+
+def compact(blocks, per_image: int) -> None:
+    """Poids des étages d'un IFNet adaptés à `refine` : entrées des étages suivants groupées par image (image puis
+    caractéristiques, `per_image` canaux) et sorties limitées au flux et au masque (cinq cartes sur six)."""
+    f = per_image - 3
+    order = [0, 1, 2, *range(6, 6 + f), 3, 4, 5, *range(6 + f, 6 + 2 * f), *range(6 + 2 * f, 12 + 2 * f)]
+    for i, block in enumerate(blocks):
+        first, last = block.conv0[0][0], block.lastconv[0]
+        if i:
+            first.weight.data = first.weight.data[:, order].contiguous()
+        last.weight.data = last.weight.data[:, :20].contiguous()
+        last.bias.data = last.bias.data[:20].contiguous()
+        last.out_channels = 20
+
+
+def refine(blocks, scales, x0, x1, t, flow=None, mask=None, add_mask: bool = False):
+    """Étages d'un IFNet « compact » : x0, x1 = image et caractéristiques de chaque côté. Rend le flux (pixels) et les
+    logits du masque ; sans flux de départ, le premier étage part des images non déformées."""
+    for block, s in zip(blocks, scales):
+        if flow is None:
+            parts = [down(v, s) for v in (x0[:, :3], x1[:, :3], x0[:, 3:], x1[:, 3:]) if v.shape[1]]
+            flow, mask = block(torch.cat((*parts, down_time(t, s)), 1), s)
+            continue
+        small = flow if s == 1 else down(flow, s) / s
+        x = (warp(x0, flow[:, :2], s), warp(x1, flow[:, 2:4], s), down_time(t, s), down(mask, s), small)
+        fd, m = block(torch.cat(x, 1), s)
+        flow, mask = flow + fd, mask + m if add_mask else m
+    return flow, mask
+
+
+def blend(img0, img1, flow, mask):
+    """Images déformées par le flux final, mélangées par le masque."""
+    mask = torch.sigmoid(mask)
+    return warp(img0, flow[:, :2]) * mask + warp(img1, flow[:, 2:4]) * (1 - mask)
 
 
 class Net415(nn.Module):
@@ -100,25 +180,23 @@ class Net415(nn.Module):
         self.block3 = IFBlock(8 + 4 + f, c[3])
         self.encode = Head(16, 4) if lite else Head()
         self.scales = scales
+        self.per_image = 3 + f // 2
         self.flow_only = False                     # fin séparée : flux et logits du masque, sans image
 
+    def blocks(self):
+        return [self.block0, self.block1, self.block2, self.block3]
+
+    def compact(self):
+        compact(self.blocks(), self.per_image)
+
+    def body(self, in0, in1, f0, f1, in2):
+        """Tout le réseau, caractéristiques fournies."""
+        img0, img1 = in0.clamp(0.0, 1.0), in1.clamp(0.0, 1.0)
+        flow, mask = refine(self.blocks(), self.scales, torch.cat((img0, f0), 1), torch.cat((img1, f1), 1), in2)
+        return torch.cat((flow, mask), 1) if self.flow_only else blend(img0, img1, flow, mask)
+
     def forward(self, in0, in1, in2):
-        img0, img1, t = in0.clamp(0.0, 1.0), in1.clamp(0.0, 1.0), in2
-        f0, f1 = self.encode(img0), self.encode(img1)
-        blocks = [self.block0, self.block1, self.block2, self.block3]
-        wi0, wi1, flow, mask = img0, img1, None, None
-        for i in range(4):
-            if flow is None:
-                flow, mask, _ = blocks[i](torch.cat((img0, img1, f0, f1, t), 1), None, self.scales[i])
-            else:
-                wf0, wf1 = warp(f0, flow[:, :2]), warp(f1, flow[:, 2:4])
-                fd, mask, _ = blocks[i](torch.cat((wi0, wi1, wf0, wf1, t, mask), 1), flow, self.scales[i])
-                flow = flow + fd
-            wi0, wi1 = warp(img0, flow[:, :2]), warp(img1, flow[:, 2:4])
-        if self.flow_only:
-            return torch.cat((flow, mask), 1)
-        mask = torch.sigmoid(mask)
-        return wi0 * mask + wi1 * (1 - mask)
+        return self.body(in0, in1, self.encode(in0.clamp(0.0, 1.0)), self.encode(in1.clamp(0.0, 1.0)), in2)
 
 
 class Cascade415(nn.Module):
@@ -132,18 +210,15 @@ class Cascade415(nn.Module):
         self.scales = scales
         self.flow_only = True
 
-    def forward(self, in0, in1, in2):
-        def half(x):
-            return F.interpolate(x, scale_factor=0.5, mode="bilinear")
+    def compact(self):
+        self.q.compact()
+        self.h.compact()
 
-        coarse = F.interpolate(self.q(half(in0), half(in1), half(in2)), scale_factor=2.0, mode="bilinear")
-        flow, mask = coarse[:, :4] * 2.0, coarse[:, 4:5]
-        img0, img1, t, n = in0.clamp(0.0, 1.0), in1.clamp(0.0, 1.0), in2, self.h
-        f0, f1 = n.encode(img0), n.encode(img1)
-        for block, scale in zip((n.block1, n.block2, n.block3), self.scales[1:]):
-            x = (warp(img0, flow[:, :2]), warp(img1, flow[:, 2:4]), warp(f0, flow[:, :2]), warp(f1, flow[:, 2:4]), t, mask)
-            fd, mask, _ = block(torch.cat(x, 1), flow, scale)
-            flow = flow + fd
+    def forward(self, in0, in1, in2):
+        coarse = F.interpolate(self.q(down(in0, 2), down(in1, 2), down_time(in2, 2)), scale_factor=2.0, mode="bilinear")
+        img0, img1, n = in0.clamp(0.0, 1.0), in1.clamp(0.0, 1.0), self.h
+        flow, mask = refine(n.blocks()[1:], self.scales[1:], torch.cat((img0, n.encode(img0)), 1),
+                            torch.cat((img1, n.encode(img1)), 1), in2, coarse[:, :4] * 2.0, coarse[:, 4:5])
         return torch.cat((flow, mask), 1)
 
 
@@ -158,19 +233,15 @@ class Net46(nn.Module):
         self.block3 = IFBlock(8 + 4, 64)
         self.scales = scales
 
+    def blocks(self):
+        return [self.block0, self.block1, self.block2, self.block3]
+
+    def compact(self):
+        compact(self.blocks(), 3)
+
     def forward(self, in0, in1, in2):
-        img0, img1, t = in0.clamp(0.0, 1.0), in1.clamp(0.0, 1.0), in2
-        blocks = [self.block0, self.block1, self.block2, self.block3]
-        wi0, wi1, flow, mask = img0, img1, None, None
-        for i in range(4):
-            if flow is None:
-                flow, mask, _ = blocks[i](torch.cat((img0, img1, t), 1), None, self.scales[i])
-            else:
-                fd, md, _ = blocks[i](torch.cat((wi0, wi1, t, mask), 1), flow, self.scales[i])
-                flow, mask = flow + fd, mask + md
-            wi0, wi1 = warp(img0, flow[:, :2]), warp(img1, flow[:, 2:4])
-        mask = torch.sigmoid(mask)
-        return wi0 * mask + wi1 * (1 - mask)
+        img0, img1 = in0.clamp(0.0, 1.0), in1.clamp(0.0, 1.0)
+        return blend(img0, img1, *refine(self.blocks(), self.scales, img0, img1, in2, add_mask=True))
 
 
 class Net425(nn.Module):
@@ -196,10 +267,11 @@ class Net425(nn.Module):
         wi0, wi1, flow, mask, feat = img0, img1, None, None, None
         for i in range(5):
             if flow is None:
-                flow, mask, feat = blocks[i](torch.cat((img0, img1, f0, f1, t), 1), None, self.scales[i])
+                flow, mask, feat = blocks[i](down(torch.cat((img0, img1, f0, f1, t), 1), self.scales[i]), self.scales[i])
             else:
                 wf0, wf1 = warp(f0, flow[:, :2]), warp(f1, flow[:, 2:4])
-                fd, mask, feat = blocks[i](torch.cat((wi0, wi1, wf0, wf1, t, mask, feat), 1), flow, self.scales[i])
+                x = down(torch.cat((wi0, wi1, wf0, wf1, t, mask, feat), 1), self.scales[i])
+                fd, mask, feat = blocks[i](torch.cat((x, down(flow, self.scales[i]) / self.scales[i]), 1), self.scales[i])
                 flow = flow + fd
             wi0, wi1 = warp(img0, flow[:, :2]), warp(img1, flow[:, 2:4])
         mask = torch.sigmoid(mask)
@@ -221,29 +293,14 @@ SCALES = {"rife-v4.25": [16.0, 8.0, 4.0, 2.0, 1.0], "rife-v4.25-heavy": [16.0, 8
 
 
 class Body415(nn.Module):
-    """Corps d'IFNet v4.15 : caractéristiques f0, f1 fournies (même calcul que Net415.forward après l'encodeur)."""
+    """Corps d'IFNet v4.15 : caractéristiques f0, f1 fournies (Net415.forward après l'encodeur)."""
 
     def __init__(self, net):
         super().__init__()
         self.net = net
 
     def forward(self, in0, in1, f0, f1, in2):
-        n = self.net
-        img0, img1, t = in0.clamp(0.0, 1.0), in1.clamp(0.0, 1.0), in2
-        blocks = [n.block0, n.block1, n.block2, n.block3]
-        wi0, wi1, flow, mask = img0, img1, None, None
-        for i in range(4):
-            if flow is None:
-                flow, mask, _ = blocks[i](torch.cat((img0, img1, f0, f1, t), 1), None, n.scales[i])
-            else:
-                wf0, wf1 = warp(f0, flow[:, :2]), warp(f1, flow[:, 2:4])
-                fd, mask, _ = blocks[i](torch.cat((wi0, wi1, wf0, wf1, t, mask), 1), flow, n.scales[i])
-                flow = flow + fd
-            wi0, wi1 = warp(img0, flow[:, :2]), warp(img1, flow[:, 2:4])
-        if n.flow_only:
-            return torch.cat((flow, mask), 1)
-        mask = torch.sigmoid(mask)
-        return wi0 * mask + wi1 * (1 - mask)
+        return self.net.body(in0, in1, f0, f1, in2)
 
 
 class Head415(nn.Module):
@@ -278,7 +335,22 @@ def load_net(name: str, weights: Path, scales, flow_only: bool = False):
         raise SystemExit(f"{name} : poids manquants {missing}")
     if flow_only:
         net.flow_only = True
+    if hasattr(net, "compact"):
+        net.compact()
     return net
+
+
+def check_reductions(path: Path) -> None:
+    """Refuse un graphe qui réduit de 4 ou plus par « Resize » : TensorRT for RTX 1.6.1 le calcule faux (voir `down`)."""
+    graph = onnx.load(str(path)).graph
+    values = {i.name: i for i in graph.initializer}
+    values.update((n.output[0], n.attribute[0].t) for n in graph.node if n.op_type == "Constant")
+    for node in graph.node:
+        if node.op_type != "Resize":
+            continue
+        scales = values.get(node.input[2]) if len(node.input) > 2 else None
+        if scales is None or min(onnx.numpy_helper.to_array(scales), default=0.0) <= 0.25:
+            raise SystemExit(f"{path.name} : réduction « Resize » de 4 ou plus, ou d'échelle inconnue ({node.name})")
 
 
 def export_split(name: str, weights: Path, uhd: bool, out_dir: Path, with_head: bool,
@@ -310,6 +382,7 @@ def export_split(name: str, weights: Path, uhd: bool, out_dir: Path, with_head: 
     torch.onnx.export(body, args, str(path), input_names=["in0", "in1", "f0", "f1", "in2"], output_names=["out0"],
                       opset_version=17, dynamo=False,
                       dynamic_axes={n: {2: "h", 3: "w"} for n in ("in0", "in1", "f0", "f1", "in2", "out0")})
+    check_reductions(path)
     print(f"{path.name} : {path.stat().st_size / 1e6:.1f} Mo", flush=True)
 
 
@@ -323,6 +396,7 @@ def export(name: str, weights: Path, uhd: bool, out_path: Path, flow_only: bool 
     torch.onnx.export(net, args, str(out_path), input_names=["in0", "in1", "in2"], output_names=["out0"],
                       opset_version=17, dynamo=False,
                       dynamic_axes={n: {2: "h", 3: "w"} for n in ("in0", "in1", "in2", "out0")})
+    check_reductions(out_path)
     print(f"{out_path.name} : {out_path.stat().st_size / 1e6:.1f} Mo", flush=True)
 
 

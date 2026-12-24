@@ -15,7 +15,11 @@ lui-même (page Extensions). Sans lui, ou au moindre problème, le traitement co
 - Modèle `rife-v4.15-mvo2-extreme` (`models-flow/`) : cascade des mouvements extrêmes du même modèle, sur les images
   réduites de moitié.
 - Session refusée si le nombre de canaux produits diffère de celui du tampon annoncé par muxiveo-rife.
-- Un moteur plus ancien ne lit que `models/` : ses modèles sont inchangés, mvo2 lui est inconnu.
+- Un moteur plus ancien ne lit que `models/` : mêmes modèles, mvo2 lui est inconnu.
+- Graphes de tous les modèles allégés, à calcul égal : images réduites avant d'être assemblées, déformations limitées
+  aux pixels lus ensuite, canaux inutiles jamais produits. Images identiques à l'œil.
+- Export refusé pour un graphe qui réduit de 4 ou plus par une opération « Resize » : TensorRT for RTX 1.6.1 peut le
+  calculer faux sans le signaler.
 
 ## Nouveautés 1.3.0
 
