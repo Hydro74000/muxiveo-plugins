@@ -285,6 +285,8 @@ def test_upstream_cut_is_obeyed_by_restoration_and_interpolation():
     plain, marked = _run(data(False), *args)[0], _run(data(True), *args)[0]
     assert len(plain) == len(marked) == 2 * N
     assert np.array_equal(marked[29], marked[28]) and not np.array_equal(plain[29], plain[28])
+    ignored = _run(data(True), *args, "--scene-threshold", "0")[0]   # seuil nul : marque transmise, jamais obéie
+    assert all(np.array_equal(a, b) for a, b in zip(ignored, _run(data(False), *args, "--scene-threshold", "0")[0]))
     # plan coupé en deux : la première moitié ne dépend plus de la seconde
     alone = _run(head + b"".join(b"FRAME\n" + f for f in frames[:15]), *args)[0]
     assert np.array_equal(marked[28], alone[28]) and not np.array_equal(plain[28], alone[28])

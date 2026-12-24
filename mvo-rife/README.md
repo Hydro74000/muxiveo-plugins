@@ -27,7 +27,7 @@ Muxiveo : l'application retient la version la plus récente dont le contrat (`--
   des vignettes), complète l'écart de luma de `--scene-threshold`. Deux plans sombres ou de même luminosité ne sont plus
   mélangés : la dernière image du premier plan est répétée, comme pour les autres coupes. Un flash, un panoramique ou un
   mouvement rapide restent interpolés. `--scene-threshold 0` désactive les deux, `100` la seconde seulement. Les débuts
-  de plan annoncés par un moteur en amont (`--scene-marks`) sont respectés de même, et ceux trouvés ici sont transmis.
+  de plan annoncés par un moteur en amont (`--scene-marks`) sont respectés de même (seulement transmis avec `0`), et ceux trouvés ici sont transmis.
 - **Débruitage MVO-R2 en TensorRT** : graphes de flux 1.1.0, mêmes poids, positions d'échantillonnage en pleine
   précision ; recalage des voisines et mesure du grain identiques à Vulkan. Le nom du moteur en cache porte l'empreinte
   du graphe : un graphe corrigé ne reprend jamais l'ancien moteur.

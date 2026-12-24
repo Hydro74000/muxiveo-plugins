@@ -1406,9 +1406,11 @@ static int run(const Options& o, const fs::path& exe_dir)
         }
         // réductions et agrandissements successifs du réseau : tailles exactes seulement à ce multiple
         const int padding_step = model_padding(model_name) * (o.uhd || large_motion ? 2 : 1);
-        if (o.padding % padding_step != 0)
+        const auto fits = [&](int64_t side) { return o.padding <= 0 || (side + o.padding - 1) / o.padding * o.padding % padding_step == 0; };
+        if (!fits(fmt.width) || !fits(fmt.height))
         {
-            fprintf(stderr, "error: --padding %d : multiple de %d requis par le modèle et le mode choisis\n", o.padding, padding_step);
+            fprintf(stderr, "error: --padding %d : dimensions multiples de %d requises par le modèle et le mode choisis\n", o.padding,
+                    padding_step);
             return EXIT_USAGE;
         }
         if (!engine.init(o.gpu, o.fp32, o.threads, error)
@@ -1729,7 +1731,7 @@ static int run(const Options& o, const fs::path& exe_dir)
             });
             std::vector<uint8_t> raw(fmt.padded_frame_bytes()), restored;
             int restored_index = 0;
-            std::deque<bool> marks;   // des trames lues, pas encore rendues
+            std::deque<bool> marks;   // des trames lues, pas encore rendues ; transmises, obéies si le seuil n'est pas nul
             for (;;)
             {
                 std::string err;
@@ -1748,7 +1750,7 @@ static int run(const Options& o, const fs::path& exe_dir)
                     raise_to_16bit(raw.data(), input_fmt, color.full_range);
                 if (r > 0)
                     marks.push_back(reader.last_frame_cut());
-                if (!(r > 0 ? restore_stage.push(raw.data(), marks.back()) : restore_stage.finish()))
+                if (!(r > 0 ? restore_stage.push(raw.data(), marks.back() && o.scene_threshold > 0.0) : restore_stage.finish()))
                 {
                     read_error = restore_stage.error();
                     restore_failed = true;
@@ -1761,7 +1763,7 @@ static int run(const Options& o, const fs::path& exe_dir)
                 {
                     FrameBuffer buf = pool.acquire();
                     memcpy(buf->data(), restored.data(), fmt.padded_frame_bytes());
-                    closed = !restored_queue.push(Restored{buf, restore_stage.shot_starts_at(restored_index++), marks.front()});
+                    closed = !restored_queue.push(Restored{buf, restore_stage.shot_starts_at(restored_index++) || marks.front(), marks.front()});
                     marks.pop_front();
                 }
                 if (r == 0 || closed)

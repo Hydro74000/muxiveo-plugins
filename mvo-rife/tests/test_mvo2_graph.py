@@ -92,12 +92,12 @@ def test_joined_flow_and_mask_run_in_fast_mode(tmp_path):
 
 
 @needs_models
-@pytest.mark.parametrize('padding,accepted', [('65', False), ('66', False), ('96', False), ('64', True), ('128', True)])
+@pytest.mark.parametrize('padding,accepted', [('65', False), ('66', False), ('96', False), ('16', True), ('64', True), ('128', True)])
 def test_padding_follows_the_network(padding, accepted):
     data = make_y4m('testsrc2=size=64x64:rate=25', frames=2, pix_fmt='yuv420p10le')
     fast = run_rife(data, '--model', 'rife-v4.15-mvo2', *FAST, '--padding', padding)
     assert (fast.returncode == 0) == accepted, fast.stderr.decode()
-    assert accepted or 'multiple de 64 requis' in fast.stderr.decode()
+    assert accepted or 'multiples de 64 requises' in fast.stderr.decode()
 
 
 @needs_models

@@ -139,8 +139,8 @@ def main() -> None:
     o = outs[1]
     gap = np.abs(outs[0] - outs[1])
     print(f"écart entre les deux formes : moyenne {gap.mean():.5f}, 99,9 % {np.quantile(gap[..., ::7], 0.999):.5f}")
-    image = gap[:, :3].mean() if channels == 3 else gap[:, 4:].mean()   # flux en pixels : seul le masque est à l'échelle d'une image
-    assert image < 0.005, "les deux formes ne rendent pas la même image"
+    # image, ou flux (pixels) puis masque
+    assert gap.mean() < 0.005 if channels == 3 else gap[:, :4].mean() < 0.05 and gap[:, 4:].mean() < 0.005, "formes différentes"
     print(f"sortie : min {o.min():.3f} max {o.max():.3f} moyenne {o.mean():.3f} ; entrées {f0.astype(np.float32).mean():.3f} / {f1.astype(np.float32).mean():.3f}")
     api.destroy(session)
     print("ok")
