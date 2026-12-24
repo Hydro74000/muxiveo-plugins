@@ -58,6 +58,9 @@ Muxiveo : l'application retient la version la plus récente dont le contrat (`--
   réseau choisit, zone par zone, entre elle et le calcul sur les images entières. Là où tout le voisinage est emporté,
   ce résultat est pris seul, sauf titre immobile ou objet net bien suivi. Les autres paires sont inchangées, au bit
   près. Fichiers facultatifs : absents ou illisibles, le moteur s'en passe et le dit.
+- **Titre immobile sur fond mobile, mvo2** : la compensation et le flux NVIDIA, qui suivent le fond, ne recopient plus le
+  titre à côté de lui-même ; le résultat y vient des réseaux. **Façades et rambardes sur mouvement extrême** : le réseau
+  dédié l'emporte sur des candidats calés ensemble sur l'étage voisin.
 - Préréglages Qualité et Ultra : `rife-v4.15-mvo2`.
 - **Compensation de mouvement, tous les modèles hybrides** : un groupe de blocs resté calé sur la période voisine d'un
   motif répétitif est ramené au mouvement dominant du voisinage, seulement à coût presque égal ou meilleur, et jamais

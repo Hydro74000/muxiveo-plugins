@@ -82,10 +82,14 @@ layout (push_constant) uniform parameter
 // Mouvement extrême, passe choisie par zone (zone_*.comp)
 const float RUSH_SHARE = 0.5f;    // part du voisinage (64 px) en mouvement extrême à partir de laquelle elle est prise seule
 const float NEAR_SHARE = 0.01f;   // part du voisinage (128 px) où les autres candidats sont surveillés
-const float APART = 16.f;         // écart efficace à cette passe au-delà duquel un candidat surveillé est écarté (codes)
+const float APART = 16.f;         // écart efficace à cette passe (titre : aux réseaux) au-delà duquel un candidat surveillé
+                                  // est écarté (codes)
 const float TITLE_TEX = 16.f;     // texture d'un titre (codes), immobile : |A − B| sous la moitié de cette texture
 const float TRACK_TEX = 12.f;     // texture d'un objet suivi (codes)...
 const float TRACK_ERROR = 0.8f;   // ...et erreur bilatérale de MC, en part de cette texture
+const int TITLE_REACH = 3;        // titre recopié à côté de lui-même par MC ou NV : portée (blocs)...
+const float TITLE_ERROR = 0.5f;   // ...et erreur bilatérale de MC, en part de la texture du bloc
+const int MOTIF_BLOCKS = 6;       // façade, rambarde : blocs répétitifs parmi les 5 × 5 du voisinage
 
 const float NET_TEX = 10.f / 1023.f;   // réseau : texture minimale d'un motif répétitif (zones unies : 2 à 5 codes)
 
@@ -197,11 +201,24 @@ bool half_flow_wrong(int bx, int by)
     return periodic(bx, by) || (agreed && !rim);
 }
 
-// contour contrasté et immobile dans le bloc ou un voisin : titre, logo, sous-titre incrusté
-bool titled(int bx, int by)
+// motif répétitif assez large pour les images réduites que lisent les réseaux (plus fin : MC y voit mieux) et étendu,
+// pas un bloc isolé (rayures d'un vêtement, membres d'un personnage)
+bool wide_motif(int bx, int by)
 {
-    for (int dy = -1; dy <= 1; dy++)
-        for (int dx = -1; dx <= 1; dx++)
+    if (min(stat(bx, by, 10), stat(bx, by, 11)) >= p.half_perio)
+        return false;
+    int hit = 0;
+    for (int y = max(by - 2, 0); y <= min(by + 2, p.nby - 1); y++)
+        for (int x = max(bx - 2, 0); x <= min(bx + 2, p.nbx - 1); x++)
+            if (min(stat(x, y, 10), stat(x, y, 11)) < p.half_perio) hit++;
+    return hit >= MOTIF_BLOCKS;
+}
+
+// contour contrasté et immobile à r blocs au plus : titre, logo, sous-titre incrusté
+bool titled(int bx, int by, int r)
+{
+    for (int dy = -r; dy <= r; dy++)
+        for (int dx = -r; dx <= r; dx++)
             if (stat(bx + dx, by + dy, 4) * 1023.f >= TITLE_TEX && stat(bx + dx, by + dy, 5) < 0.5f * stat(bx + dx, by + dy, 4))
                 return true;
     return false;
@@ -392,9 +409,10 @@ void main()
         int c = (by * p.nbx + bx) * 45;
         drop_mc = stat(bx, by, 9) > p.wide;
         drop_nv = drop_nv || ((p.cands & 16) != 0 && min(pairs[c + 3], pairs[c + 8]) * 1023.f > p.wide);
-        // hors titre, dans un bloc sans texture ou mal suivi, un candidat isolé au milieu de la passe par zone fait une marche
-        if (p.zoned != 0 && !titled(bx, by)
-                && (stat(bx, by, 4) * 1023.f < TRACK_TEX || (!tracked(bx, by) && rushing(bx, by, 128, NEAR_SHARE))))
+        // hors titre, dans un bloc sans texture ou mal suivi, un candidat isolé au milieu de la passe par zone fait une
+        // marche ; sur un motif répétitif étendu, les autres se calent ensemble sur la période voisine
+        if (p.zoned != 0 && !titled(bx, by, 1)
+                && (stat(bx, by, 4) * 1023.f < TRACK_TEX || (!tracked(bx, by) && rushing(bx, by, 128, NEAR_SHARE)) || wide_motif(bx, by)))
         {
             const bool r05 = p.zoned == 2;
             const float apart = APART / 1023.f;
@@ -408,7 +426,19 @@ void main()
             }
         }
     }
-    if (share > 0.f || (p.wide > 0.f && (drop_mc || drop_nv || drop_r1 || drop_rb)))
+    // titre immobile sur fond mobile : MC et NV, qui suivent le fond, recopient le titre à côté ; les réseaux le gardent net
+    if (p.net_on != 0 && titled(bx, by, TITLE_REACH))
+    {
+        const int c = (by * p.nbx + bx) * 45;
+        const bool r05 = (p.cands & 2) != 0;
+        const float mc_gap = r05 ? min(pairs[c + 1], pairs[c + 4]) : pairs[c + 1];
+        const float nv_gap = r05 ? min(pairs[c + 3], pairs[c + 6]) : pairs[c + 3];
+        const float apart = APART / 1023.f;
+        const bool copied = mc_gap > apart && stat(bx, by, 9) > TITLE_ERROR * stat(bx, by, 4) * 1023.f;
+        drop_mc = drop_mc || copied;
+        drop_nv = drop_nv || ((p.cands & 16) != 0 && nv_gap > apart && (copied || pairs[c + 8] > apart));
+    }
+    if (share > 0.f || (p.net_on != 0 && (drop_mc || drop_nv || drop_r1 || drop_rb)))
     {
         mx = -3.4e38f;
         for (int c = 0; c < k; c++)
@@ -467,7 +497,7 @@ void main()
         mc_prio = cnt >= (mc_explained(bx, by) ? p.mcp_dil : p.net_on != 0 ? 5 : 9);
     }
     // mouvement extrême tout autour : passe par zone seule, sauf titre immobile ou objet net réellement suivi
-    if (p.zoned != 0 && !titled(bx, by) && rushing(bx, by, 64, RUSH_SHARE) && !tracked(bx, by))
+    if (p.zoned != 0 && !titled(bx, by, 1) && rushing(bx, by, 64, RUSH_SHARE) && !tracked(bx, by))
     {
         weights[o + (p.zoned == 2 ? 1 : 0)] = 1.f;
         weights[o + 5] = 0.f;
