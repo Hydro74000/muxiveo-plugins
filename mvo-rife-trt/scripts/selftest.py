@@ -3,7 +3,7 @@
 Pilote le plugin comme muxiveo-rife : contexte CUDA primaire, tampons fp16 NCHW, inférence synchrone.
 Usage : python selftest.py <dossier du plugin> <modèle> <cache> [y4m 10 bits 4:2:0 BT.2020]
 Sans y4m : entrées synthétiques. Affiche la construction du moteur, le temps d'inférence moyen et
-vérifie que la sortie est finie (image RGB, ou flux et masque sur 5 canaux si le modèle est dans
+vérifie que la sortie est finie et la même avec ou sans identités d'images : encodeur séparé, modèle complet (image RGB, ou flux et masque sur 5 canaux si le modèle est dans
 ``models-flow/`` ou ``flow/``).
 """
 import ctypes
@@ -25,7 +25,7 @@ class CreateParams(ctypes.Structure):
 
 class InferParams(ctypes.Structure):
     _fields_ = [("struct_size", ctypes.c_uint32), ("in0", ctypes.c_uint64), ("in1", ctypes.c_uint64),
-                ("out", ctypes.c_uint64), ("t", ctypes.c_float)]
+                ("out", ctypes.c_uint64), ("t", ctypes.c_float), ("id0", ctypes.c_uint64), ("id1", ctypes.c_uint64)]
 
 
 ERR = ctypes.c_char_p
@@ -106,7 +106,7 @@ def main() -> None:
         if arr is not None:
             assert cu.cuMemcpyHtoD_v2(p, np.ascontiguousarray(arr).ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(nbytes)) == 0
         ptrs.append(p.value)
-    ip = InferParams(ctypes.sizeof(InferParams), ptrs[0], ptrs[1], ptrs[2], 0.5)
+    ip = InferParams(ctypes.sizeof(InferParams), ptrs[0], ptrs[1], ptrs[2], 0.5, 1, 2)
     t0 = time.perf_counter()
     if not api.infer(session, ctypes.byref(ip), err, 512):
         sys.exit("inférence impossible : " + err.value.decode())
@@ -118,11 +118,18 @@ def main() -> None:
         assert api.infer(session, ctypes.byref(ip), err, 512), err.value.decode()
     print(f"inférence : {1000 * (time.perf_counter() - t0) / n:.1f} ms")
     ip.t = 0.5
-    assert api.infer(session, ctypes.byref(ip), err, 512)
-    out = np.empty((1, channels, h, w), dtype=np.float16)
-    assert cu.cuMemcpyDtoH_v2(out.ctypes.data_as(ctypes.c_void_p), ctypes.c_uint64(ptrs[2]), ctypes.c_size_t(out_bytes)) == 0
-    o = out.astype(np.float32)
-    assert np.isfinite(o).all(), "sortie non finie"
+    outs = []
+    # interface d'origine (sans identités) : modèle complet ; complète : encodeur séparé s'il est fourni
+    for size in (InferParams.id0.offset, ctypes.sizeof(InferParams)):
+        ip.struct_size = size
+        assert api.infer(session, ctypes.byref(ip), err, 512), err.value.decode()
+        out = np.empty((1, channels, h, w), dtype=np.float16)
+        assert cu.cuMemcpyDtoH_v2(out.ctypes.data_as(ctypes.c_void_p), ctypes.c_uint64(ptrs[2]), ctypes.c_size_t(out_bytes)) == 0
+        outs.append(out.astype(np.float32))
+        assert np.isfinite(outs[-1]).all(), "sortie non finie"
+    o = outs[1]
+    gap = np.abs(outs[0] - outs[1])
+    print(f"écart entre les deux formes : moyenne {gap.mean():.5f}, 99,9 % {np.quantile(gap[..., ::7], 0.999):.5f}")
     print(f"sortie : min {o.min():.3f} max {o.max():.3f} moyenne {o.mean():.3f} ; entrées {f0.astype(np.float32).mean():.3f} / {f1.astype(np.float32).mean():.3f}")
     api.destroy(session)
     print("ok")

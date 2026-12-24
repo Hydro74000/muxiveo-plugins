@@ -392,6 +392,7 @@ struct MvoTrtSession
     CUdeviceptr timestep = 0;
     int width = 0;
     int height = 0;
+    int out_channels = 3;                  // plans du tampon de sortie de l'appelant
     float last_t = -1.f;
 
     void info(const std::string& message) const
@@ -577,6 +578,21 @@ bool prepare_net(MvoTrtSession& s, TrtNet& n, const fs::path& model, std::string
         n.context->setDeviceMemoryV2(reinterpret_cast<void*>(n.workspace), static_cast<int64_t>(workspace_size));
     }
     return true;
+}
+
+// Le tampon de sortie appartient à l'appelant : jamais un graphe qui écrirait au-delà.
+bool output_fits(const MvoTrtSession& s, const TrtNet& n, std::string& error)
+{
+    const nvinfer1::Dims d = n.context->getTensorShape("out0");
+    if (d.nbDims == 4 && d.d[0] == 1 && d.d[1] == s.out_channels && d.d[2] == s.height && d.d[3] == s.width
+        && n.engine->getTensorDataType("out0") == nvinfer1::DataType::kHALF)
+        return true;
+    std::string shape;
+    for (int i = 0; i < d.nbDims; i++)
+        shape += (i ? " x " : "") + std::to_string(d.d[i]);
+    error = "sortie du modèle : " + shape + " au lieu de 1 x " + std::to_string(s.out_channels) + " x "
+            + std::to_string(s.height) + " x " + std::to_string(s.width) + " (fp16)";
+    return false;
 }
 
 // Exécution synchrone d'un réseau sur le flux de la session ; première exécution : noyaux spécialisés mis en cache.
@@ -767,13 +783,10 @@ MvoTrtSession* create(const MvoTrtCreateParams* p, char* error, size_t error_siz
             set_error(error, error_size, err);
             return nullptr;
         }
-        // Le tampon de sortie appartient à l'appelant : jamais un graphe qui écrirait au-delà.
-        const int expected = p->struct_size >= sizeof(MvoTrtCreateParams) && p->out_channels > 0 ? p->out_channels : 3;
-        const int produced = static_cast<int>((s->features ? s->body : s->full).engine->getTensorShape("out0").d[1]);
-        if (produced != expected)
+        s->out_channels = p->struct_size >= sizeof(MvoTrtCreateParams) && p->out_channels > 0 ? p->out_channels : 3;
+        if (!output_fits(*s, s->features ? s->body : s->full, err))
         {
-            set_error(error, error_size, "sortie du modèle : " + std::to_string(produced) + " canaux au lieu de "
-                                             + std::to_string(expected));
+            set_error(error, error_size, err);
             return nullptr;
         }
         if (c.cuMemAlloc(&s->timestep, static_cast<size_t>(s->width) * s->height * 2) != 0)
@@ -856,7 +869,7 @@ int infer(MvoTrtSession* s, const MvoTrtInferParams* p, char* error, size_t erro
     {
         try
         {
-            if (!prepare_net(*s, s->full, s->model_path, err))
+            if (!prepare_net(*s, s->full, s->model_path, err) || !output_fits(*s, s->full, err))
             {
                 s->full.release(c);
                 set_error(error, error_size, err);
