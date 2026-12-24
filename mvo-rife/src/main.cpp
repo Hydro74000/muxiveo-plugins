@@ -983,27 +983,31 @@ static int list_gpus(const Options& o)
 // Traitement
 // ---------------------------------------------------------------------------
 
-// Luma 8 bits (entrée du flux optique matériel) depuis une trame y4m brute.
+// Luma 8 bits (entrée du flux optique matériel) depuis une trame y4m brute ; T : type d'un échantillon.
 template <typename T>
-static void to_luma8(const T* luma, int w, int h, int shift, int scale, std::vector<uint8_t>& out)
+static void to_luma8(const uint8_t* luma, int w, int h, int shift, int scale, std::vector<uint8_t>& out)
 {
+    const auto at = [](const uint8_t* line, int x) {
+        T v;
+        memcpy(&v, line + (size_t)x * sizeof(T), sizeof(T));
+        return (unsigned)v;
+    };
     const int ow = (w + scale - 1) / scale;
     const int oh = (h + scale - 1) / scale;
     out.resize((size_t)ow * oh);
     for (int y = 0; y < oh; y++)
     {
-        const T* a = luma + (size_t)y * scale * w;
-        const T* b = scale == 1 ? a : luma + (size_t)std::min(2 * y + 1, h - 1) * w;
+        const uint8_t* a = luma + (size_t)y * scale * w * sizeof(T);
+        const uint8_t* b = scale == 1 ? a : luma + (size_t)std::min(2 * y + 1, h - 1) * w * sizeof(T);
         uint8_t* to = out.data() + (size_t)y * ow;
         if (scale == 1)
         {
             for (int x = 0; x < ow; x++)
-                to[x] = (uint8_t)std::min(255u, (unsigned)a[x] >> shift);
+                to[x] = (uint8_t)std::min(255u, at(a, x) >> shift);
             continue;
         }
         const auto mean = [&](int x0, int x1) {
-            const unsigned v = ((unsigned)a[x0] >> shift) + ((unsigned)a[x1] >> shift) + ((unsigned)b[x0] >> shift)
-                               + ((unsigned)b[x1] >> shift);
+            const unsigned v = (at(a, x0) >> shift) + (at(a, x1) >> shift) + (at(b, x0) >> shift) + (at(b, x1) >> shift);
             return (uint8_t)std::min(255u, (v + 2) / 4);
         };
         const int inner = w / 2;
@@ -1018,9 +1022,9 @@ static void to_luma8(const T* luma, int w, int h, int shift, int scale, std::vec
 static void to_luma8(const uint8_t* frame, const FrameFormat& fmt, std::vector<uint8_t>& out, int scale)
 {
     if (fmt.bytes_per_sample == 1)
-        to_luma8(frame, fmt.width, fmt.height, 0, scale, out);
+        to_luma8<uint8_t>(frame, fmt.width, fmt.height, 0, scale, out);
     else
-        to_luma8(reinterpret_cast<const uint16_t*>(frame), fmt.width, fmt.height, fmt.bit_depth - 8, scale, out);
+        to_luma8<uint16_t>(frame, fmt.width, fmt.height, fmt.bit_depth - 8, scale, out);
 }
 
 // Définition du flux des graphes de restauration : <dir>/model.json (« "flow_scale": x »), sinon selon le mode.

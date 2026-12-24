@@ -341,7 +341,7 @@ def load_net(name: str, weights: Path, scales, flow_only: bool = False):
 
 
 def check_reductions(path: Path) -> None:
-    """Refuse un graphe qui réduit de 4 ou plus par « Resize » : TensorRT for RTX 1.6.1 le calcule faux (voir `down`)."""
+    """Refuse et efface un graphe qui réduit de 4 ou plus par « Resize » : TensorRT for RTX 1.6.1 le calcule faux (voir `down`)."""
     graph = onnx.load(str(path)).graph
     values = {i.name: i for i in graph.initializer}
     values.update((n.output[0], n.attribute[0].t) for n in graph.node if n.op_type == "Constant")
@@ -350,6 +350,7 @@ def check_reductions(path: Path) -> None:
             continue
         scales = values.get(node.input[2]) if len(node.input) > 2 else None
         if scales is None or min(onnx.numpy_helper.to_array(scales), default=0.0) <= 0.25:
+            path.unlink()
             raise SystemExit(f"{path.name} : réduction « Resize » de 4 ou plus, ou d'échelle inconnue ({node.name})")
 
 
