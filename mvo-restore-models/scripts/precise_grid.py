@@ -23,6 +23,8 @@ def precise_grid(model: onnx.ModelProto) -> int:
     before: dict[int, list[onnx.NodeProto]] = {}  # nœuds à insérer devant un nœud (id)
     done: dict[str, str] = {}
     count = 0
+    typed = onnx.shape_inference.infer_shapes(model).graph
+    types = {v.name: v.type.tensor_type.elem_type for v in (*typed.value_info, *typed.input, *typed.output)}
 
     def add(anchor: onnx.NodeProto, node: onnx.NodeProto) -> str:
         before.setdefault(id(anchor), []).append(node)
@@ -39,8 +41,10 @@ def precise_grid(model: onnx.ModelProto) -> int:
             if value.dtype != np.float16:
                 return name  # axes, formes
             add(user, helper.make_node("Constant", [], [out], value=numpy_helper.from_array(value.astype(np.float32), out)))
-        elif node is not None and node.op_type == "Cast":
+        elif node is not None and node.op_type == "Cast" and types.get(node.input[0]) == TensorProto.FLOAT:
             return node.input[0]  # position ou échelle déjà calculée en float32
+        elif node is not None and node.op_type == "Cast" and types.get(node.input[0]) != TensorProto.FLOAT16:
+            add(user, helper.make_node("Cast", [node.input[0]], [out], to=TensorProto.FLOAT))  # positions entières
         elif node is not None and node.op_type in ARITHMETIC:
             inputs = [as_float(i, node) for i in node.input]
             clone = helper.make_node(node.op_type, inputs, [out])
