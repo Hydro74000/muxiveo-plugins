@@ -66,9 +66,7 @@ public:
         const size_t count = a.total() * a.elempack;
         if (!pipeline || a.dims != b.dims || a.w != b.w || a.h != b.h || a.d != b.d || a.c != b.c
             || a.elempack != b.elempack || a.elemsize != b.elemsize || a.cstep != b.cstep
-            || count % 4 != 0 || (a.elempack != 1 && a.elempack != 4)
-            // 4K en FP32 : plus de 65 535 groupes, limite de certains GPU (Intel) sur cet axe.
-            || (count / 4 + 63) / 64 > vkdev->info.max_workgroup_count_x())
+            || count % 4 != 0 || (a.elempack != 1 && a.elempack != 4))
         {
             const int result = add[1]->forward(in, out, cmd, opt);
             return result ? result : relu[1]->forward_inplace(out[0], cmd, opt);
@@ -76,12 +74,18 @@ public:
         out[0].create_like(a, opt.blob_vkallocator);
         if (out[0].empty()) return -100;
         if (out[0].cstep != a.cstep) return -1;
-        std::vector<ncnn::vk_constant_type> constants(2);
+        std::vector<ncnn::vk_constant_type> constants(3);
         constants[0].u32 = count / 4;
         constants[1].f = slope;
         ncnn::VkMat dispatch;
-        dispatch.w = constants[0].u32;
-        dispatch.h = dispatch.c = 1;
+        // 4K : plus de 65 535 groupes, limite de certains GPU (Intel) sur un axe ; répartis sur deux.
+        const uint32_t local = pipeline->local_size_x();
+        const uint32_t groups = (constants[0].u32 + local - 1) / local;
+        const uint32_t rows = (groups - 1) / vkdev->info.max_workgroup_count_x() + 1;
+        constants[2].u32 = (groups + rows - 1) / rows * local;
+        dispatch.w = (int)constants[2].u32;
+        dispatch.h = (int)rows;
+        dispatch.c = 1;
         cmd.record_pipeline(pipeline, {a, b, out[0]}, constants, dispatch);
         return 0;
     }

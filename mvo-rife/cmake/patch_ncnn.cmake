@@ -4,7 +4,8 @@
 # - sérialise l'exécution des lots de commandes entre les fils d'un même processus (VkCompute::submit_and_wait) :
 #   deux files de calcul d'un même périphérique exécutées en même temps (interpolation hybride et débruitage MVO-R2,
 #   chacun dans son fil) font perdre le périphérique sur les GPU NVIDIA (Xid 13 « dependence counter underflow »,
-#   VK_ERROR_DEVICE_LOST) ; exécution sérialisée : aucune perte, sans coût mesuré (bancs du 2026-11-04).
+#   VK_ERROR_DEVICE_LOST) ; exécution sérialisée : aucune perte, sans coût mesuré (bancs du 2026-11-04) ;
+# - répartit ReLU sur deux axes au-delà du nombre de groupes admis sur un seul (65 535 sur certains GPU, dépassé en 4K).
 function(muxiveo_patch_ncnn ncnn_dir)
     set(target "${ncnn_dir}/src/gpu.cpp")
     file(READ "${target}" content)
@@ -41,5 +42,32 @@ function(muxiveo_patch_ncnn ncnn_dir)
         string(REPLACE "${unlock_anchor}" "    muxiveo_gpu_lock.unlock();\n\n${unlock_anchor}" content "${content}")
         file(WRITE "${target}" "${content}")
         message(STATUS "ncnn : exécution GPU sérialisée entre fils (correctif muxiveo-rife)")
+    endif()
+
+    set(target "${ncnn_dir}/src/layer/vulkan/relu_vulkan.cpp")
+    file(READ "${target}" content)
+    string(FIND "${content}" "MUXIVEO_RELU_ROWS" marker)
+    if(marker EQUAL -1)
+        set(shader "${ncnn_dir}/src/layer/vulkan/shader/relu.comp")
+        file(READ "${shader}" shader_content)
+        set(constants_anchor "    std::vector<vk_constant_type> constants(1);\n    constants[0].u32 = n;\n")
+        set(dispatch_anchor "    dispatcher.w = n;\n    dispatcher.h = 1;\n")
+        set(uniform_anchor "    uint n;\n} p;\n")
+        set(index_anchor "    uint gi = gl_GlobalInvocationID.x;\n")
+        string(FIND "${content}" "${constants_anchor}" constants_position)
+        string(FIND "${content}" "${dispatch_anchor}" dispatch_position)
+        string(FIND "${shader_content}" "${uniform_anchor}" uniform_position)
+        string(FIND "${shader_content}" "${index_anchor}" index_position)
+        if(constants_position EQUAL -1 OR dispatch_position EQUAL -1 OR uniform_position EQUAL -1 OR index_position EQUAL -1)
+            message(FATAL_ERROR "Correctif ncnn : ancre ReLU introuvable dans ${target} (ncnn modifié ?)")
+        endif()
+        # longueur d'une ligne transmise : le shader ne connaît pas la taille de groupe, fixée après sa compilation
+        string(REPLACE "${constants_anchor}" "    // MUXIVEO_RELU_ROWS\n    const uint32_t local = pipeline_relu->local_size_x();\n    const uint32_t groups = ((uint32_t)n + local - 1) / local;\n    const uint32_t rows = (groups - 1) / vkdev->info.max_workgroup_count_x() + 1;\n    std::vector<vk_constant_type> constants(2);\n    constants[0].u32 = n;\n    constants[1].u32 = (groups + rows - 1) / rows * local;\n" content "${content}")
+        string(REPLACE "${dispatch_anchor}" "    dispatcher.w = constants[1].u32;\n    dispatcher.h = rows;\n" content "${content}")
+        string(REPLACE "${uniform_anchor}" "    uint n;\n    uint row;\n} p;\n" shader_content "${shader_content}")
+        string(REPLACE "${index_anchor}" "    uint gi = gl_GlobalInvocationID.y * p.row + gl_GlobalInvocationID.x;\n" shader_content "${shader_content}")
+        file(WRITE "${shader}" "${shader_content}")
+        file(WRITE "${target}" "${content}")
+        message(STATUS "ncnn : ReLU réparti sur deux axes (correctif muxiveo-rife)")
     endif()
 endfunction()

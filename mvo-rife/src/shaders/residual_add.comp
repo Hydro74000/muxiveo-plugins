@@ -6,7 +6,7 @@
 layout(binding = 0) readonly buffer a_blob { sfpvec4 a[]; };
 layout(binding = 1) readonly buffer b_blob { sfpvec4 b[]; };
 layout(binding = 2) writeonly buffer o_blob { sfpvec4 o[]; };
-layout(push_constant) uniform parameter { uint n; float slope; } p;
+layout(push_constant) uniform parameter { uint n; float slope; uint row; } p;
 float storage_round(float value)
 {
     // Les conversions pack/unpack peuvent être éliminées par le pilote :
@@ -33,7 +33,7 @@ float storage_round(float value)
 }
 void main()
 {
-    uint i = gl_GlobalInvocationID.x;
+    uint i = gl_GlobalInvocationID.y * p.row + gl_GlobalInvocationID.x;
     if (i >= p.n) return;
     precise afpvec4 v = buffer_ld4(a, i) + buffer_ld4(b, i);
 #if NCNN_fp16_storage || NCNN_fp16_packed

@@ -3,7 +3,10 @@ from pathlib import Path
 import shutil
 import subprocess
 
+import numpy as np
 import pytest
+
+import test_warp_blend
 
 SOURCE = Path(__file__).resolve().parents[1] / 'src'
 GRAPH = '''7767517
@@ -89,3 +92,18 @@ def test_weighted_layers_and_bytes_order_are_preserved(fuse):
     count, output = fuse(graph)
     assert count == 1
     assert output.splitlines()[-1] == graph.splitlines()[-1]
+
+
+@pytest.mark.parametrize('graph', ['7767517\n3 3\nInput a 0 1 in0\nInput b 0 1 in1\nrife.AddRelu somme 2 1 in0 in1 out0 0=0.2\n',
+                                   '7767517\n4 4\nInput a 0 1 in0\nInput b 0 1 in1\nBinaryOp somme 2 1 in0 in1 s 0=0\nReLU seuil 1 1 s out0 0=0.2\n'])
+@pytest.mark.parametrize('precision', ['fp16', 'fp32'])
+def test_4k_tensors_go_past_the_group_limit_of_one_axis(tmp_path, graph, precision):
+    """Tenseur du réseau en 4K : plus de 65 535 groupes, limite de llvmpipe, d'Intel et d'AMD sur un axe."""
+    if not test_warp_blend.RUNNER:
+        pytest.skip('MUXIVEO_GRAPH_RUNNER absent (cible CMake graph_runner)')
+    rng = np.random.default_rng(3)
+    a, b = (rng.integers(-1024, 1024, (64, 544, 960)).astype('<f4') / 256 for _ in range(2))
+    out = test_warp_blend.run(tmp_path, graph, {'in0': a, 'in1': b}, 'vulkan', precision)
+    assert out is not None
+    total = a + b
+    assert np.abs(out - np.where(total < 0, 0.2 * total, total)).max() < 2e-3
