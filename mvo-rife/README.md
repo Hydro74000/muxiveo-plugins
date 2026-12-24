@@ -46,6 +46,8 @@ Muxiveo : l'application retient la version la plus récente dont le contrat (`--
   déplacent aussi les images en bicubique (même noyau, mêmes bornes) ; les autres modèles gardent leur rendu.
 - **Recherche de mouvement plus rapide**, à résultat égal aux arrondis près : lectures partagées entre lignes, blocs unis
   que l'arbitrage écarterait non recherchés, prédictions identiques calculées une fois.
+- **Préparation du flux NVIDIA plus rapide**, à résultat identique : luma d'une image reprise pour la paire suivante,
+  médianes par bloc calculées par lots.
 - **Mode rapide de mvo2** (`--uhd`) : réseau propre au flux demi-résolution (`network v415mvo2uhd`), seul juge par bloc ;
   la compensation l'emporte quand elle explique bien un motif répétitif ou que le flux NVIDIA la confirme.
 - **Grands mouvements et passe inverse d'Ultra plus rapides avec mvo2** : le second réseau lit les images réduites de
@@ -427,7 +429,7 @@ réduites avant d'être assemblées, les assemblages qui se suivent n'en font pl
 double disparaissent et le facteur par canal rejoint l'addition fusionnée. Un graphe inconnu est laissé tel quel.
 Même calcul : en 32 bits, écart d'un code sur 1023 au plus ; en 16 bits, seuls les arrondis diffèrent. En Vulkan
 4K ×2 (RTX 4070 Ti SUPER, cache des têtes actif), débit en hausse d'environ 12 à 20 % sur une scène calme et de 25 à
-30 % sur des mouvements extrêmes. L'accélération TensorRT, qui suit son propre graphe, n'est pas concernée.
+30 % sur des mouvements extrêmes. L'accélération TensorRT a ses propres graphes, allégés dans mvo-rife-trt 1.4.0.
 
 Le moteur retire également les sorties de flux inutilisées lors du
 chargement Vulkan : une déconvolution à 24 sorties suivie d'un PixelShuffle ×2

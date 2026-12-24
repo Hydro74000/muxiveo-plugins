@@ -984,37 +984,43 @@ static int list_gpus(const Options& o)
 // ---------------------------------------------------------------------------
 
 // Luma 8 bits (entrée du flux optique matériel) depuis une trame y4m brute.
-static void to_luma8(const uint8_t* frame, const FrameFormat& fmt, std::vector<uint8_t>& out, int scale = 1)
+template <typename T>
+static void to_luma8(const T* luma, int w, int h, int shift, int scale, std::vector<uint8_t>& out)
 {
-    // scale 2 : moyenne 2×2 (flux calculé à demi-résolution)
-    const int w = fmt.width;
-    const int h = fmt.height;
     const int ow = (w + scale - 1) / scale;
     const int oh = (h + scale - 1) / scale;
     out.resize((size_t)ow * oh);
-    const int shift = fmt.bit_depth - 8;
-    auto at = [&](int x, int y) -> unsigned {
-        const size_t i = (size_t)y * w + x;
-        if (fmt.bytes_per_sample == 1)
-            return frame[i];
-        return ((unsigned)frame[2 * i] | ((unsigned)frame[2 * i + 1] << 8)) >> shift;
-    };
     for (int y = 0; y < oh; y++)
     {
-        for (int x = 0; x < ow; x++)
+        const T* a = luma + (size_t)y * scale * w;
+        const T* b = scale == 1 ? a : luma + (size_t)std::min(2 * y + 1, h - 1) * w;
+        uint8_t* to = out.data() + (size_t)y * ow;
+        if (scale == 1)
         {
-            unsigned v;
-            if (scale == 1)
-                v = at(x, y);
-            else
-            {
-                const int x1 = std::min(2 * x + 1, w - 1);
-                const int y1 = std::min(2 * y + 1, h - 1);
-                v = (at(2 * x, 2 * y) + at(x1, 2 * y) + at(2 * x, y1) + at(x1, y1) + 2) / 4;
-            }
-            out[(size_t)y * ow + x] = (uint8_t)std::min(255u, v);
+            for (int x = 0; x < ow; x++)
+                to[x] = (uint8_t)std::min(255u, (unsigned)a[x] >> shift);
+            continue;
         }
+        const auto mean = [&](int x0, int x1) {
+            const unsigned v = ((unsigned)a[x0] >> shift) + ((unsigned)a[x1] >> shift) + ((unsigned)b[x0] >> shift)
+                               + ((unsigned)b[x1] >> shift);
+            return (uint8_t)std::min(255u, (v + 2) / 4);
+        };
+        const int inner = w / 2;
+        for (int x = 0; x < inner; x++)
+            to[x] = mean(2 * x, 2 * x + 1);
+        if (inner < ow)
+            to[inner] = mean(w - 1, w - 1);
     }
+}
+
+// Luma 8 bits ; scale 2 : moyenne 2×2 (flux calculé à demi-résolution).
+static void to_luma8(const uint8_t* frame, const FrameFormat& fmt, std::vector<uint8_t>& out, int scale)
+{
+    if (fmt.bytes_per_sample == 1)
+        to_luma8(frame, fmt.width, fmt.height, 0, scale, out);
+    else
+        to_luma8(reinterpret_cast<const uint16_t*>(frame), fmt.width, fmt.height, fmt.bit_depth - 8, scale, out);
 }
 
 // Définition du flux des graphes de restauration : <dir>/model.json (« "flow_scale": x »), sinon selon le mode.
@@ -1565,6 +1571,7 @@ static int run(const Options& o, const fs::path& exe_dir)
     int64_t nvof_job_pair = -1;   // paire du calcul en cours (nvof_pending)
     bool nvof_failed = false;
     std::vector<uint8_t> luma_a, luma_b;
+    int64_t luma_of_b = -1;   // image source convertie dans luma_b
     std::vector<int16_t> flow_f, flow_b;
     std::vector<float> hints_next;   // médianes par bloc du flux, calculées avec lui en arrière-plan
     bool nvof_pending = false;
@@ -1998,9 +2005,14 @@ static int run(const Options& o, const fs::path& exe_dir)
     auto launch_nvof = [&](FrameBuffer fa, FrameBuffer fb, int64_t pair) {
         if (nvof_pending)
             nvof_job.wait();   // paire sautée (coupe, trame figée) : calcul abandonné
-        nvof_job = std::async(std::launch::async, [&, fa, fb]() {
-            to_luma8((const uint8_t*)fa->data(), fmt, luma_a, nvof.scale());
+        nvof_job = std::async(std::launch::async, [&, fa, fb, pair]() {
+            // seconde image de la paire précédente : déjà convertie
+            if (luma_of_b == pair)
+                luma_a.swap(luma_b);
+            else
+                to_luma8((const uint8_t*)fa->data(), fmt, luma_a, nvof.scale());
             to_luma8((const uint8_t*)fb->data(), fmt, luma_b, nvof.scale());
+            luma_of_b = pair + 1;
             if (!nvof.compute(luma_a.data(), luma_b.data(), flow_f, flow_b, nvof_err))
                 return false;
             engine.compute_flow_hints(flow_f.data(), flow_b.data(), nvof.grid_w(), nvof.grid_h(), nvof.grid() * nvof.scale(),

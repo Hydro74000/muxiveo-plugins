@@ -733,10 +733,33 @@ uint32_t RifeEngine::vendor_id() const
     return vkdev ? vkdev->info.vendor_id() : 0;
 }
 
-static float median_of(std::vector<float>& v)
+static int median_of(int* v, int n, int rank)
 {
-    std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
-    return v[v.size() / 2];
+    std::nth_element(v, v + rank, v + n);
+    return v[rank];
+}
+
+// Huit médianes de seize valeurs à la fois (une par colonne) : réseau de tri de Batcher, vectorisé par le compilateur.
+static void sort16x8(int16_t v[16][8])
+{
+    static const std::vector<std::pair<int, int>> exchanges = [] {
+        std::vector<std::pair<int, int>> e;
+        for (int p = 1; p < 16; p *= 2)
+            for (int k = p; k >= 1; k /= 2)
+                for (int j = k % p; j + k < 16; j += 2 * k)
+                    for (int i = 0; i < k && i + j + k < 16; i++)
+                        if ((i + j) / (2 * p) == (i + j + k) / (2 * p))
+                            e.emplace_back(i + j, i + j + k);
+        return e;
+    }();
+    for (const auto& [a, b] : exchanges)
+        for (int l = 0; l < 8; l++)
+        {
+            const int16_t lo = std::min(v[a][l], v[b][l]);
+            const int16_t hi = std::max(v[a][l], v[b][l]);
+            v[a][l] = lo;
+            v[b][l] = hi;
+        }
 }
 
 void RifeEngine::set_flow_hints(const int16_t* fwd, const int16_t* bwd, int gw, int gh, int grid, float vscale)
@@ -753,36 +776,41 @@ void RifeEngine::compute_flow_hints(const int16_t* fwd, const int16_t* bwd, int 
     const int bh = (lh[0] + 15) / 16;
     const int cells = std::max(1, 16 / grid);
     out.assign((size_t)bw * bh * 4, 0.f);
-    std::vector<float> fx, fy, bx_, by_;
+    // Médiane supérieure (rang n / 2) des vecteurs du bloc ; sens retour pris en opposé, donc rang symétrique.
+    const auto store = [&](int bx, int by, int channel, int value) {
+        out[((size_t)by * bw + bx) * 4 + channel] = (channel < 2 ? vscale : -vscale) * (float)value / 32.f;
+    };
+    std::vector<int> v((size_t)cells * cells);
     for (int by = 0; by < bh; by++)
     {
-        for (int bx = 0; bx < bw; bx++)
-        {
-            fx.clear(); fy.clear(); bx_.clear(); by_.clear();
-            for (int j = 0; j < cells; j++)
-            {
-                const int gy = by * cells + j;
-                if (gy >= gh)
-                    break;
-                for (int i = 0; i < cells; i++)
+        int bx = 0;
+        if (cells == 4 && (by + 1) * 4 <= gh)
+            for (; bx + 8 <= bw && (bx + 8) * 4 <= gw; bx += 8)
+                for (int channel = 0; channel < 4; channel++)
                 {
-                    const int gx = bx * cells + i;
-                    if (gx >= gw)
-                        break;
-                    const size_t k = ((size_t)gy * gw + gx) * 2;
-                    fx.push_back(vscale * fwd[k] / 32.f);
-                    fy.push_back(vscale * fwd[k + 1] / 32.f);
-                    bx_.push_back(-vscale * bwd[k] / 32.f);
-                    by_.push_back(-vscale * bwd[k + 1] / 32.f);
+                    const int16_t* from = (channel < 2 ? fwd : bwd) + ((size_t)by * 4 * gw + bx * 4) * 2 + channel % 2;
+                    int16_t m[16][8];
+                    for (int j = 0; j < 4; j++)
+                        for (int l = 0; l < 8; l++)
+                            for (int i = 0; i < 4; i++)
+                                m[4 * j + i][l] = from[((size_t)j * gw + 4 * l + i) * 2];
+                    sort16x8(m);
+                    for (int l = 0; l < 8; l++)
+                        store(bx + l, by, channel, m[channel < 2 ? 8 : 7][l]);
                 }
+        for (; bx < bw; bx++)
+        {
+            const int y0 = by * cells, y1 = std::min(gh, y0 + cells), x0 = bx * cells, x1 = std::min(gw, x0 + cells);
+            const int n = std::max(0, y1 - y0) * std::max(0, x1 - x0);
+            for (int channel = 0; n > 0 && channel < 4; channel++)   // bloc entièrement dans le padding : vecteur nul
+            {
+                const int16_t* from = (channel < 2 ? fwd : bwd) + channel % 2;
+                int k = 0;
+                for (int y = y0; y < y1; y++)
+                    for (int x = x0; x < x1; x++)
+                        v[k++] = from[((size_t)y * gw + x) * 2];
+                store(bx, by, channel, median_of(v.data(), n, channel < 2 ? n / 2 : n - 1 - n / 2));
             }
-            float* dst = &out[((size_t)by * bw + bx) * 4];
-            if (fx.empty())
-                continue;   // bloc entièrement dans le padding : vecteur nul
-            dst[0] = median_of(fx);
-            dst[1] = median_of(fy);
-            dst[2] = median_of(bx_);
-            dst[3] = median_of(by_);
         }
     }
 }
