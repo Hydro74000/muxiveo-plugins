@@ -172,8 +172,10 @@ private:
             // Un masque à un seul canal peut arriver en deux dimensions.
             const bool flat = i == 3 && in[i].dims == 2;
             // Flux et masque à la taille des images, ou à la moitié (réseau exécuté sur des images réduites).
-            const int part = i >= 2 && in[2].w * 2 == in[0].w ? 2 : 1;
-            if ((in[i].dims != 3 && !flat) || in[i].w * part != in[0].w || in[i].h * part != in[0].h
+            // Le padding propre à cette passe peut dépasser la moitié exacte.
+            const int part = i < 2 || in[2].w == in[0].w ? 1 : 2;
+            const auto fits = [&](int small, int full) { return small * part >= full && small * part < full + (part > 1 ? 128 : 1); };
+            if ((in[i].dims != 3 && !flat) || !fits(in[i].w, in[0].w) || !fits(in[i].h, in[0].h)
                 || (!flat && in[i].c * in[i].elempack != channels[i])) return false;
         }
         return true;

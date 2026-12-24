@@ -75,7 +75,17 @@ layout (push_constant) uniform parameter
     float half_nv;        // ...ou NV d'accord avec MC : écart efficace sous cette part de celui de MC à R1
     float wide;           // --uhd, mouvement extrême (R1 calculé sur les images entières ; 0 : non) : MC écartée au-delà de
                           // cette erreur bilatérale, NV au-delà de cet écart efficace à R1 et à MC (codes)
+    int zoned;            // passe des mouvements extrêmes choisie par zone : 0 absente, 1 en R1 (--uhd), 2 en R05
+    float rush_px;        // déplacement extrême (px)
 } p;
+
+// Mouvement extrême, passe choisie par zone (zone_*.comp)
+const float RUSH_SHARE = 0.5f;    // part du voisinage (64 px) en mouvement extrême à partir de laquelle elle est prise seule
+const float NEAR_SHARE = 0.01f;   // part du voisinage (128 px) où les autres candidats sont surveillés
+const float APART = 16.f;         // écart efficace à cette passe au-delà duquel un candidat surveillé est écarté (codes)
+const float TITLE_TEX = 16.f;     // texture d'un titre (codes), immobile : |A − B| sous la moitié de cette texture
+const float TRACK_TEX = 12.f;     // texture d'un objet suivi (codes)...
+const float TRACK_ERROR = 0.8f;   // ...et erreur bilatérale de MC, en part de cette texture
 
 const float NET_TEX = 10.f / 1023.f;   // réseau : texture minimale d'un motif répétitif (zones unies : 2 à 5 codes)
 
@@ -185,6 +195,42 @@ bool half_flow_wrong(int bx, int by)
     bool agreed = (p.cands & 16) != 0 && pairs[c * 45 + 8] * 1023.f < p.half_nv * apart;
     bool rim = bx < 2 || by < 2 || bx >= p.nbx - 2 || by >= p.nby - 2;
     return periodic(bx, by) || (agreed && !rim);
+}
+
+// contour contrasté et immobile dans le bloc ou un voisin : titre, logo, sous-titre incrusté
+bool titled(int bx, int by)
+{
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++)
+            if (stat(bx + dx, by + dy, 4) * 1023.f >= TITLE_TEX && stat(bx + dx, by + dy, 5) < 0.5f * stat(bx + dx, by + dy, 4))
+                return true;
+    return false;
+}
+
+// objet net réellement suivi par la compensation de mouvement (bloc ou voisin) : le sélecteur y choisit bien
+bool tracked(int bx, int by)
+{
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            float tex = stat(bx + dx, by + dy, 4) * 1023.f;
+            if (tex >= TRACK_TEX && stat(bx + dx, by + dy, 9) < TRACK_ERROR * tex)
+                return true;
+        }
+    return false;
+}
+
+// part du voisinage du bloc (r : px) en mouvement extrême au moins égale à share
+bool rushing(int bx, int by, int r, float share)
+{
+    int hit = 0, all = 0;
+    for (int y = max(0, (by * p.block - r) / 16); y < min(p.mc_bh, ((by + 1) * p.block + r + 15) / 16); y++)
+        for (int x = max(0, (bx * p.block - r) / 16); x < min(p.mc_bw, ((bx + 1) * p.block + r + 15) / 16); x++)
+        {
+            all++;
+            if (length(field[y * p.mc_bw + x]) >= p.rush_px) hit++;
+        }
+    return all > 0 && float(hit) >= share * float(all);
 }
 
 void main()
@@ -340,23 +386,39 @@ void main()
     }
     // mouvement extrême : le choix appris mêle encore à R1 une compensation qui n'explique plus rien, ou un flux isolé
     bool drop_mc = false;
+    bool drop_r1 = false;
     if (p.wide > 0.f && p.net_on != 0)
     {
         int c = (by * p.nbx + bx) * 45;
         drop_mc = stat(bx, by, 9) > p.wide;
         drop_nv = drop_nv || ((p.cands & 16) != 0 && min(pairs[c + 3], pairs[c + 8]) * 1023.f > p.wide);
+        // hors titre, dans un bloc sans texture ou mal suivi, un candidat isolé au milieu de la passe par zone fait une marche
+        if (p.zoned != 0 && !titled(bx, by)
+                && (stat(bx, by, 4) * 1023.f < TRACK_TEX || (!tracked(bx, by) && rushing(bx, by, 128, NEAR_SHARE))))
+        {
+            const bool r05 = p.zoned == 2;
+            const float apart = APART / 1023.f;
+            drop_mc = drop_mc || pairs[c + (r05 ? 4 : 1)] > apart;
+            drop_nv = drop_nv || ((p.cands & 16) != 0 && pairs[c + (r05 ? 6 : 3)] > apart);
+            if (r05)
+            {
+                drop_rb = drop_rb || ((p.cands & 8) != 0 && pairs[c + 5] > apart);
+                drop_r1 = pairs[c] > apart;
+                drop_r05 = drop_r05 && !drop_r1;
+            }
+        }
     }
-    if (share > 0.f || (p.wide > 0.f && (drop_mc || drop_nv)))
+    if (share > 0.f || (p.wide > 0.f && (drop_mc || drop_nv || drop_r1 || drop_rb)))
     {
         mx = -3.4e38f;
         for (int c = 0; c < k; c++)
-            if (!((drop_nv && slot[c] == 4) || (drop_r05 && slot[c] == 1) || (drop_rb && slot[c] == 3) || (drop_mc && slot[c] == 2)))
+            if (!((drop_nv && slot[c] == 4) || (drop_r05 && slot[c] == 1) || (drop_rb && slot[c] == 3) || (drop_mc && slot[c] == 2) || (drop_r1 && slot[c] == 0)))
                 mx = max(mx, logit[c]);
     }
     float sum = 0.f;
     for (int c = 0; c < k; c++)
     {
-        logit[c] = ((drop_nv && slot[c] == 4) || (drop_r05 && slot[c] == 1) || (drop_rb && slot[c] == 3) || (drop_mc && slot[c] == 2))
+        logit[c] = ((drop_nv && slot[c] == 4) || (drop_r05 && slot[c] == 1) || (drop_rb && slot[c] == 3) || (drop_mc && slot[c] == 2) || (drop_r1 && slot[c] == 0))
                        ? 0.f : exp(logit[c] - mx);
         sum += logit[c];
     }
@@ -381,7 +443,7 @@ void main()
     // MC ne voit pas, où R05 est juste)
     bool r05_iso = p.r05_clamp_iso > 0.f && stat(bx, by, 0) >= p.r05_clamp_iso * stat(bx, by, 1)
                    && (p.r05_clamp_iso_perio >= 0.f || min(stat(bx, by, 10), stat(bx, by, 11)) < p.r05_clamp_iso_perio);
-    weights[o + 5] = (p.cands & 2) != 0 && p.r05_clamp > 0.f && p.mc_bw > 0 && n_slow_out == 0 && !r05_spread
+    weights[o + 5] = !drop_r1 && (p.cands & 2) != 0 && p.r05_clamp > 0.f && p.mc_bw > 0 && n_slow_out == 0 && !r05_spread
                      && (stat(bx, by, 1) < p.r05_clamp_cons || r05_iso) ? 1.f : 0.f;
     // priorité MC : motif répétitif (bardage, façade quadrillée) où le champ MC explique bien les deux sources et où
     // l'image de RIFE s'en écarte nettement sur une zone étendue (RIFE ondule) ; pas là où MC se contredit (blocs
@@ -403,6 +465,13 @@ void main()
             }
         // réseau : un trou de la zone (au moins 5 voisins retenus) la suit même mal expliqué (changement de lumière)
         mc_prio = cnt >= (mc_explained(bx, by) ? p.mcp_dil : p.net_on != 0 ? 5 : 9);
+    }
+    // mouvement extrême tout autour : passe par zone seule, sauf titre immobile ou objet net réellement suivi
+    if (p.zoned != 0 && !titled(bx, by) && rushing(bx, by, 64, RUSH_SHARE) && !tracked(bx, by))
+    {
+        weights[o + (p.zoned == 2 ? 1 : 0)] = 1.f;
+        weights[o + 5] = 0.f;
+        return;
     }
     if (!drop_mc && (mc_prio || (p.net_on != 0 && half_flow_wrong(bx, by))))
     {

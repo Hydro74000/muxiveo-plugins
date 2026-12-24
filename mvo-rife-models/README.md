@@ -17,6 +17,8 @@ TensorRT.
 - mvo1 : graphe identique au modèle de base, seuls les poids changent (`--uhd` et TensorRT inchangés).
 - mvo2 : même réseau, graphe adapté par `scripts/warpblend_param.py` (fin fusionnée `mvo.WarpBlend`, entrées bornées
   `mvo.Clamp`) ; refusé au chargement par un moteur antérieur à 1.16.0, qui ne connaît pas ces couches.
+- `extreme.*` et `zone.*` (mvo2) : réseau des mouvements extrêmes et choix par zone, facultatifs ; un moteur antérieur
+  ne les lit pas.
 - Release `mvo-rife-models-vX.Y.Z` (jamais « latest »), cumulative : tous les modèles du catalogue,
   `manifest.json` (SHA-256 de chaque fichier) et licences.
 

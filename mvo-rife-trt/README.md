@@ -12,6 +12,8 @@ lui-même (page Extensions). Sans lui, ou au moindre problème, le traitement co
 
 - Modèle `rife-v4.15-mvo2`, dans `models-flow/` : le réseau rend le flux et le masque, muxiveo-rife (1.16.0 ou plus
   récent) calcule les déformations finales bicubiques et le mélange avec la même couche qu'en Vulkan.
+- Modèle `rife-v4.15-mvo2-extreme` (`models-flow/`) : cascade des mouvements extrêmes du même modèle, sur les images
+  réduites de moitié.
 - Session refusée si le nombre de canaux produits diffère de celui du tampon annoncé par muxiveo-rife.
 - Un moteur plus ancien ne lit que `models/` : ses modèles sont inchangés, mvo2 lui est inconnu.
 

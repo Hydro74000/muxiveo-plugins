@@ -67,12 +67,14 @@ enum class InterpEngine
 };
 
 // Passe du réseau RIFE. Main : réseau principal (images réduites en --uhd si le modèle a une fin séparée) ; Wide : graphe
-// réécrit, flux à demi-résolution calculé sur les images entières ; Reduced : réseau principal sur images réduites.
+// réécrit, flux à demi-résolution calculé sur les images entières ; Reduced : réseau principal sur images réduites ;
+// Extreme : réseau des mouvements extrêmes (extreme.param), calculé au quart puis à la moitié de l'image.
 enum class RifePass
 {
     Main,
     Wide,
-    Reduced
+    Reduced,
+    Extreme
 };
 
 // Trame déjà convertie en RGB paddé et résidente sur le GPU.
@@ -107,6 +109,13 @@ public:
     // Moteur hybride : second réseau à flux demi-résolution, substitué à l'hybride là où le
     // déplacement entre les deux sources est grand (padding du modèle x2 requis).
     bool load_large_motion_model(const std::filesystem::path& dir, std::string& error);
+    // Mouvements extrêmes : réseau dédié et choix par zone entre lui et la passe Wide (extreme.*, zone.* du modèle,
+    // facultatifs) ; après load_large_motion_model.
+    bool load_extreme_motion_model(const std::filesystem::path& dir, std::string& error);
+    bool extreme_motion() const { return zoned; }
+    // Images lues par ce réseau : moitié des images paddées, multiples de 64.
+    int extreme_width() const { return (w_padded / 2 + 63) / 64 * 64; }
+    int extreme_height() const { return (h_padded / 2 + 63) / 64 * 64; }
     bool configure(const FrameFormat& fmt, const ColorParams& color, std::string& error);
 
     // Types de couches ajoutés à ncnn que ce moteur sait exécuter (types admis dans flownet.param).
@@ -161,11 +170,11 @@ public:
     const NetworkTrace& network_trace(RifePass pass) const { return traces[(int)pass]; }
     // Empreintes des fichiers de modèle relevées au chargement de chaque réseau (avant load_model).
     void set_fingerprints(bool on) { fingerprints_on = on; }
-    const ModelFingerprint& fingerprint(bool large) const { return fingerprints[large ? 1 : 0]; }
+    const ModelFingerprint& fingerprint(RifePass pass) const { return fingerprints[pass == RifePass::Extreme ? 2 : pass == RifePass::Wide ? 1 : 0]; }
     // Paires (trames source consécutives) traitées / avec grands mouvements.
     int64_t large_motion_pairs_total() const { return lm_pairs_total; }
     int64_t large_motion_pairs_active() const { return lm_pairs_active; }
-    bool uses_trt() const { return trt[0] != nullptr; }
+    bool uses_trt(RifePass pass = RifePass::Main) const { return trt[(int)pass] != nullptr; }
     const ncnn::VulkanDevice* device() const { return vkdev; }
     int padded_width() const { return w_padded; }
     int padded_height() const { return h_padded; }
@@ -240,7 +249,16 @@ private:
     // Image RIFE au temps t : réseau ncnn enregistré dans cmd, ou plugin TensorRT (cmd soumis et réinitialisé,
     // sortie dans un tampon partagé). Échec du plugin : avertissement puis ncnn pour la suite.
     bool infer_rife(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const ncnn::VkMat& in1, float t, ncnn::VkMat& out,
-                    std::string& error, RifePass pass = RifePass::Main, uint64_t a_id = 0, uint64_t b_id = 0, int flip = 0);
+                    std::string& error, RifePass pass = RifePass::Main, uint64_t a_id = 0, uint64_t b_id = 0, int flip = 0,
+                    ncnn::VkMat* motion_only = nullptr);
+    // Mouvement extrême : passe Wide et réseau dédié, choisis par zone de 8 px ; passe Wide seule sans ce réseau.
+    bool infer_zoned(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const ncnn::VkMat& in1, float t, ncnn::VkMat& out,
+                     std::string& error, uint64_t a_id, uint64_t b_id);
+    bool infer_extreme(ncnn::VkCompute& cmd, const GpuFrame& a, const GpuFrame& b, float t, ncnn::VkMat& out, std::string& error)
+    {
+        return zoned ? infer_zoned(cmd, a.rgb, b.rgb, t, out, error, a.id, b.id)
+                     : infer_rife(cmd, a.rgb, b.rgb, t, out, error, RifePass::Wide, a.id, b.id);
+    }
     bool record_flip(ncnn::VkCompute& cmd, const ncnn::VkMat& src, int flip, ncnn::VkMat& dst, std::string& error);
     bool interpolate_tta(const GpuFrame& a, const GpuFrame& b, float t, uint8_t* dst, std::string& error);
     bool rife_tta_rgb(const GpuFrame& a, const GpuFrame& b, float t, ncnn::VkMat& merged, std::string& error);
@@ -271,6 +289,12 @@ private:
     ncnn::VkAllocator* staging_vkallocator;
     ncnn::Net flownet;
     ncnn::Net flownet_lm;   // flux demi-résolution (grands mouvements, moteur hybride)
+    ncnn::Net flownet_extreme; // mouvements extrêmes
+    ncnn::Net zone_net;        // choix par zone
+    bool zoned = false;
+    ncnn::Pipeline* pipeline_zone_cells = nullptr;
+    ncnn::Pipeline* pipeline_zone_index = nullptr;
+    ncnn::Pipeline* pipeline_zone_blend = nullptr;
     ncnn::Option opt;
 
     ncnn::Pipeline* pipeline_yuv_to_rgb;
@@ -305,10 +329,10 @@ private:
     // Une identité nulle impose la copie (sources non identifiées). Les deux réseaux
     // possèdent chacun leurs tampons ; une adresse Vulkan recyclée ne sert jamais de clé.
     struct TrtInputs { uint64_t id[2] = {0, 0}; int flip = -1; };
-    TrtInputs trt_inputs[3];
-    NetworkTrace traces[3];
+    TrtInputs trt_inputs[4];
+    NetworkTrace traces[4];
     bool fingerprints_on = false;
-    ModelFingerprint fingerprints[2];
+    ModelFingerprint fingerprints[3];   // réseau principal, passe Wide, mouvements extrêmes
     struct HeadCache
     {
         struct Entry
@@ -333,12 +357,12 @@ private:
                     if (e.id != a && e.id != b) e.release();
         }
     };
-    HeadCache head_cache[3]; // par passe (RifePass)
+    HeadCache head_cache[4]; // par passe (RifePass)
     bool feature_cache_on = false;
     uint64_t head_reserve = 1ull << 30;
     int64_t head_hits = 0;
     int64_t head_cross_hits = 0;
-    TrtBackend* trt[3] = {nullptr, nullptr, nullptr};   // par passe (RifePass)
+    TrtBackend* trt[4] = {nullptr, nullptr, nullptr, nullptr};   // par passe (RifePass)
     bool lm_loaded = false;
     float lm_lo = 16.f;
     float lm_floor = 0.f;   // poids minimal de la paire (mouvement d'ensemble)

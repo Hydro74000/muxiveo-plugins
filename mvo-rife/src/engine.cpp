@@ -48,6 +48,9 @@
 #include "sel_blend.comp.hex.h"
 #include "sel_firm.comp.hex.h"
 #include "sel_net.comp.hex.h"
+#include "zone_cells.comp.hex.h"
+#include "zone_index.comp.hex.h"
+#include "zone_blend.comp.hex.h"
 #include "sel_pairs.comp.hex.h"
 #include "sel_stats.comp.hex.h"
 #include "sel_weights.comp.hex.h"
@@ -99,6 +102,7 @@ static const float LARGE_MOTION_GLOBAL_HI = 2.5f;
 // souvent ; passe étendue (images entières) à sa place.
 static const float EXTREME_MOTION_WIDTH = 1.f / 48.f;
 static const float EXTREME_MOTION_SHARE = 0.05f;
+static const float EXTREME_MOTION_MIN_PX = 64.f;   // choix par zone : plancher du déplacement extrême d'un bloc (1080p et moins)
 
 DEFINE_LAYER_CREATOR(Warp)
 
@@ -151,6 +155,10 @@ RifeEngine::~RifeEngine()
     delete pipeline_sel_stats;
     delete pipeline_sel_pairs;
     delete pipeline_sel_net;
+    delete pipeline_zone_cells;
+    delete pipeline_zone_index;
+    delete pipeline_zone_blend;
+    zone_net.clear();
     delete pipeline_sel_firm;
     delete pipeline_sel_weights;
     delete pipeline_sel_blend;
@@ -172,6 +180,7 @@ RifeEngine::~RifeEngine()
 
     flownet.clear();
     flownet_lm.clear();
+    flownet_extreme.clear();
 
     out_ring.clear();
     delete out_alloc;
@@ -341,7 +350,8 @@ static bool has_separable_ending(const std::string& param)
 // modèle à fin séparée (vrai : graphe d'origine, à exécuter sur des images réduites).
 static bool load_flownet(ncnn::Net& net, const ncnn::Option& opt, ncnn::VulkanDevice* vkdev,
                          const std::filesystem::path& dir, bool uhd, bool check_shared,
-                         bool& shared_heads, bool* halved, ModelFingerprint* fingerprint, std::string& error)
+                         bool& shared_heads, bool* halved, ModelFingerprint* fingerprint, std::string& error,
+                         const std::string& stem = "flownet")
 {
     shared_heads = false;
     net.opt = opt;
@@ -349,8 +359,8 @@ static bool load_flownet(ncnn::Net& net, const ncnn::Option& opt, ncnn::VulkanDe
     for (const CustomLayer& layer : CUSTOM_LAYERS)
         net.register_custom_layer(layer.name, layer.create);
 
-    const std::filesystem::path param_path = dir / "flownet.param";
-    const std::filesystem::path model_path = dir / "flownet.bin";
+    const std::filesystem::path param_path = dir / (stem + ".param");
+    const std::filesystem::path model_path = dir / (stem + ".bin");
 
     FILE* fp = open_binary(param_path);
     if (!fp)
@@ -409,7 +419,7 @@ static bool load_flownet(ncnn::Net& net, const ncnn::Option& opt, ncnn::VulkanDe
     int ret = net.load_param_mem(param.c_str());
     if (ret != 0)
     {
-        error = "flownet.param invalide : " + param_path.u8string();
+        error = stem + ".param invalide : " + param_path.u8string();
         return false;
     }
 
@@ -435,7 +445,7 @@ static bool load_flownet(ncnn::Net& net, const ncnn::Option& opt, ncnn::VulkanDe
     }
     if (ret != 0)
     {
-        error = "flownet.bin invalide : " + model_path.u8string();
+        error = stem + ".bin invalide : " + model_path.u8string();
         return false;
     }
 
@@ -480,6 +490,47 @@ bool RifeEngine::load_large_motion_model(const std::filesystem::path& dir, std::
         head_cache[1].shared = shared && head_cache[1].blob[0] >= 0 && head_cache[1].blob[1] >= 0;
     }
     return lm_loaded;
+}
+
+bool RifeEngine::load_extreme_motion_model(const std::filesystem::path& dir, std::string& error)
+{
+    bool shared = false, halved = false;
+    zoned = load_flownet(flownet_extreme, opt, vkdev, dir, true, false, shared, &halved, fingerprints_on ? &fingerprints[2] : nullptr,
+                         error, "extreme");
+    if (zoned && !(halved && final_blend(flownet_lm)))
+    {
+        error = "fin de réseau séparée requise";
+        zoned = false;
+    }
+    if (zoned)
+    {
+        zone_net.opt = opt;
+        zone_net.set_vulkan_device(vkdev);
+        FILE* param = open_binary(dir / "zone.param");
+        FILE* weights = param ? open_binary(dir / "zone.bin") : nullptr;
+        zoned = weights && zone_net.load_param(param) == 0 && zone_net.load_model(weights) == 0;
+        if (param)
+            fclose(param);
+        if (weights)
+            fclose(weights);
+        if (!zoned)
+            error = "réseau de choix par zone illisible";
+    }
+    if (zoned)
+    {
+        pipeline_zone_cells = make_pipeline(zone_cells_comp_data, sizeof(zone_cells_comp_data), 8, 8, 1);
+        pipeline_zone_index = make_pipeline(zone_index_comp_data, sizeof(zone_index_comp_data), 8, 8, 1);
+        pipeline_zone_blend = make_pipeline(zone_blend_comp_data, sizeof(zone_blend_comp_data), 8, 8, 1);
+        zoned = pipeline_zone_cells && pipeline_zone_index && pipeline_zone_blend;
+        if (!zoned)
+            error = "compilation des shaders du choix par zone impossible";
+    }
+    if (!zoned)
+    {
+        flownet_extreme.clear();
+        zone_net.clear();
+    }
+    return zoned;
 }
 
 void RifeEngine::identify_head_blobs(ncnn::Net& net, int role)
@@ -1495,10 +1546,11 @@ bool RifeEngine::record_network(ncnn::Net& net, ncnn::VkCompute& cmd, const ncnn
 }
 
 bool RifeEngine::infer_rife(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const ncnn::VkMat& in1, float t,
-                            ncnn::VkMat& out, std::string& error, RifePass pass, uint64_t a_id, uint64_t b_id, int flip)
+                            ncnn::VkMat& out, std::string& error, RifePass pass, uint64_t a_id, uint64_t b_id, int flip,
+                            ncnn::VkMat* motion_only)
 {
     const int role = (int)pass;
-    ncnn::Net& net = pass == RifePass::Wide ? flownet_lm : flownet;
+    ncnn::Net& net = pass == RifePass::Extreme ? flownet_extreme : pass == RifePass::Wide ? flownet_lm : flownet;
     TrtBackend*& backend = trt[role];
     NetworkTrace& trace = traces[role];
     if (backend)
@@ -1545,7 +1597,9 @@ bool RifeEngine::infer_rife(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const 
         else if (backend->infer(t, trt_error, reverse, flip == 0 ? a_id : 0, flip == 0 ? b_id : 0))
         {
             out = backend->output();
-            if (ending)
+            if (motion_only)
+                motion_only[0] = out;
+            else if (ending)
             {
                 // même couche et mêmes images que l'inférence Vulkan : seuls le flux et le masque viennent de TensorRT
                 if (!record_ending(ending, cmd, {in0, in1, backend->output()}, out, error))
@@ -1565,11 +1619,13 @@ bool RifeEngine::infer_rife(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const 
     ncnn::VkMat timestep;
     if (pass == RifePass::Wide || (pass == RifePass::Main && !halved_input))
         return record_timestep(cmd, t, w_padded, h_padded, timestep, error)
-               && record_network(net, cmd, in0, in1, timestep, out, error, a_id, b_id, flip, role);
+               && record_network(net, cmd, in0, in1, timestep, out, error, a_id, b_id, flip, role, motion_only);
     ncnn::VkMat small[2], motion[2];
+    const int sw = pass == RifePass::Extreme ? extreme_width() : w_padded / 2;
+    const int sh = pass == RifePass::Extreme ? extreme_height() : h_padded / 2;
     for (int i = 0; i < 2; i++)
     {
-        small[i].create(w_padded / 2, h_padded / 2, 3, in0.elemsize, 1, blob_vkallocator);
+        small[i].create(sw, sh, 3, in0.elemsize, 1, blob_vkallocator);
         if (small[i].empty())
         {
             error = "allocation mémoire GPU impossible (images réduites)";
@@ -1577,9 +1633,104 @@ bool RifeEngine::infer_rife(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const 
         }
         record_input(cmd, i == 0 ? in0 : in1, small[i]);
     }
-    return record_timestep(cmd, t, w_padded / 2, h_padded / 2, timestep, error)
-           && record_network(net, cmd, small[0], small[1], timestep, out, error, a_id, b_id, flip, role, motion)
-           && record_ending(final_blend(net), cmd, {in0, in1, motion[0], motion[1]}, out, error);
+    return record_timestep(cmd, t, sw, sh, timestep, error)
+           && record_network(net, cmd, small[0], small[1], timestep, out, error, a_id, b_id, flip, role, motion_only ? motion_only : motion)
+           && (motion_only || record_ending(final_blend(net), cmd, {in0, in1, motion[0], motion[1]}, out, error));
+}
+
+bool RifeEngine::infer_zoned(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const ncnn::VkMat& in1, float t, ncnn::VkMat& out,
+                             std::string& error, uint64_t a_id, uint64_t b_id)
+{
+    ncnn::VkMat whole[2], cascade[2], other, unused, small[2];
+    if (!infer_rife(cmd, in0, in1, t, unused, error, RifePass::Wide, a_id, b_id, 0, whole)
+            || !infer_rife(cmd, in0, in1, t, unused, error, RifePass::Extreme, a_id, b_id, 0, cascade))
+        return false;
+    // flux et masque : deux tenseurs (ncnn) ou un seul de cinq canaux (TensorRT)
+    const auto inputs = [&](const ncnn::VkMat* m) {
+        std::vector<ncnn::VkMat> v = {in0, in1, m[0]};
+        if (!m[1].empty())
+            v.push_back(m[1]);
+        return v;
+    };
+    if (!record_ending(final_blend(flownet_lm), cmd, inputs(whole), out, error)
+            || !record_ending(final_blend(flownet_extreme), cmd, inputs(cascade), other, error))
+        return false;
+    const int sw = w_padded / 2, sh = h_padded / 2, cw = (sw + 3) / 4, ch = (sh + 3) / 4;
+    ncnn::VkMat cells = float_mat(cw * ch * 42), part = float_mat(cw * ch), index;
+    index.create(cw, ch, 44, in0.elemsize, 1, blob_vkallocator);
+    for (int i = 0; i < 2; i++)
+        small[i].create(sw, sh, 3, in0.elemsize, 1, blob_vkallocator);
+    if (cells.empty() || part.empty() || index.empty() || small[0].empty() || small[1].empty())
+    {
+        error = "allocation mémoire GPU impossible (choix par zone)";
+        return false;
+    }
+    record_input(cmd, in0, small[0]);
+    record_input(cmd, in1, small[1]);
+    ncnn::VkMat grid;
+    grid.w = cw;
+    grid.h = ch;
+    grid.c = 1;
+    {
+        const bool joined_e = whole[1].empty(), joined_c = cascade[1].empty();
+        std::vector<ncnn::vk_constant_type> c(17);
+        c[0].i = sw;
+        c[1].i = sh;
+        c[2].i = sw;
+        c[3].i = (int)small[0].cstep;
+        c[4].i = cw;
+        c[5].i = ch;
+        c[6].f = 0.5f * (float)fmt.width;
+        c[7].f = 0.5f * (float)fmt.height;
+        c[8].i = whole[0].w;
+        c[9].i = whole[0].h;
+        c[10].i = whole[0].elempack;
+        c[11].i = whole[0].elempack == 4 ? 1 : (int)whole[0].cstep;
+        c[12].i = joined_e ? 4 * (int)whole[0].cstep : 0;
+        c[13].i = cascade[0].w;
+        c[14].i = cascade[0].elempack;
+        c[15].i = cascade[0].elempack == 4 ? 1 : (int)cascade[0].cstep;
+        c[16].i = joined_c ? 4 * (int)cascade[0].cstep : 0;
+        cmd.record_pipeline(pipeline_zone_cells, {small[0], small[1], whole[0], joined_e ? whole[0] : whole[1], cascade[0],
+                                                  joined_c ? cascade[0] : cascade[1], cells}, c, grid);
+    }
+    {
+        std::vector<ncnn::vk_constant_type> c(3);
+        c[0].i = cw;
+        c[1].i = ch;
+        c[2].i = (int)index.cstep;
+        cmd.record_pipeline(pipeline_zone_index, {cells, index}, c, grid);
+    }
+    ncnn::VkMat score;
+    {
+        ncnn::Extractor ex = zone_net.create_extractor();
+        ex.set_blob_vkallocator(blob_vkallocator);
+        ex.set_workspace_vkallocator(blob_vkallocator);
+        ex.set_staging_vkallocator(staging_vkallocator);
+        ex.input("in0", index);
+        if (ex.extract("out0", score, cmd) != 0 || score.empty() || score.elempack != 1 || score.w != cw || score.h != ch)
+        {
+            error = "échec du réseau de choix par zone";
+            return false;
+        }
+    }
+    for (int mode = 0; mode < 2; mode++)
+    {
+        std::vector<ncnn::vk_constant_type> c(7);
+        c[0].i = mode;
+        c[1].i = cw;
+        c[2].i = ch;
+        c[3].i = w_padded;
+        c[4].i = h_padded;
+        c[5].i = (int)other.cstep;
+        c[6].i = (int)out.cstep;
+        ncnn::VkMat size;
+        size.w = mode == 0 ? cw : w_padded;
+        size.h = mode == 0 ? ch : h_padded;
+        size.c = 1;
+        cmd.record_pipeline(pipeline_zone_blend, {score, part, other, out}, c, size);
+    }
+    return true;
 }
 
 // Image d'entrée d'un réseau : copiée, ou réduite de moitié si `dst` l'est.
@@ -1588,13 +1739,14 @@ void RifeEngine::record_input(ncnn::VkCompute& cmd, const ncnn::VkMat& src, cons
     std::vector<ncnn::VkMat> bindings(2);
     bindings[0] = src;
     bindings[1] = dst;
-    std::vector<ncnn::vk_constant_type> constants(6);
+    std::vector<ncnn::vk_constant_type> constants(7);
+    constants[6].i = src.h;
     constants[0].i = dst.w;
     constants[1].i = dst.h;
     constants[2].i = (int)src.cstep;
     constants[3].i = (int)dst.cstep;
     constants[4].i = src.w;
-    constants[5].i = dst.w < src.w ? 1 : 0;
+    constants[5].i = dst.w == src.w ? 0 : 1;
     ncnn::VkMat dispatcher;
     dispatcher.w = dst.w;
     dispatcher.h = dst.h;
@@ -2156,7 +2308,7 @@ bool RifeEngine::record_selector(ncnn::VkCompute& cmd, const GpuFrame& a, const 
         bindings[3] = cached_field.empty() ? dummy : cached_field;
         bindings[4] = use_net ? delta : dummy;
         bindings[5] = use_net ? pairs : dummy;
-        std::vector<ncnn::vk_constant_type> constants(58);
+        std::vector<ncnn::vk_constant_type> constants(60);
         constants[0].i = nbx;
         constants[1].i = nby;
         constants[2].i = mi * 128;
@@ -2215,7 +2367,10 @@ bool RifeEngine::record_selector(ncnn::VkCompute& cmd, const GpuFrame& a, const 
         constants[54].f = half_flow_q;
         constants[55].f = half_flow_perio;
         constants[56].f = half_flow_nv;
-        constants[57].f = halved_input && lm_loaded && lm_extreme && tta <= 1 ? wide_apart : 0.f;
+        const bool extreme = lm_loaded && lm_extreme && tta <= 1;
+        constants[57].f = extreme && (halved_input || zoned) ? wide_apart : 0.f;
+        constants[58].i = !extreme || !zoned ? 0 : halved_input ? 1 : (bits & 2) ? 2 : 0;
+        constants[59].f = std::max(EXTREME_MOTION_MIN_PX, EXTREME_MOTION_WIDTH * (float)fmt.width);
         ncnn::VkMat dispatcher;
         dispatcher.w = nbx;
         dispatcher.h = nby;
@@ -2322,18 +2477,21 @@ bool RifeEngine::interpolate_selector(const GpuFrame& a, const GpuFrame& b, floa
         before_mc();
     }
     ncnn::VkMat mc;
-    if (!record_mc(cmd, a, b, t, ncnn::VkMat(), mc, error, half_flow ? nullptr : &r1))
+    if (!record_mc(cmd, a, b, t, ncnn::VkMat(), mc, error, halved_input ? nullptr : &r1))
         return false;
     if (lm_loaded && !decide_large_motion(cmd, a, b, error))
         return false;
     if (may_widen && (lm_extreme || r1.empty())
-            && !infer_rife(cmd, a.rgb, b.rgb, t, r1, error, lm_extreme ? RifePass::Wide : RifePass::Main, a.id, b.id))
+            && !(lm_extreme ? infer_extreme(cmd, a, b, t, r1, error)
+                            : infer_rife(cmd, a.rgb, b.rgb, t, r1, error, RifePass::Main, a.id, b.id)))
         return false;
     // Second réseau : images réduites (quatre fois moins de calcul), passe étendue sur les mouvements extrêmes
     const bool reduced = lm_loaded && has_reduced() && !lm_extreme;
     ncnn::VkMat r05;
-    if (lm_loaded && lm_active && !halved_input
-            && !infer_rife(cmd, a.rgb, b.rgb, t, r05, error, reduced ? RifePass::Reduced : RifePass::Wide, a.id, b.id))
+    if (lm_loaded && !halved_input && lm_active
+            && !(lm_extreme && tta <= 1 ? infer_extreme(cmd, a, b, t, r05, error)
+                                        : infer_rife(cmd, a.rgb, b.rgb, t, r05, error, reduced ? RifePass::Reduced : RifePass::Wide,
+                                                     a.id, b.id)))
         return false;
     ncnn::VkMat rb;
     if (ultra && !infer_rife(cmd, b.rgb, a.rgb, 1.f - t, rb, error, reduced ? RifePass::Reduced : RifePass::Main, b.id, a.id))

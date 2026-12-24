@@ -53,6 +53,11 @@ Muxiveo : l'application retient la version la plus récente dont le contrat (`--
   déplacés d'au moins 1/48 de la largeur, 80 px en 4K), où ce raccourci perd parfois l'objet, le calcul reste fait sur
   les images entières ; le mode rapide y passe aussi, et y écarte bloc par bloc une compensation ou un flux NVIDIA que
   rien ne confirme.
+- **Réseau dédié aux mouvements extrêmes** (`extreme.*` et `zone.*`, livrés avec mvo2) : une cascade lit d'abord les
+  images réduites au quart, puis à la moitié, et retrouve des déplacements hors de portée du réseau principal ; un petit
+  réseau choisit, zone par zone, entre elle et le calcul sur les images entières. Là où tout le voisinage est emporté,
+  ce résultat est pris seul, sauf titre immobile ou objet net bien suivi. Les autres paires sont inchangées, au bit
+  près. Fichiers facultatifs : absents ou illisibles, le moteur s'en passe et le dit.
 - Préréglages Qualité et Ultra : `rife-v4.15-mvo2`.
 - **Compensation de mouvement, tous les modèles hybrides** : un groupe de blocs resté calé sur la période voisine d'un
   motif répétitif est ramené au mouvement dominant du voisinage, seulement à coût presque égal ou meilleur, et jamais
@@ -228,8 +233,8 @@ ffmpeg -i src.mkv -map 0:v:0 -pix_fmt yuv420p10le -f yuv4mpegpipe -strict -1 - \
 **`rife-v4.15-mvo2`** (fin de réseau séparée, `mvo.WarpBlend`) : le réseau d'origine lit les images réduites de moitié ;
 son flux et son masque, agrandis, sont appliqués aux images entières. Le détail vient donc toujours de la pleine
 résolution, et le réseau traite quatre fois moins de pixels : plus rapide, plus léger en mémoire et plus juste que le
-graphe réécrit ci-dessous, gardé pour les autres modèles et, avec celui-ci, pour les seuls mouvements extrêmes. Même
-chemin en Vulkan et avec TensorRT.
+graphe réécrit ci-dessous, gardé pour les autres modèles et, avec celui-ci, pour les seuls mouvements extrêmes, où il est
+associé au réseau dédié (`extreme.*`, `zone.*`). Même chemin en Vulkan et avec TensorRT.
 
 **Autres modèles** : Flux optique calculé à demi-résolution, équivalent du `scale=0.5` de Practical-RIFE : l'échelle
 de chaque bloc du réseau est doublée (16/8/4/2/1 → 32/16/8/4/2) par réécriture du graphe ncnn au

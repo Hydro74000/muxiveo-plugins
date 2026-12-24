@@ -92,7 +92,7 @@ std::string sha256_hex(const void* data, size_t size)
 }
 
 bool is_shipped_model(const std::filesystem::path& manifest, const std::string& name, const ModelFingerprint& loaded,
-                      std::string& reason)
+                      std::string& reason, const std::string& stem)
 {
     std::ifstream file(manifest, std::ios::binary);
     const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
@@ -107,8 +107,8 @@ bool is_shipped_model(const std::filesystem::path& manifest, const std::string& 
         reason = "modèle " + name + " absent de models.json";
         return false;
     }
-    if (loaded.param.empty() || loaded.param != file_digest(text, "flownet.param", from, to)
-        || loaded.bin.empty() || loaded.bin != file_digest(text, "flownet.bin", from, to))
+    if (loaded.param.empty() || loaded.param != file_digest(text, stem + ".param", from, to)
+        || loaded.bin.empty() || loaded.bin != file_digest(text, stem + ".bin", from, to))
     {
         reason = "les fichiers du modèle " + name + " diffèrent de ceux livrés sous ce nom";
         return false;

@@ -25,7 +25,17 @@
         "flownet.bin": {"asset": "rife-v4.15-mvo2-flownet.bin", "format": "ncnn", "size": 10793232,
                         "sha256": "b80eb5a53fac267d7b1e952fa42ed4563a7fd162737939a6e420c9c5cb008852"},
         "flownet.pkl": {"asset": "rife-v4.15-mvo2.pkl", "format": "pytorch", "size": 21496255,
-                        "sha256": "574101dc6f7cb2c513d2408ef84336977e0e75feba0fbb4b70e8c8792ea9ee37"}
+                        "sha256": "574101dc6f7cb2c513d2408ef84336977e0e75feba0fbb4b70e8c8792ea9ee37"},
+        "extreme.param": {"asset": "rife-v4.15-mvo2-extreme.param", "format": "ncnn", "size": 52604,
+                          "sha256": "c66ed28544367fcaa0f406949910aecee5b1660461cd3367c0e19002a2e36550"},
+        "extreme.bin": {"asset": "rife-v4.15-mvo2-extreme.bin", "format": "ncnn", "size": 15745492,
+                        "sha256": "173b174381640cb18847c701b8c81a6e16bee05ddf533e70c05d6c2a6bdeeac7"},
+        "zone.param": {"asset": "rife-v4.15-mvo2-zone.param", "format": "ncnn", "size": 1464,
+                       "sha256": "a564ca078c458814c67a0019364c6f064eabf36ed5c42d5326f81438aab32e4a"},
+        "zone.bin": {"asset": "rife-v4.15-mvo2-zone.bin", "format": "ncnn", "size": 669124,
+                     "sha256": "6bdfd1667c74d6676d89aabee9bbd45b171f310e65f88dcd9c75902bcd769570"},
+        "extreme.pkl": {"asset": "rife-v4.15-mvo2-extreme.pkl", "format": "pytorch", "size": 42996735,
+                        "sha256": "909c5a9af41fadb092532aa5e176dfe9d1984bea091605f33fc8c12521bb5119"}
       }
     }
   }

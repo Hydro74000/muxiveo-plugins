@@ -1389,6 +1389,7 @@ static int run(const Options& o, const fs::path& exe_dir)
     // moteur hybride : second réseau à flux demi-résolution (padding x2) pour les grands mouvements
     const bool large_motion = needs_gpu && !o.roundtrip && o.engine == "hybrid" && !o.uhd && o.large_motion == "auto";
     std::string large_motion_status = o.uhd ? "flux demi-résolution partout (--uhd)" : "désactivé";
+    std::string extreme_status;
     // sortie différée (anneau de tampons du moteur, copie dans un fil dédié) ; sinon copie synchrone
     bool async_out = false;
     const int OUT_SLOTS = o.sharpen > 0.0 ? 4 : 3;   // un de plus : trame source accentuée d'avance
@@ -1446,6 +1447,10 @@ static int run(const Options& o, const fs::path& exe_dir)
             }
             else
                 large_motion_status = loaded ? std::string(seuil) : "indisponible (" + lm_error + ")";
+            // réseau des mouvements extrêmes, livré avec certains modèles : le sélecteur en règle l'emploi
+            std::error_code ec;
+            if (loaded && use_selector && o.tta <= 1 && fs::is_regular_file(model_dir / "extreme.param", ec))
+                extreme_status = engine.load_extreme_motion_model(model_dir, lm_error) ? "réseau dédié" : "réseau dédié indisponible (" + lm_error + ")";
         }
     }
 
@@ -1460,7 +1465,7 @@ static int run(const Options& o, const fs::path& exe_dir)
         const int part = engine.halved() ? 2 : 1;
         if (!engine.uses_fp16())
             reason = "calcul fp32 demandé";
-        else if (is_shipped_model(manifest, model_name, engine.fingerprint(false), reason)
+        else if (is_shipped_model(manifest, model_name, engine.fingerprint(RifePass::Main), reason)
                  && trt.load(path_from_utf8(o.trt_plugin), engine.device(), o.quiet, reason)
                  && trt.open(model_name + (o.uhd && !engine.halved() ? "-uhd" : ""), engine.padded_width() / part,
                              engine.padded_height() / part,
@@ -1470,11 +1475,11 @@ static int run(const Options& o, const fs::path& exe_dir)
     }
     // passes des grands mouvements : modèle « -uhd » du plugin sur les images entières, et modèle principal sur images
     // réduites ; ncnn Vulkan pour celle qui n'est pas disponible
-    TrtBackend trt_wide, trt_reduced;
+    TrtBackend trt_wide, trt_reduced, trt_extreme;
     if (engine.uses_trt() && engine.large_motion())
     {
         std::string reason;
-        const bool shipped = is_shipped_model(manifest, model_name, engine.fingerprint(true), reason);
+        const bool shipped = is_shipped_model(manifest, model_name, engine.fingerprint(RifePass::Wide), reason);
         if (!shipped && o.backend == "tensorrt")
         {
             fprintf(stderr, "error: inférence TensorRT indisponible (grands mouvements) : %s\n", reason.c_str());
@@ -1500,6 +1505,16 @@ static int run(const Options& o, const fs::path& exe_dir)
         }
         else
             large_motion_status += wide ? " (TensorRT)" : " (Vulkan : " + wide_reason + ")";
+        if (engine.extreme_motion())
+        {
+            std::string own_reason;
+            const bool same = is_shipped_model(manifest, model_name, engine.fingerprint(RifePass::Extreme), own_reason, "extreme");
+            if (same && trt_extreme.load(path_from_utf8(o.trt_plugin), engine.device(), o.quiet, own_reason)
+                    && trt_extreme.open(model_name + "-extreme", engine.extreme_width(), engine.extreme_height(),
+                                        o.trt_cache.empty() ? default_trt_cache() : path_from_utf8(o.trt_cache), own_reason))
+                engine.set_trt(RifePass::Extreme, &trt_extreme);
+            extreme_status += engine.uses_trt(RifePass::Extreme) ? " (TensorRT)" : " (Vulkan : " + own_reason + ")";
+        }
     }
     if (needs_gpu && !o.roundtrip && o.backend == "tensorrt" && !engine.uses_trt())
     {
@@ -1532,6 +1547,8 @@ static int run(const Options& o, const fs::path& exe_dir)
         if (engine.engine() == InterpEngine::Hybrid)
         {
             extra = " | grands mouvements : " + large_motion_status;
+            if (!extreme_status.empty())
+                extra += " | mouvements extrêmes : " + extreme_status;
             const std::string weights = engine.selector_weights_family();
             const std::string label = std::string(weights.rfind("v46", 0) == 0 ? "v4.6" : "v4.15")
                                       + (weights.size() > 3 && weights.compare(weights.size() - 3, 3, "mvo") == 0 ? " MVO" : "")
@@ -2288,13 +2305,14 @@ static int run(const Options& o, const fs::path& exe_dir)
                 (long long)engine.large_motion_pairs_total());
     // Chemin réellement suivi par chaque réseau : une bascule en cours de route n'est pas visible au démarrage.
     if (!o.quiet && want_trt)
-        for (const RifePass pass : {RifePass::Main, RifePass::Wide, RifePass::Reduced})
+        for (const RifePass pass : {RifePass::Main, RifePass::Wide, RifePass::Reduced, RifePass::Extreme})
         {
             const RifeEngine::NetworkTrace& trace = engine.network_trace(pass);
             if (!trace.trt && !trace.vulkan)
                 continue;
             fprintf(stderr, "info: réseau %s : %lld inférence(s) TensorRT, %lld Vulkan",
-                    pass == RifePass::Main ? "principal" : pass == RifePass::Wide ? "des grands mouvements" : "sur images réduites",
+                    pass == RifePass::Main ? "principal" : pass == RifePass::Wide ? "des grands mouvements"
+                    : pass == RifePass::Reduced ? "sur images réduites" : "des mouvements extrêmes",
                     (long long)trace.trt, (long long)trace.vulkan);
             if (trace.trt)
                 fprintf(stderr, " | première %.1f ms", trace.first_ms);

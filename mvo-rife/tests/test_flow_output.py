@@ -45,9 +45,10 @@ def run(clip, cache, backend, *extra, plugin=TRT_PLUGIN, env=None):
 @needs_model
 @needs_flow
 @pytest.mark.parametrize('mode,expected', [
-    (['--engine', 'rife'], {'principal'}), (['--engine', 'hybrid', '--uhd'], {'principal', 'des grands mouvements'}),
+    (['--engine', 'rife'], {'principal'}),
+    (['--engine', 'hybrid', '--uhd'], {'principal', 'des grands mouvements', 'des mouvements extrêmes'}),
     (['--engine', 'hybrid', '--ultra', '--large-motion', '1'], {'principal', 'sur images réduites'}),
-    (['--engine', 'hybrid', '--ultra', '--large-motion', '1'], {'principal', 'des grands mouvements'}),
+    (['--engine', 'hybrid', '--ultra', '--large-motion', '1'], {'principal', 'des grands mouvements', 'des mouvements extrêmes'}),
     (['--engine', 'rife', '--tta', '8'], {'principal'})])
 def test_same_image_as_vulkan(clip, fast_clip, cache, mode, expected):
     clip = fast_clip if 'des grands mouvements' in expected else clip

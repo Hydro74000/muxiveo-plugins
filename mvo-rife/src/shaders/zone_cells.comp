@@ -1,0 +1,142 @@
+// Muxiveo — choix par zone des grands mouvements, 1/3 : sommes par cellule de 8 × 8 px d'une passe, sur les images réduites
+// de moitié (16 échantillons, déformation bilinéaire). Seconde passe : écart avec la première, redéformée.
+
+#version 450
+
+#if NCNN_fp16_storage
+#extension GL_EXT_shader_16bit_storage: require
+#endif
+#if NCNN_fp16_arithmetic
+#extension GL_EXT_shader_explicit_arithmetic_types_float16: require
+#endif
+
+layout (binding = 0) readonly buffer image0_blob { sfp image0_data[]; };
+layout (binding = 1) readonly buffer image1_blob { sfp image1_data[]; };
+layout (binding = 2) readonly buffer flow_e_blob { sfp flow_e_data[]; };
+layout (binding = 3) readonly buffer mask_e_blob { sfp mask_e_data[]; };
+layout (binding = 4) readonly buffer flow_c_blob { sfp flow_c_data[]; };
+layout (binding = 5) readonly buffer mask_c_blob { sfp mask_c_data[]; };
+layout (binding = 6) writeonly buffer cells_blob { float cells[]; };   // 42 valeurs par cellule
+
+layout (push_constant) uniform parameter
+{
+    int w;            // images réduites : utiles, pas de ligne, pas de plan
+    int h;
+    int stride;
+    int cstep;
+    int cw;           // cellules
+    int ch;
+    float real_w;     // cadre réel, en pixels réduits
+    float real_h;
+    int e_w;          // passe entière : flux à la taille native
+    int e_h;
+    int e_pixel;
+    int e_component;
+    int e_mask;
+    int c_w;          // cascade : flux à la taille réduite
+    int c_pixel;
+    int c_component;
+    int c_mask;
+} p;
+
+vec3 texel0(ivec2 at) { const int i = at.y * p.stride + at.x; return vec3(float(image0_data[i]), float(image0_data[p.cstep + i]), float(image0_data[2 * p.cstep + i])); }
+vec3 texel1(ivec2 at) { const int i = at.y * p.stride + at.x; return vec3(float(image1_data[i]), float(image1_data[p.cstep + i]), float(image1_data[2 * p.cstep + i])); }
+
+// Quatre prises d'une position bornée au cadre du réseau.
+void taps(vec2 position, out ivec2 a, out ivec2 b, out vec2 t)
+{
+    const ivec2 last = ivec2(p.w - 1, p.h - 1);
+    position = clamp(position, vec2(0.f), vec2(last));
+    a = ivec2(position);
+    b = min(a + 1, last);
+    t = position - vec2(a);
+}
+
+vec3 warp0(vec2 position)
+{
+    ivec2 a, b; vec2 t; taps(position, a, b, t);
+    return mix(mix(texel0(a), texel0(ivec2(b.x, a.y)), t.x), mix(texel0(ivec2(a.x, b.y)), texel0(b), t.x), t.y);
+}
+
+vec3 warp1(vec2 position)
+{
+    ivec2 a, b; vec2 t; taps(position, a, b, t);
+    return mix(mix(texel1(a), texel1(ivec2(b.x, a.y)), t.x), mix(texel1(ivec2(a.x, b.y)), texel1(b), t.x), t.y);
+}
+
+float outside(vec2 at)
+{
+    const vec2 d = max(-at, at - (vec2(p.real_w, p.real_h) - 1.f));
+    return clamp((max(d.x, d.y) - 2.f) / 4.f, 0.f, 1.f);
+}
+
+void main()
+{
+    const ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
+    if (cell.x >= p.cw || cell.y >= p.ch)
+        return;
+    float sum[42];
+    for (int i = 0; i < 42; i++)
+        sum[i] = 0.f;
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 4; x++)
+        {
+            const ivec2 at = min(cell * 4 + ivec2(x, y), ivec2(p.w - 1, p.h - 1));
+            vec3 image[2];
+            for (int pass = 0; pass < 2; pass++)
+            {
+                vec4 flow = vec4(0.f);
+                float logit = 0.f;
+                if (pass == 0)
+                {
+                    for (int k = 0; k < 4; k++)
+                    {
+                        const int i = min(2 * at.y + (k >> 1), p.e_h - 1) * p.e_w + min(2 * at.x + (k & 1), p.e_w - 1);
+                        for (int c = 0; c < 4; c++)
+                            flow[c] += 0.125f * float(flow_e_data[i * p.e_pixel + c * p.e_component]);
+                        logit += 0.25f * float(mask_e_data[p.e_mask + i]);
+                    }
+                }
+                else
+                {
+                    const int i = at.y * p.c_w + at.x;
+                    for (int c = 0; c < 4; c++)
+                        flow[c] = float(flow_c_data[i * p.c_pixel + c * p.c_component]);
+                    logit = float(mask_c_data[p.c_mask + i]);
+                }
+                const vec2 at0 = vec2(at) + flow.xy, at1 = vec2(at) + flow.zw;
+                const vec3 a = warp0(at0), b = warp1(at1);
+                const float s = 1.f / (1.f + exp(-logit)), q = 4.f * s * (1.f - s);
+                const vec3 e = abs(a - b);
+                const float d = (e.x + e.y + e.z) / 3.f;
+                const vec3 o = clamp(a * s + b * (1.f - s), 0.f, 1.f);
+                const float yo = (o.x + o.y + o.z) / 3.f, ya = (a.x + a.y + a.z) / 3.f, yb = (b.x + b.y + b.z) / 3.f;
+                const float r0 = outside(at0), r1 = outside(at1);
+                const int n = 20 * pass;
+                image[pass] = o;
+                sum[n] += q * d;
+                sum[n + 1] += d;
+                sum[n + 2] = max(sum[n + 2], d);
+                sum[n + 3] += s;
+                sum[n + 4] += q;
+                for (int c = 0; c < 4; c++)
+                    sum[n + 5 + c] += 2.f * flow[c];
+                sum[n + 9] += o.x;
+                sum[n + 10] += o.y;
+                sum[n + 11] += o.z;
+                sum[n + 12] += yo * yo;
+                sum[n + 13] += ya;
+                sum[n + 14] += ya * ya;
+                sum[n + 15] += yb;
+                sum[n + 16] += yb * yb;
+                sum[n + 17] += s * r0 + (1.f - s) * r1;
+                sum[n + 18] += min(r0, r1);
+            }
+            const vec3 e = abs(image[0] - image[1]);
+            sum[40] += (e.x + e.y + e.z) / 3.f;
+            sum[41] += max(e.x, max(e.y, e.z));
+        }
+    const int base = (cell.y * p.cw + cell.x) * 42;
+    for (int i = 0; i < 42; i++)
+        cells[base + i] = i == 2 || i == 22 ? sum[i] : sum[i] / 16.f;
+}

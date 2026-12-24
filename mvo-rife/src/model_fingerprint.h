@@ -17,6 +17,6 @@ std::string sha256_hex(const void* data, size_t size);
 
 // manifest : models.json livré à côté de l'exécutable. Faux avec reason sinon.
 bool is_shipped_model(const std::filesystem::path& manifest, const std::string& name, const ModelFingerprint& loaded,
-                      std::string& reason);
+                      std::string& reason, const std::string& stem = "flownet");
 
 #endif

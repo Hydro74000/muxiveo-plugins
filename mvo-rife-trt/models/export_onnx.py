@@ -10,6 +10,7 @@ par image ; leur composition est vérifiée identique au modèle complet à l'ex
 
 Modèles à fin séparée (« output: flow » dans models.json, ex. rife-v4.15-mvo2), dans <dossier de sortie>/flow : out0 a
 cinq canaux, flux (4, pixels) puis logits du masque ; muxiveo-rife calcule les deux déformations finales et le mélange.
+« <modèle>-extreme » : cascade des mouvements extrêmes (deux échelles, poids propres), sans variante ni séparation.
 
 Usage : python export_onnx.py <dossier des poids> <dossier de sortie>
 Les poids (models.json) sont vérifiés par SHA-256 avant usage.
@@ -120,6 +121,32 @@ class Net415(nn.Module):
         return wi0 * mask + wi1 * (1 - mask)
 
 
+class Cascade415(nn.Module):
+    """Deux IFNet v4.15 en cascade : réseau entier (« q ») sur les images réduites de moitié, puis étages 1 à 3 (« h »)
+    sur les images reçues, à partir de son flux et de son masque agrandis. Sortie : flux et logits du masque."""
+
+    def __init__(self, scales):
+        super().__init__()
+        self.q, self.h = Net415(scales), Net415(scales)
+        self.q.flow_only = True
+        self.scales = scales
+        self.flow_only = True
+
+    def forward(self, in0, in1, in2):
+        def half(x):
+            return F.interpolate(x, scale_factor=0.5, mode="bilinear")
+
+        coarse = F.interpolate(self.q(half(in0), half(in1), half(in2)), scale_factor=2.0, mode="bilinear")
+        flow, mask = coarse[:, :4] * 2.0, coarse[:, 4:5]
+        img0, img1, t, n = in0.clamp(0.0, 1.0), in1.clamp(0.0, 1.0), in2, self.h
+        f0, f1 = n.encode(img0), n.encode(img1)
+        for block, scale in zip((n.block1, n.block2, n.block3), self.scales[1:]):
+            x = (warp(img0, flow[:, :2]), warp(img1, flow[:, 2:4]), warp(f0, flow[:, :2]), warp(f1, flow[:, 2:4]), t, mask)
+            fd, mask, _ = block(torch.cat(x, 1), flow, scale)
+            flow = flow + fd
+        return torch.cat((flow, mask), 1)
+
+
 class Net46(nn.Module):
     """IFNet v4.6 (sans encodeur, masque cumulé d'une étape à l'autre)."""
 
@@ -184,6 +211,7 @@ ARCHS = {
     "rife-v4.15": Net415,
     "rife-v4.15-mvo1": Net415,              # RIFE v4.15 affiné par Muxiveo (même architecture)
     "rife-v4.15-mvo2": Net415,              # mvo1 réappris pour une fin bicubique (fin séparée)
+    "rife-v4.15-mvo2-extreme": Cascade415,  # mouvements extrêmes
     "rife-v4.15-lite": lambda scales: Net415(scales, lite=True),
     "rife-v4.25": Net425,
     "rife-v4.25-heavy": lambda scales: Net425(scales, heavy=True),
@@ -307,7 +335,7 @@ def main() -> None:
         flow_only = info.get("output") == "flow"
         target = out_dir / "flow" if flow_only else out_dir
         target.mkdir(exist_ok=True)
-        for variant in manifest["variants"]:
+        for variant in info.get("variants", manifest["variants"]):
             export(name, weights, variant == "-uhd", target / f"{name}{variant}.onnx", flow_only)
             if ARCHS[name] is Net415 or name == "rife-v4.15-lite":
                 export_split(name, weights, variant == "-uhd", target, with_head=variant == "", flow_only=flow_only)

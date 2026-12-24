@@ -18,6 +18,7 @@ layout (push_constant) uniform parameter
     int dst_cstep;
     int src_w;    // largeur de ligne de la source
     int reduce;   // 1 : image réduite de moitié (moyenne 2 × 2, bornée à [0, 1] comme à l'entrée du réseau)
+    int src_h;    // lignes de la source : bord répété au-delà (padding propre à la passe)
 } p;
 
 void main()
@@ -36,6 +37,7 @@ void main()
     }
     float sum = 0.f;
     for (int k = 0; k < 4; k++)
-        sum += clamp(float(src_data[base + (2 * gy + (k >> 1)) * p.src_w + 2 * gx + (k & 1)]), 0.f, 1.f);
+        sum += clamp(float(src_data[base + min(2 * gy + (k >> 1), p.src_h - 1) * p.src_w
+                                    + min(2 * gx + (k & 1), p.src_w - 1)]), 0.f, 1.f);
     dst_data[gz * p.dst_cstep + i] = sfp(0.25f * sum);
 }
