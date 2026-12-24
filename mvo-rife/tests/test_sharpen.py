@@ -14,8 +14,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-pytest.importorskip("scipy")
-import sharpen_oracle as oracle  # noqa: E402
+try:
+    import sharpen_oracle as oracle
+except ModuleNotFoundError as missing:   # scipy : seuls les tests confrontés à l'oracle en dépendent
+    if missing.name != "scipy":
+        raise
+    oracle = None
 
 RIFE_BIN = os.environ.get("MUXIVEO_RIFE_BIN") or shutil.which("muxiveo-rife") or ""
 
@@ -89,6 +93,8 @@ def _pattern(w: int, h: int, depth: int, full: bool, seed: int = 0, shift: float
     (640, 360, 8, True, "topleft", 1.5),
 ])
 def test_matches_the_oracle(w, h, depth, full, siting, k):
+    if oracle is None:
+        pytest.skip("scipy requis")
     y, u, v = _pattern(w, h, depth, full)
     r = _run([(y, u, v)], depth, "--factor", "1", "--sharpen", str(k), "--range", "full" if full else "limited",
              "--chroma-loc", siting)

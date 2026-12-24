@@ -173,7 +173,7 @@ public:
     // images réduites de moitié, son flux et son masque sont appliqués aux images entières.
     bool halved() const { return halved_input; }
     // Passe réduite disponible (RifePass::Reduced) : modèle à fin séparée, réseau principal sur images entières.
-    bool has_reduced() const { return fine_warp && !halved_input; }
+    bool has_reduced() const { return separable_ending && !halved_input && padding % 2 == 0; }
     InterpEngine engine() const { return engine_mode; }
 
     // Candidats de flux matériel (NVOF) pour la paire courante : flux aller et retour sur une
@@ -440,6 +440,7 @@ private:
     // R1 à flux demi-résolution (--uhd), voir half_flow_wrong (sel_weights.comp)
     bool half_flow = false;
     bool halved_input = false;           // voir halved()
+    bool separable_ending = false;       // flux et masque du réseau applicables à des images d'une autre taille
     bool fine_warp = false;              // modèle à déformation bicubique : candidats MC et NV déplacés de même
     float half_flow_apart = 12.f;        // écart efficace |MC - R1| (codes)
     float half_flow_q = 10.f;            // erreur bilatérale de MC (codes)

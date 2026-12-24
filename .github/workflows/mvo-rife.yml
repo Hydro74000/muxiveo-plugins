@@ -143,7 +143,7 @@ jobs:
           MUXIVEO_RIFE_BIN: ${{ steps.package.outputs.bin }}
         run: |
           set -euo pipefail
-          python -m pip install --quiet pytest numpy
+          python -m pip install --quiet pytest numpy scipy
           RUNNER=$(find build -maxdepth 2 -type f \( -name graph_runner -o -name graph_runner.exe \) | head -1)
           [ -n "$RUNNER" ] || { echo "::error::graph_runner absent"; exit 1; }
           export MUXIVEO_GRAPH_RUNNER="$PWD/$RUNNER"

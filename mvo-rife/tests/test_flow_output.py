@@ -1,6 +1,7 @@
 """Modèles à fin séparée : flux et masque par TensorRT, fin en Vulkan, même image que l'inférence Vulkan."""
 
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -42,7 +43,8 @@ def run(clip, cache, backend, *extra, plugin=TRT_PLUGIN, env=None):
 def test_same_image_as_vulkan(clip, cache, mode):
     trt, vulkan = run(clip, cache, 'tensorrt', *mode), run(clip, cache, 'vulkan', *mode)
     assert trt.returncode == vulkan.returncode == 0, trt.stderr.decode()
-    assert ' 0 Vulkan' in trt.stderr.decode() and 'bascule' not in trt.stderr.decode()
+    passes = re.findall(r'(\d+) inférence\(s\) TensorRT, (\d+) Vulkan', trt.stderr.decode())
+    assert passes and all(int(done) > 0 and int(other) == 0 for done, other in passes), trt.stderr.decode()
     a, b = parse_y4m(trt.stdout).frames, parse_y4m(vulkan.stdout).frames
     assert a[0::3] == b[0::3] == parse_y4m(clip).frames
     # Même couche finale : seul le réseau (FP16, deux bibliothèques) diffère. Mire à très grands mouvements.
@@ -92,4 +94,4 @@ def test_image_model_in_the_flow_folder_is_refused(tmp_path, clip, cache):
     (plugin / 'models-flow').mkdir()
     shutil.copy(Path(TRT_PLUGIN) / 'models' / 'rife-v4.15-mvo1.onnx', plugin / 'models-flow' / f'{MODEL}.onnx')
     result = run(clip, tmp_path / 'cache', 'auto', '--engine', 'rife', plugin=plugin)
-    assert result.returncode == 0 and '3 canaux au lieu de 5' in result.stderr.decode()
+    assert result.returncode == 0 and re.search('1 x 3 x .* au lieu de 1 x 5 x', result.stderr.decode()), result.stderr.decode()

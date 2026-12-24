@@ -711,12 +711,19 @@ bool RestoreNet::copy_region(ncnn::VkCompute& cmd, const ncnn::VkMat& src, int c
     return true;
 }
 
-// Nom du moteur TensorRT en cache : un graphe corrigé sous le même nom ne reprend jamais le moteur de l'ancien.
-static std::string graph_cache_name(const std::string& tag, const std::filesystem::path& graph)
+static std::string file_sha256(const std::filesystem::path& path)
 {
-    std::ifstream file(graph, std::ios::binary);
+    std::ifstream file(path, std::ios::binary);
     const std::string data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    return tag + "-" + graph.stem().string() + "-" + sha256_hex(data.data(), data.size()).substr(0, 12);
+    return file.bad() || data.empty() ? std::string() : sha256_hex(data.data(), data.size());
+}
+
+// Graphes de flux 1.0.0 (r2, r2q) : grille en demi-précision, recalage faux d'une fraction de pixel en TensorRT
+// (Vulkan n'est pas concerné).
+static bool is_imprecise_flow(const std::string& sha256)
+{
+    return sha256 == "f4d3769dc28b1cbe25ad601ffcbc2ed45789c7670e3c37bd90c87bf916e08f19"
+           || sha256 == "d8c47b07215e750ec25410a7e95dad3fe6c384bf32f12d3192e722246ec45524";
 }
 
 bool RestoreNet::enable_trt(const std::filesystem::path& plugin_dir, const std::filesystem::path& onnx_dir, const std::string& tag,
@@ -735,12 +742,25 @@ bool RestoreNet::enable_trt(const std::filesystem::path& plugin_dir, const std::
         reason = "graphes ONNX de restauration absents";
         return false;
     }
+    // moteur en cache nommé d'après le contenu : un graphe corrigé sous le même nom ne reprend jamais celui de l'ancien
+    const std::string flow_sha = file_sha256(flow_graph), body_sha = file_sha256(body_graph);
+    if (flow_sha.empty() || body_sha.empty())
+    {
+        reason = "graphes ONNX de restauration illisibles";
+        return false;
+    }
+    if (is_imprecise_flow(flow_sha))
+    {
+        reason = "graphes de restauration 1.0.0, imprécis en TensorRT (1.1.0 requise)";
+        return false;
+    }
+    const std::string flow_name = tag + "-r2_flow-" + flow_sha.substr(0, 12), body_name = tag + "-r2_body-" + body_sha.substr(0, 12);
     trt_flow = std::make_unique<TrtBackend>();
     trt_body = std::make_unique<TrtBackend>();
     const int W4 = (W + 3) / 4 * 4, H4 = (H + 3) / 4 * 4;
-    if (!trt_flow->load(plugin_dir, vkdev, quiet, reason, true) || !trt_flow->open_graph(flow_graph, graph_cache_name(tag, flow_graph), wu, hu, cache_dir, reason)
+    if (!trt_flow->load(plugin_dir, vkdev, quiet, reason, true) || !trt_flow->open_graph(flow_graph, flow_name, wu, hu, cache_dir, reason)
             || !trt_body->load(plugin_dir, vkdev, quiet, reason, true)
-            || !trt_body->open_graph(body_graph, graph_cache_name(tag, body_graph), W4, H4, cache_dir, reason))
+            || !trt_body->open_graph(body_graph, body_name, W4, H4, cache_dir, reason))
     {
         trt_flow.reset();
         trt_body.reset();

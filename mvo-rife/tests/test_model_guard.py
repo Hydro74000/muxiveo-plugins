@@ -75,14 +75,16 @@ def test_file_replaced_before_the_second_network(tmp_path, cache, backend):
     """Le réseau des grands mouvements relit le dossier : ses poids sont contrôlés à leur tour."""
     copy = tmp_path / MODEL
     shutil.copytree(shipped(), copy)
-    versions = [(copy / 'flownet.bin').read_bytes(), altered()]
-    (copy / 'flownet.bin').unlink()
-    os.mkfifo(copy / 'flownet.bin')
+    weights, original = copy / 'flownet.bin', (copy / 'flownet.bin').read_bytes()
+    (tmp_path / 'autres.bin').write_bytes(altered())
+    weights.unlink()
+    os.mkfifo(weights)
 
     def feed():
-        for data in versions:
-            with open(copy / 'flownet.bin', 'wb') as pipe:
-                pipe.write(data)
+        # le premier réseau tient le tube ouvert : le nom désigne déjà les autres poids quand il finit de lire
+        with open(weights, 'wb') as pipe:
+            os.replace(tmp_path / 'autres.bin', weights)
+            pipe.write(original)
 
     feeder = threading.Thread(target=feed, daemon=True)
     feeder.start()

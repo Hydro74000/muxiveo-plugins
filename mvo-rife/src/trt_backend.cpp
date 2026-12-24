@@ -361,6 +361,14 @@ void TrtBackend::destroy_slot(Slot& slot)
 
 bool TrtBackend::open(const std::string& model, int width, int height, const fs::path& cache_dir, std::string& reason)
 {
+    if (open_session(model, width, height, cache_dir, reason))
+        return true;
+    release();   // mémoire vidéo rendue à l'inférence Vulkan qui prend la suite
+    return false;
+}
+
+bool TrtBackend::open_session(const std::string& model, int width, int height, const fs::path& cache_dir, std::string& reason)
+{
     if (!api || !cuda_ctx)
     {
         reason = "plugin non chargé";
@@ -449,6 +457,12 @@ bool TrtBackend::infer(float t, std::string& error, bool reverse_inputs, uint64_
 
 TrtBackend::~TrtBackend()
 {
+    release();
+    // Plugin laissé chargé : TensorRT n'est pas conçu pour être déchargé avant la fin du processus.
+}
+
+void TrtBackend::release()
+{
     const CudaDriver& cuda = CudaDriver::get();
     if (session && cuda.push(cuda_ctx))
     {
@@ -460,7 +474,7 @@ TrtBackend::~TrtBackend()
         destroy_slot(slot);
     if (cuda_ctx)
         cuda.release_primary(cuda_ordinal_);
-    // Plugin laissé chargé : TensorRT n'est pas conçu pour être déchargé avant la fin du processus.
+    cuda_ctx = nullptr;
 }
 
 bool TrtBackend::open_graph(const fs::path& model, const std::string& cache_name, int width, int height, const fs::path& cache_dir,

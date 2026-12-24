@@ -95,6 +95,17 @@ def test_restore_dither_8bit_and_interpolation():
     assert "done in=%d out=%d" % (N, 2 * N) in log
 
 
+def test_single_dither_when_the_output_is_reduced():
+    """--output-depth 8 : réduction et bruit à l'écriture seulement, jamais avant l'interpolation."""
+    src_bytes = _source()
+    refused = subprocess.run([RIFE_BIN, "--factor", "2", "--restore", "auto", "--restore-dither", "8", "--output-depth", "8"],
+                             input=src_bytes, capture_output=True, timeout=300, check=False)
+    assert refused.returncode != 0 and "--output-depth 8" in refused.stderr.decode()
+    accepted = subprocess.run([RIFE_BIN, "--factor", "1", "--restore", "auto", "--restore-model", MODELS, "--output-depth", "8"],
+                              input=src_bytes, capture_output=True, timeout=300, check=False)
+    assert accepted.returncode == 0 and "tramage non" in accepted.stderr.decode()
+
+
 TRT_PLUGIN = os.environ.get("MUXIVEO_RIFE_TRT_PLUGIN", "")
 
 

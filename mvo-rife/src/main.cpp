@@ -413,7 +413,8 @@ static void print_usage(FILE* fp)
             "  --matrix <m>            bt709 | bt2020nc | bt601 | smpte240m | fcc\n"
             "  --range <r>             limited | full (défaut : en-tête y4m, sinon limited)\n"
             "  --chroma-loc <l>        left | center | topleft (défaut : en-tête y4m, sinon left)\n"
-            "  --scene-threshold <s>   seuil de changement de scène 0-100 (défaut : 10 ; 0 = désactivé)\n"
+            "  --scene-threshold <s>   seuil de changement de scène 0-100 (défaut : 10 ; 0 = désactivé ; 100 = sans l'analyse\n"
+            "                          de structure)\n"
             "  --uhd                   mode rapide : flux optique à demi-résolution (échelles x2)\n"
             "  --fp32                  calcul en float32 (plus lent, précision maximale)\n"
             "  --feature-cache         cache optionnel des têtes ncnn si la réserve de VRAM suffit\n"
@@ -1053,9 +1054,11 @@ struct SourceFrame
     double mafd = 0.0;       // écart avec la trame précédente (luma_mafd), mesuré à la lecture
     bool repeated = false;   // identique à la trame précédente
     bool new_structure = false;  // aucun contenu commun avec elle : changement de plan (scene_cut.h)
+    bool marked = false;         // début de plan annoncé par un moteur amont (--scene-marks)
     int64_t index = -1;
     int slot = -1;   // tampon de l'anneau d'entrée du moteur (copie de data), -1 : aucun
-    bool cut = false;  // première trame d'un plan (coupes de la Restauration)
+    bool cut = false;  // première trame d'un plan (coupes de la Restauration, marques d'un moteur amont)
+    bool after_cut = false;  // paire qui y mène non interpolée : plan vu par l'interpolation
     int sharp = -1;   // tampon de l'anneau de sortie qui contient déjà sa luma accentuée
 };
 
@@ -1068,13 +1071,17 @@ struct InFrame
     double mafd = 0.0;       // écart avec la trame lue avant elle
     bool repeated = false;   // identique à celle-ci
     bool new_structure = false;
+    bool marked = false;
 };
 
-// trame à écrire ; scene : première trame produite d'un plan (statistiques des trames)
+// première trame produite d'un plan : vu par l'interpolation (marque transmise en aval seulement), ou établi par la
+// Restauration ou un moteur amont (marque, et statistiques groupées par plan)
+enum class ShotStart : uint8_t { None, Seen, Known };
+
 struct OutFrame
 {
     FrameBuffer buf;
-    bool scene = false;
+    ShotStart scene = ShotStart::None;
     bool sharpened = false;   // netteté déjà faite par le moteur, avant le rapatriement
 };
 
@@ -1216,6 +1223,11 @@ static int run(const Options& o, const fs::path& exe_dir)
             fprintf(stderr, "error: Restauration indisponible sur une entrée entrelacée\n");
             return EXIT_USAGE;
         }
+        if (o.restore_dither == "8" && o.output_depth == 8)
+        {
+            fprintf(stderr, "error: --restore-dither 8 est incompatible avec --output-depth 8, qui trame à l'écriture\n");
+            return EXIT_USAGE;
+        }
         if (o.restore_dither == "8" && fmt.bit_depth != 10)
         {
             fprintf(stderr, deep ? "error: --restore-dither 8 est incompatible avec --work-depth 16 (employer --output-depth 8)\n"
@@ -1248,7 +1260,8 @@ static int run(const Options& o, const fs::path& exe_dir)
         RestoreOptions ro;
         ro.level = restore_auto::level_of(o.restore);
         ro.animation = o.restore == "auto" && o.restore_animation;
-        ro.dither_step = o.restore_dither == "off" || deep ? 0 : (o.restore_dither == "8" ? 4 : 1);
+        // une seule réduction, un seul bruit : à l'écriture si elle réduit la profondeur
+        ro.dither_step = o.restore_dither == "off" || deep || o.output_depth == 8 ? 0 : (o.restore_dither == "8" ? 4 : 1);
         ro.sharpen = o.restore_sharpen;
         if (!restore_net.init(rdev, ropt, rdir, rfs, error)
                 || !restore_net.configure(fmt, color, o.transfer == "pq", o.restore_tile, error)
@@ -1405,16 +1418,23 @@ static int run(const Options& o, const fs::path& exe_dir)
         if (sharpening && async_out)
             engine.set_sharpen(&sharpen_stage);
         async_in = !o.roundtrip && engine.enable_input_ring(IN_SLOTS, ring_error);
-        if (large_motion || (engine.halved() && o.engine == "hybrid" && o.large_motion == "auto"))
+        // mode rapide avec sélecteur et TTA : images réduites partout, la moyenne des variantes les suppose
+        if (large_motion || (engine.halved() && o.engine == "hybrid" && o.large_motion == "auto" && !(use_selector && o.tta > 1)))
         {
             std::string lm_error;
             engine.set_large_motion_threshold((float)o.large_motion_px);
             char seuil[64];
             snprintf(seuil, sizeof seuil, "RIFE flux demi-résolution au-delà de %g px", o.large_motion_px);
             const bool loaded = engine.load_large_motion_model(model_dir, lm_error);
-            if (o.uhd)
-                large_motion_status += loaded ? ", images entières sur les mouvements extrêmes"
-                                              : ", mouvements extrêmes : indisponible (" + lm_error + ")";
+            if (o.uhd && !loaded)
+                large_motion_status += ", mouvements extrêmes : indisponible (" + lm_error + ")";
+            else if (o.uhd && use_selector)
+                large_motion_status += ", images entières sur les mouvements extrêmes";
+            else if (o.uhd)
+            {
+                snprintf(seuil, sizeof seuil, ", images entières au-delà de %g px", o.large_motion_px);
+                large_motion_status += seuil;
+            }
             else
                 large_motion_status = loaded ? std::string(seuil) : "indisponible (" + lm_error + ")";
         }
@@ -1451,6 +1471,7 @@ static int run(const Options& o, const fs::path& exe_dir)
             fprintf(stderr, "error: inférence TensorRT indisponible (grands mouvements) : %s\n", reason.c_str());
             return EXIT_GPU;
         }
+        // passes indépendantes : l'absence de l'une n'ôte pas TensorRT à l'autre
         const auto open = [&](TrtBackend& backend, RifePass pass, const std::string& name, int part) {
             if (!shipped || !backend.load(path_from_utf8(o.trt_plugin), engine.device(), o.quiet, reason)
                     || !backend.open(name, engine.padded_width() / part, engine.padded_height() / part,
@@ -1459,9 +1480,17 @@ static int run(const Options& o, const fs::path& exe_dir)
             engine.set_trt(pass, &backend);
             return true;
         };
-        const bool ready = open(trt_wide, RifePass::Wide, model_name + "-uhd", 1)
-                           && (!engine.has_reduced() || open(trt_reduced, RifePass::Reduced, model_name, 2));
-        large_motion_status += ready ? " (TensorRT)" : " (Vulkan : " + reason + ")";
+        const bool wide = open(trt_wide, RifePass::Wide, model_name + "-uhd", 1);
+        const std::string wide_reason = reason;
+        if (engine.has_reduced())
+        {
+            const bool reduced = open(trt_reduced, RifePass::Reduced, model_name, 2);
+            large_motion_status += reduced ? " (TensorRT" : " (Vulkan : " + reason;
+            large_motion_status += wide == reduced ? ")" : wide ? ", images entières : TensorRT)"
+                                                                : ", images entières : Vulkan, " + wide_reason + ")";
+        }
+        else
+            large_motion_status += wide ? " (TensorRT)" : " (Vulkan : " + wide_reason + ")";
     }
     if (needs_gpu && !o.roundtrip && o.backend == "tensorrt" && !engine.uses_trt())
     {
@@ -1535,6 +1564,10 @@ static int run(const Options& o, const fs::path& exe_dir)
     Y4mWriter writer(out);
     writer.set_scene_marks(o.scene_marks);
     std::vector<std::string> out_tokens = reader.passthrough_tokens();
+    // plage imposée par --range : annoncée telle qu'employée
+    for (std::string& tok : out_tokens)
+        if (tok.compare(0, 12, "XCOLORRANGE=") == 0)
+            tok = color.full_range ? "XCOLORRANGE=FULL" : "XCOLORRANGE=LIMITED";
     if (o.output_depth == 8)
     {
         // en-tête 8 bits : position de chroma dans le jeton d'espace, comme FFmpeg
@@ -1619,15 +1652,16 @@ static int run(const Options& o, const fs::path& exe_dir)
     FrameBuffer delivered;
     SceneCutDetector structure;
     std::optional<InFrame> undecided;  // trame dont la coupe se décide avec la suivante
-    auto deliver = [&](const FrameBuffer& buf, int slot, bool cut) -> bool {
+    auto deliver = [&](const FrameBuffer& buf, int slot, bool cut, bool marked = false) -> bool {
         InFrame in{buf, slot, cut};
+        in.marked = marked;
         if (delivered)
         {
             in.mafd = luma_mafd((const uint8_t*)delivered->data(), (const uint8_t*)buf->data(), fmt);
             in.repeated = in.mafd == 0.0 && memcmp(delivered->data(), buf->data(), frame_bytes) == 0;
         }
         CutVerdict verdict;
-        if (o.scene_threshold > 0.0)
+        if (o.scene_threshold > 0.0 && o.scene_threshold < 100.0)
             verdict = structure.push(luma_thumbnail((const uint8_t*)buf->data(), fmt.width, fmt.height, fmt.bytes_per_sample, fmt.bit_depth), in.mafd);
         in.new_structure = verdict.cut;
         delivered = buf;
@@ -1751,8 +1785,10 @@ static int run(const Options& o, const fs::path& exe_dir)
                     break;
                 memcpy(engine.input_slot(slot), buf->data(), fmt.padded_frame_bytes());
             }
-            // débuts de plan d'un moteur amont (--scene-marks) : statistiques groupées par plan comme en un seul moteur
-            if (!deliver(buf, slot, reader.last_frame_cut()))
+            // débuts de plan d'un moteur amont (--scene-marks) : jamais d'interpolation à travers, statistiques groupées
+            // par plan comme en un seul moteur
+            const bool marked = reader.last_frame_cut();
+            if (!deliver(buf, slot, marked, marked))
                 break;
         }
         deliver_last();
@@ -1806,14 +1842,14 @@ static int run(const Options& o, const fs::path& exe_dir)
                 reduce_depth(data, reduced.data(), fmt, emitted_fmt.bit_depth, color.full_range, written_frames++);
                 data = reduced.data();
             }
-            if (measuring && !stats_failed && !frame_stats.add(data, frame.scene, stats_error))
+            if (measuring && !stats_failed && !frame_stats.add(data, frame.scene == ShotStart::Known, stats_error))
             {
                 stats_failed = true;
                 write_failed = true;
                 write_queue.close();
             }
             watchdog::io_begin();
-            const bool written = write_failed || writer.write_frame(data, emitted_fmt.frame_bytes(), frame.scene);
+            const bool written = write_failed || writer.write_frame(data, emitted_fmt.frame_bytes(), frame.scene != ShotStart::None);
             watchdog::io_end();
             if (!written)
             {
@@ -1834,7 +1870,7 @@ static int run(const Options& o, const fs::path& exe_dir)
     {
         FrameBuffer buf;
         int slot;   // tampon de l'anneau à recopier dans buf, -1 : trame déjà prête
-        bool scene = false;
+        ShotStart scene = ShotStart::None;
         FrameBuffer source;   // trame source dont l'anneau ne contient que la luma accentuée
     };
     BoundedQueue<OutTask> copy_queue(OUT_SLOTS + 1);
@@ -1891,6 +1927,7 @@ static int run(const Options& o, const fs::path& exe_dir)
         nxt.mafd = in.mafd;
         nxt.repeated = in.repeated;
         nxt.new_structure = in.new_structure;
+        nxt.marked = in.marked;
         nxt.gpu.reset();
         nxt.index = frames_in++;
         return true;
@@ -1946,16 +1983,18 @@ static int run(const Options& o, const fs::path& exe_dir)
         const double score = std::min(100.0, std::min(mafd, diff));
         prev_mafd = mafd;
         pair_static = nxt.repeated;
-        pair_cut = !pair_static && o.scene_threshold > 0.0 && (score >= o.scene_threshold || nxt.new_structure);
+        pair_cut = !pair_static && o.scene_threshold > 0.0 && (score >= o.scene_threshold || nxt.new_structure || nxt.marked);
         if (pair_static)
             static_pairs++;
         if (pair_cut)
             scene_cuts++;
+        nxt.after_cut = pair_cut;
     };
 
     int64_t emitted_source = -1;  // trame source de la dernière trame produite
     auto emit = [&](const FrameBuffer& buf, int slot = -1, const FrameBuffer& source = FrameBuffer()) -> bool {
-        const bool scene = cur.cut && cur.index != emitted_source;  // première trame produite d'une coupe
+        const ShotStart scene = cur.index == emitted_source ? ShotStart::None
+                                : cur.cut ? ShotStart::Known : cur.after_cut ? ShotStart::Seen : ShotStart::None;
         emitted_source = cur.index;
         if (write_failed || !(async_out ? copy_queue.push(OutTask{buf, slot, scene, source}) : out_queue.push(OutFrame{buf, scene})))
             return false;

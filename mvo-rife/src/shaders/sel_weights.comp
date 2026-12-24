@@ -404,7 +404,7 @@ void main()
         // réseau : un trou de la zone (au moins 5 voisins retenus) la suit même mal expliqué (changement de lumière)
         mc_prio = cnt >= (mc_explained(bx, by) ? p.mcp_dil : p.net_on != 0 ? 5 : 9);
     }
-    if (mc_prio || (p.net_on != 0 && half_flow_wrong(bx, by)))
+    if (!drop_mc && (mc_prio || (p.net_on != 0 && half_flow_wrong(bx, by))))
     {
         weights[o + 2] = 1.f;
         return;

@@ -2,6 +2,7 @@
 
 import importlib.util
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -58,5 +59,51 @@ def test_engine_keeps_its_optimisations(mode):
                           '--scene-threshold', '0', *mode)
         log = result.stderr.decode()
         assert result.returncode == 0, log
-        counters.append(re.findall(r'cache des têtes ncnn : (\d+)|grands mouvements : (\d+ paire\(s\) sur \d+)', log))
-    assert counters[0] == counters[1] and int(counters[0][0][0]) > 0
+        heads = re.search(r'cache des têtes ncnn : (\d+)', log)
+        # mode rapide : passe sur images entières propre à mvo2, comptée à part
+        large = re.search(r'grands mouvements : (\d+ paire\(s\) sur \d+)', log) if '--uhd' not in mode else None
+        counters.append((heads and int(heads[1]), large and large[1]))
+    assert counters[0] == counters[1] and counters[0][0] > 0
+
+
+FAST = ('--engine', 'hybrid', '--uhd', '--factor', '2', '--matrix', 'bt709', '--scene-threshold', '0', '--nvof', 'off')
+
+
+@needs_models
+def test_joined_flow_and_mask_run_in_fast_mode(tmp_path):
+    """Flux et masque en un seul tenseur : pas de fin séparable, mais un modèle valide partout."""
+    lines = (MODELS / 'rife-v4.15-mvo2' / 'flownet.param').read_text().splitlines()
+    at = next(i for i, line in enumerate(lines) if line.startswith('mvo.WarpBlend'))
+    kind, name, _, tops, first, second, flow, mask, *rest = lines[at].split()
+    lines[at:at + 1] = [f'Concat fin_jointe 2 1 {flow} {mask} fin_jointe 0=0', f'{kind} {name} 3 {tops} {first} {second} fin_jointe {" ".join(rest)}']
+    layers, blobs = map(int, lines[1].split())
+    lines[1] = f'{layers + 1} {blobs + 1}'
+    model = tmp_path / 'rife-v4.15-essai'
+    model.mkdir()
+    (model / 'flownet.param').write_text('\n'.join(lines) + '\n')
+    (model / 'flownet.bin').symlink_to((MODELS / 'rife-v4.15-mvo2' / 'flownet.bin').resolve())
+    data = make_y4m('testsrc2=size=320x192:rate=25', frames=3, pix_fmt='yuv420p10le')
+    plain = run_rife(data, '--model', str(model), '--matrix', 'bt709', '--scene-threshold', '0')
+    assert plain.returncode == 0, plain.stderr.decode()
+    fast = run_rife(data, '--model', str(model), *FAST)
+    assert fast.returncode in (0, 3), fast.returncode
+    assert fast.returncode == 0 or b'mode UHD' in fast.stderr, fast.stderr.decode()
+
+
+@needs_models
+def test_odd_padding_is_refused_where_images_are_halved():
+    data = make_y4m('testsrc2=size=64x64:rate=25', frames=2, pix_fmt='yuv420p10le')
+    fast = run_rife(data, '--model', 'rife-v4.15-mvo2', *FAST, '--padding', '65')
+    assert fast.returncode != 0 and 'valeur paire requise' in fast.stderr.decode()
+
+
+@needs_models
+@pytest.mark.parametrize('extra,status', [(['--selector', 'off'], 'images entières au-delà de'), (['--tta', '2'], None), ([], 'images entières sur les mouvements extrêmes')])
+def test_fast_mode_reports_the_passes_it_runs(extra, status):
+    data = make_y4m('testsrc2=size=640x352:rate=25', frames=4, pix_fmt='yuv420p10le')
+    # extension absente : tout en Vulkan, mais chaque réseau exécuté est compté au journal
+    log = subprocess.run([RIFE_BIN, '--model', 'rife-v4.15-mvo2', *FAST, '--trt-plugin', 'absent', *extra], input=data, capture_output=True, timeout=300).stderr.decode()
+    assert (status in log) if status else 'images entières' not in log, log
+    counted = re.search(r'grands mouvements : (\d+) paire\(s\) sur \d+', log)
+    ran = re.search(r'réseau des grands mouvements : 0 inférence\(s\) TensorRT, (\d+) Vulkan', log)
+    assert (int(counted[1]) if counted else 0) == (int(ran[1]) if ran else 0), log

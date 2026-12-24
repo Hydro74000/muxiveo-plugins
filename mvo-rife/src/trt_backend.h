@@ -22,6 +22,8 @@ public:
     ~TrtBackend();
     TrtBackend(const TrtBackend&) = delete;
     TrtBackend& operator=(const TrtBackend&) = delete;
+    // Rend la mémoire vidéo de la session et des tampons (plus aucune commande GPU ne les lit).
+    void release();
 
     // Charge le plugin et apparie le GPU Vulkan à son périphérique CUDA. Faux = indisponible (reason).
     // quiet : pas de lignes « info: » du plugin (construction du moteur, spécialisation).
@@ -66,6 +68,7 @@ private:
         CUexternalMemory cuda_memory = nullptr;
         CUdeviceptr cuda_ptr = 0;
     };
+    bool open_session(const std::string& model, int width, int height, const std::filesystem::path& cache_dir, std::string& reason);
     bool create_slot(Slot& slot, size_t bytes, int width, int height, int channels, std::string& reason);
     void destroy_slot(Slot& slot);
 

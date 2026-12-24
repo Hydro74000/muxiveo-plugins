@@ -254,13 +254,71 @@ def test_scene_cut_after_an_unsteady_shot() -> None:
     """Premier plan agité (images sans rapport entre elles), second calme : la coupe se décide avec l'image suivante."""
     first = [_dark_pan(1, frames=1)[0], *(_blend(_dark_pan(1, frames=1)[0], _dark_pan(10 + i, frames=1)[0]) for i in range(4))]
     second = _dark_pan(2, frames=5)
-    for tail in (5, 1):  # coupe suivie d'un plan, puis sur la dernière trame du flux
-        proc = _run_verbose(_y4m_of(first + second[:tail]), "--matrix", "bt709")
+    cuts = []
+    for tail in (5, 1):  # suivie de son plan, puis sur la dernière trame du flux : rien ne la confirme
+        proc = _run_verbose(_y4m_of(first + second[:tail]), "--matrix", "bt709", "--scene-marks")
         assert proc.returncode == 0, proc.stderr.decode()
-        assert f"in={5 + tail} out={2 * (5 + tail)}".encode() in proc.stderr
-        if tail == 5:
-            size, body = 480 * 272, proc.stdout[proc.stdout.index(b"\n") + 1:]
-            assert body[9 * (size * 3 // 2 + 6) + 6:][:size] == first[-1][:size]
+        frames, marks = _marked_frames(proc.stdout)
+        assert len(frames) == 2 * (5 + tail)
+        cuts.append((frames[9] == first[-1], 10 in marks))
+    assert cuts == [(True, True), (False, False)]
+
+
+def _marked_frames(data: bytes) -> tuple[list[bytes], list[int]]:
+    """Trames 480 × 272 4:2:0 8 bits et rangs de celles que le moteur marque comme début de plan."""
+    size, at, frames, marks = 480 * 272 * 3 // 2, data.index(b"\n") + 1, [], []
+    while at < len(data):
+        end = data.index(b"\n", at) + 1
+        if data[at:end] == b"FRAME XMVOCUT\n":
+            marks.append(len(frames))
+        frames.append(data[end:end + size])
+        at = end + size
+    return frames, marks
+
+
+def test_cuts_are_passed_on_and_obeyed() -> None:
+    """--scene-marks : coupe vue par la structure transmise en aval ; coupe annoncée jamais traversée."""
+    first, second = _dark_pan(1, frames=5), _dark_pan(2, frames=5)
+    proc = _run_verbose(_y4m_of(first + second), "--matrix", "bt709", "--scene-marks")
+    assert proc.returncode == 0 and _marked_frames(proc.stdout)[1] == [10], proc.stderr.decode()
+    pan = _dark_pan(1, frames=6)
+    marked = _y4m_of(pan[:3]) + _y4m_of(pan[3:])[len(_y4m_of([])):].replace(b"FRAME\n", b"FRAME XMVOCUT\n", 1)
+    proc = _run_verbose(marked, "--matrix", "bt709", "--scene-marks")
+    frames, marks = _marked_frames(proc.stdout)
+    assert marks == [6] and frames[5] == pan[2] and frames[3] != pan[1]
+
+
+def _bars(vertical: bool, low: int, high: int) -> bytes:
+    luma = np.where((np.indices((272, 480))[1 if vertical else 0] // 8) % 2, high, low)
+    return luma.astype(np.uint8).tobytes() + bytes([128]) * (240 * 136 * 2)
+
+
+def test_flat_pictures_decide_a_cut_only_against_a_textured_one() -> None:
+    flat = _bars(False, 32, 32)
+    for images, cuts in (([_bars(False, 16, 48)] * 3 + [flat] * 3, [6]),      # vers un aplat
+                         ([flat] * 3 + [_bars(False, 16, 48)] * 3, [6])):     # depuis un aplat
+        proc = _run_verbose(_y4m_of(images), "--matrix", "bt709", "--scene-marks")
+        assert _marked_frames(proc.stdout)[1] == cuts, proc.stderr.decode()
+    # retour douteux des bandes horizontales, puis aplat : l'aplat ne confirme rien
+    images = [_bars(False, 16, 48), _bars(True, 16, 48), _bars(False, 24, 40), flat]
+    proc = _run_verbose(_y4m_of(images), "--matrix", "bt709", "--scene-marks")
+    assert 4 not in _marked_frames(proc.stdout)[1], proc.stderr.decode()
+
+
+def test_highest_threshold_leaves_structure_out() -> None:
+    proc = _run_verbose(_y4m_of(_dark_pan(1, frames=5) + _dark_pan(2, frames=5)), "--matrix", "bt709", "--scene-threshold", "100")
+    assert proc.returncode == 0 and b"scenes=0" in proc.stderr
+
+
+def test_range_is_announced_as_used() -> None:
+    data = make_y4m("testsrc2=size=96x64:rate=25", frames=2, pix_fmt="yuv420p10le")
+    head, body = data.split(b"\n", 1)
+    head = re.sub(rb" XCOLORRANGE=\w+", b"", head) + b" XCOLORRANGE=FULL"
+    for args, expected in (((), "FULL"), (("--range", "limited"), "LIMITED"), (("--range", "limited", "--output-depth", "8"), "LIMITED")):
+        proc = run_rife(head + b"\n" + body, "--factor", "1", "--matrix", "bt709", *args)
+        assert proc.returncode == 0, proc.stderr.decode()
+        assert proc.stdout.split(b"\n", 1)[0].count(b"XCOLORRANGE=") == 1
+        assert f"XCOLORRANGE={expected}".encode() in proc.stdout.split(b"\n", 1)[0]
 
 
 def _blend(a: bytes, b: bytes) -> bytes:

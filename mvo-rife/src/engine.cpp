@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <sstream>
 #include <vector>
 
 #include "rife_ops.h"
@@ -304,13 +305,32 @@ std::vector<std::string> RifeEngine::custom_layers()
     return names;
 }
 
-// Couche mvo.WarpBlend du réseau chargé (modèles à fin séparée), nulle sinon.
-static const ncnn::Layer* final_blend(const ncnn::Net& net)
+static const ncnn::Layer* find_warp_blend(const ncnn::Net& net)
 {
     for (const ncnn::Layer* layer : net.layers())
         if (layer->type == "mvo.WarpBlend")
             return layer;
     return nullptr;
+}
+
+// Fin séparable du réseau chargé (flux et masque lus à part, appliqués à d'autres images), nulle sinon : modèle sans
+// mvo.WarpBlend, ou dont flux et masque ne font qu'un tenseur.
+static const ncnn::Layer* final_blend(const ncnn::Net& net)
+{
+    const ncnn::Layer* layer = find_warp_blend(net);
+    return layer && layer->bottoms.size() == 4 ? layer : nullptr;
+}
+
+// Même question sur le texte du graphe, avant chargement.
+static bool has_separable_ending(const std::string& param)
+{
+    const size_t at = param.find("\nmvo.WarpBlend ");
+    if (at == std::string::npos)
+        return false;
+    std::istringstream line(param.substr(at + 1, param.find('\n', at + 1) - at - 1));
+    std::string type, name;
+    int bottoms = 0;
+    return line >> type >> name >> bottoms && bottoms == 4;
 }
 
 // Réseau RIFE v4 (param + poids) ; uhd : flux à demi-résolution, graphe réécrit, sauf si `halved` est fourni et le
@@ -368,7 +388,7 @@ static bool load_flownet(ncnn::Net& net, const ncnn::Option& opt, ncnn::VulkanDe
         bytes.swap(pruned_weights);
     }
     if (halved)
-        *halved = uhd && param.find("\nmvo.WarpBlend ") != std::string::npos;
+        *halved = uhd && has_separable_ending(param);
     if (uhd && !(halved && *halved))
     {
         std::string rewritten;
@@ -433,7 +453,13 @@ bool RifeEngine::load_model(const std::filesystem::path& dir, int _padding, bool
     if (!load_flownet(flownet, opt, vkdev, dir, uhd, feature_cache_on, shared, &halved_input,
                        fingerprints_on ? &fingerprints[0] : nullptr, error))
         return false;
-    fine_warp = final_blend(flownet) != nullptr;
+    if (halved_input && padding % 2 != 0)
+    {
+        error = "marge de " + std::to_string(padding) + " incompatible avec les images réduites du mode rapide : valeur paire requise";
+        return false;
+    }
+    fine_warp = find_warp_blend(flownet) != nullptr;
+    separable_ending = final_blend(flownet) != nullptr;
     identify_head_blobs(flownet, 0);
     head_cache[0].shared = shared && head_cache[0].blob[0] >= 0 && head_cache[0].blob[1] >= 0;
     // même graphe sur images réduites : têtes d'une autre taille, gardées à part
@@ -1532,6 +1558,7 @@ bool RifeEngine::infer_rife(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const 
         }
         // Jamais d'échec d'encodage à cause du plugin : inférence ncnn pour la suite.
         fprintf(stderr, "warning: inférence TensorRT désactivée (%s) : inférence Vulkan pour la suite\n", trt_error.c_str());
+        backend->release();   // commandes précédentes terminées ci-dessus : plus rien ne lit ses tampons
         backend = nullptr;
         trace.switched_at = trace.trt;
     }
@@ -1688,7 +1715,7 @@ bool RifeEngine::decide_large_motion(ncnn::VkCompute& cmd, const GpuFrame& a, co
     lm_b = b.id;
     lm_active = lm_floor > 0.f || fast_blocks * 100 >= mags.size();
     lm_pairs_total++;
-    if (halved_input ? lm_extreme : lm_active)
+    if (halved_input && selector() ? lm_extreme : lm_active)
         lm_pairs_active++;
     return true;
 }

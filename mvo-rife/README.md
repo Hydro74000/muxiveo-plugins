@@ -21,11 +21,13 @@ Muxiveo : l'application retient la version la plus récente dont le contrat (`--
   rendus exactement. Les statistiques de lumière portent sur les trames écrites.
 - **Traitement en 16 bits** (`--work-depth 16`, entrée 10 bits 4:2:0) : débruitage, interpolation et netteté s'enchaînent
   sans arrondi intermédiaire ; la trame est arrondie une seule fois, à l'écriture (10 bits, ou 8 avec
-  `--output-depth 8`), avec un tramage de ±½ code en 10 bits. Les codes non modifiés sont rendus exactement.
+  `--output-depth 8`), avec un tramage de ±½ code en 10 bits. Les codes non modifiés sont rendus exactement. Les images
+  interpolées passent par un réseau en demi-précision (≤ ¼ de code 10 bits ; `--fp32` en Vulkan pour l'éviter).
 - **Changements de plan** : une seconde détection, par la structure de l'image (blocs cherchés d'une trame à l'autre sur
   des vignettes), complète l'écart de luma de `--scene-threshold`. Deux plans sombres ou de même luminosité ne sont plus
   mélangés : la dernière image du premier plan est répétée, comme pour les autres coupes. Un flash, un panoramique ou un
-  mouvement rapide restent interpolés. `--scene-threshold 0` désactive les deux.
+  mouvement rapide restent interpolés. `--scene-threshold 0` désactive les deux, `100` la seconde seulement. Les débuts
+  de plan annoncés par un moteur en amont (`--scene-marks`) sont respectés de même, et ceux trouvés ici sont transmis.
 - **Débruitage MVO-R2 en TensorRT** : graphes de flux 1.1.0, mêmes poids, positions d'échantillonnage en pleine
   précision ; recalage des voisines et mesure du grain identiques à Vulkan. Le nom du moteur en cache porte l'empreinte
   du graphe : un graphe corrigé ne reprend jamais l'ancien moteur.

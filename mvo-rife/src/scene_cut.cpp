@@ -118,6 +118,13 @@ double structure_match(const Thumbnail& a, const Thumbnail& b)
     return blocks >= MIN_BLOCKS ? total / weights : -1.0;
 }
 
+// Ressemblance de deux trames consécutives ; vers un aplat, sans bloc à chercher : celle du retour.
+static double pair_match(const Thumbnail& a, const Thumbnail& b)
+{
+    const double match = structure_match(a, b);
+    return match >= 0.0 ? match : structure_match(b, a);
+}
+
 CutVerdict SceneCutDetector::push(Thumbnail t, double mafd)
 {
     CutVerdict v;
@@ -125,17 +132,18 @@ CutVerdict SceneCutDetector::push(Thumbnail t, double mafd)
     double match = -2.0;  // ressemblance de cette paire, calculée au plus une fois
     if (waiting_ >= 0.0)
     {
-        match = structure_match(prev_, t);
-        v.previous = prev_mafd_ >= CANDIDATE_JUMP * mafd && (match < 0.0 ? 1.0 : match) - waiting_ >= SURE_DROP;
+        // deux aplats ne se comparent pas : rien ne confirme la coupe
+        match = pair_match(prev_, t);
+        v.previous = prev_mafd_ >= CANDIDATE_JUMP * mafd && match - waiting_ >= SURE_DROP;
         waiting_ = -1.0;
     }
     if (!prev_.y.empty() && mafd >= MIN_MAFD && (jump >= CANDIDATE_JUMP || mafd >= CANDIDATE_MAFD))
     {
         if (match == -2.0)
-            match = structure_match(prev_, t);
+            match = pair_match(prev_, t);
         if (match >= 0.0 && match <= 1.0 - LIKELY_DROP)
         {
-            const double before = before_.y.empty() ? -1.0 : structure_match(before_, prev_);
+            const double before = before_.y.empty() ? -1.0 : pair_match(before_, prev_);
             const double drop = (before < 0.0 ? 1.0 : before) - match;
             v.cut = drop >= SURE_DROP || (drop >= LIKELY_DROP && jump >= LIKELY_JUMP);
             if (!v.cut && match <= 1.0 - SURE_DROP)
