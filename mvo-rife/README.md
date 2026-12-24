@@ -422,6 +422,13 @@ optionnel. La [fusion addition/activation](docs/2026-10-11-fusion-residuelle.md)
 simplifie le calcul Vulkan de v4.6 et v4.15 en conservant l’arrondi intermédiaire.
 Elle s’applique aussi aux autres modes compatibles, dont Ultra, avec ou sans cache.
 
+Depuis la 1.16.0, le graphe ncnn est aussi réordonné au chargement, sans changer le modèle : les images sont
+réduites avant d'être assemblées, les assemblages qui se suivent n'en font plus qu'un, les copies sans effet ou en
+double disparaissent et le facteur par canal rejoint l'addition fusionnée. Un graphe inconnu est laissé tel quel.
+Même calcul : en 32 bits, écart d'un code sur 1023 au plus ; en 16 bits, seuls les arrondis diffèrent. En Vulkan
+4K ×2 (RTX 4070 Ti SUPER, cache des têtes actif), débit en hausse d'environ 12 à 20 % sur une scène calme et de 25 à
+30 % sur des mouvements extrêmes. L'accélération TensorRT, qui suit son propre graphe, n'est pas concernée.
+
 Le moteur retire également les sorties de flux inutilisées lors du
 chargement Vulkan : une déconvolution à 24 sorties suivie d'un PixelShuffle ×2
 peut passer à 20 sorties si tous ses consommateurs ne lisent que les quatre

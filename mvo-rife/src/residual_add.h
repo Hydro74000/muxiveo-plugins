@@ -1,4 +1,4 @@
-// Addition résiduelle et activation : même arrondi de stockage, moins de transferts.
+// Facteur par canal facultatif, addition résiduelle et activation : même arrondi de stockage, moins de transferts.
 #ifndef MUXIVEO_RESIDUAL_ADD_H
 #define MUXIVEO_RESIDUAL_ADD_H
 #include "layer.h"

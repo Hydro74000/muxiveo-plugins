@@ -413,7 +413,9 @@ static bool load_flownet(ncnn::Net& net, const ncnn::Option& opt, ncnn::VulkanDe
         }
         param.swap(rewritten);
     }
-    std::string fused;
+    std::string reordered, fused;
+    if (reorder_copies(param, reordered) > 0)
+        param.swap(reordered);
     if (fuse_residual_activations(param, fused) > 0)
         param.swap(fused);
     int ret = net.load_param_mem(param.c_str());

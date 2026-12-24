@@ -34,7 +34,7 @@ BinaryOp add 2 1 k0 k1 out0
 '''
 
 
-def run(tmp: Path, param: str, tensors: dict, device: str, precision: str, packing: str = 'pack'):
+def run(tmp: Path, param: str, tensors: dict, device: str, precision: str, packing: str = 'pack', shape=None):
     if device == 'vulkan' and CPU_ONLY:
         pytest.skip('Vulkan écarté sur cette machine')
     (tmp / 'g.param').write_text(param)
@@ -50,7 +50,7 @@ def run(tmp: Path, param: str, tensors: dict, device: str, precision: str, packi
         pytest.skip('aucun GPU Vulkan')
     if proc.returncode:
         return None
-    return np.fromfile(tmp / 'out', dtype='<f4').reshape(tensors['in0'].shape)
+    return np.fromfile(tmp / 'out', dtype='<f4').reshape(shape or tensors['in0'].shape)
 
 
 def cubic(t):
