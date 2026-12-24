@@ -16,6 +16,9 @@ needs_model = pytest.mark.skipif(not (Path(RIFE_BIN).parent / 'rife-models' / MO
                                  reason='modèle mvo2 requis')
 needs_flow = pytest.mark.skipif(not TRT_PLUGIN or not (Path(TRT_PLUGIN) / 'models-flow' / f'{MODEL}.onnx').is_file(),
                                 reason='mvo-rife-trt 1.4.0 ou plus récent requis')
+HAS_EXTREME = all((Path(RIFE_BIN).parent / 'rife-models' / MODEL / name).is_file()
+                  for name in ('extreme.param', 'extreme.bin', 'zone.param', 'zone.bin')) \
+    and bool(TRT_PLUGIN) and (Path(TRT_PLUGIN) / 'models-flow' / f'{MODEL}-extreme.onnx').is_file()
 
 
 @pytest.fixture(scope='module')
@@ -51,6 +54,8 @@ def run(clip, cache, backend, *extra, plugin=TRT_PLUGIN, env=None):
     (['--engine', 'hybrid', '--ultra', '--large-motion', '1'], {'principal', 'des grands mouvements', 'des mouvements extrêmes'}),
     (['--engine', 'rife', '--tta', '8'], {'principal'})])
 def test_same_image_as_vulkan(clip, fast_clip, cache, mode, expected):
+    if 'des mouvements extrêmes' in expected and not HAS_EXTREME:
+        pytest.skip('réseau des mouvements extrêmes requis, dans le modèle et dans l’extension')
     clip = fast_clip if 'des grands mouvements' in expected else clip
     trt, vulkan = run(clip, cache, 'tensorrt', *mode), run(clip, cache, 'vulkan', *mode)
     assert trt.returncode == vulkan.returncode == 0, trt.stderr.decode()

@@ -495,6 +495,12 @@ bool RifeEngine::load_large_motion_model(const std::filesystem::path& dir, std::
 bool RifeEngine::load_extreme_motion_model(const std::filesystem::path& dir, std::string& error)
 {
     bool shared = false, halved = false;
+    if (w_padded <= 64)
+    {
+        // Images réduites aussi larges que l'original une fois complétées : la fin de réseau ne les distinguerait plus.
+        error = "image trop étroite";
+        return false;
+    }
     zoned = load_flownet(flownet_extreme, opt, vkdev, dir, true, false, shared, &halved, fingerprints_on ? &fingerprints[2] : nullptr,
                          error, "extreme");
     if (zoned && !(halved && final_blend(flownet_lm)))
@@ -1652,8 +1658,19 @@ bool RifeEngine::infer_zoned(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const
             v.push_back(m[1]);
         return v;
     };
-    if (!record_ending(final_blend(flownet_lm), cmd, inputs(whole), out, error)
-            || !record_ending(final_blend(flownet_extreme), cmd, inputs(cascade), other, error))
+    if (!record_ending(final_blend(flownet_lm), cmd, inputs(whole), out, error))
+        return false;
+    // Graphe abîmé, lisible mais dont une sortie n'a pas la forme attendue : `out` porte déjà la passe ordinaire, gardée
+    // pour la suite. Une erreur du GPU, elle, arrête comme partout ailleurs.
+    const auto give_up = [&](const char* reason) {
+        fprintf(stderr, "warning: réseau des mouvements extrêmes désactivé (%s) : passe ordinaire pour la suite\n", reason);
+        zoned = false;
+        return true;
+    };
+    for (const ncnn::VkMat& m : cascade)
+        if (!m.empty() && (m.w != extreme_width() || m.h != extreme_height() || m.elemsize != in0.elemsize * m.elempack))
+            return give_up("flux ou masque inattendu");
+    if (!record_ending(final_blend(flownet_extreme), cmd, inputs(cascade), other, error))
         return false;
     const int sw = w_padded / 2, sh = h_padded / 2, cw = (sw + 3) / 4, ch = (sh + 3) / 4;
     ncnn::VkMat cells = float_mat(cw * ch * 42), part = float_mat(cw * ch), index;
@@ -1708,11 +1725,13 @@ bool RifeEngine::infer_zoned(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const
         ex.set_workspace_vkallocator(blob_vkallocator);
         ex.set_staging_vkallocator(staging_vkallocator);
         ex.input("in0", index);
-        if (ex.extract("out0", score, cmd) != 0 || score.empty() || score.elempack != 1 || score.w != cw || score.h != ch)
+        if (ex.extract("out0", score, cmd) != 0 || score.empty())
         {
             error = "échec du réseau de choix par zone";
             return false;
         }
+        if (score.elempack != 1 || score.elemsize != in0.elemsize || score.w != cw || score.h != ch || score.c != 1)
+            return give_up("grille de choix inattendue");
     }
     for (int mode = 0; mode < 2; mode++)
     {
@@ -2368,8 +2387,10 @@ bool RifeEngine::record_selector(ncnn::VkCompute& cmd, const GpuFrame& a, const 
         constants[55].f = half_flow_perio;
         constants[56].f = half_flow_nv;
         const bool extreme = lm_loaded && lm_extreme && tta <= 1;
-        constants[57].f = extreme && (halved_input || zoned) ? wide_apart : 0.f;
-        constants[58].i = !extreme || !zoned ? 0 : halved_input ? 1 : (bits & 2) ? 2 : 0;
+        // petites images : mouvement extrême possible sous le seuil des grands mouvements, donc sans la passe R05
+        const bool replaced = extreme && (halved_input || (zoned && (bits & 2)));
+        constants[57].f = replaced ? wide_apart : 0.f;
+        constants[58].i = !replaced || !zoned ? 0 : halved_input ? 1 : 2;
         constants[59].f = std::max(EXTREME_MOTION_MIN_PX, EXTREME_MOTION_WIDTH * (float)fmt.width);
         ncnn::VkMat dispatcher;
         dispatcher.w = nbx;

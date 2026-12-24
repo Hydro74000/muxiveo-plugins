@@ -1449,7 +1449,7 @@ static int run(const Options& o, const fs::path& exe_dir)
                 large_motion_status = loaded ? std::string(seuil) : "indisponible (" + lm_error + ")";
             // réseau des mouvements extrêmes, livré avec certains modèles : le sélecteur en règle l'emploi
             std::error_code ec;
-            if (loaded && use_selector && o.tta <= 1 && fs::is_regular_file(model_dir / "extreme.param", ec))
+            if (loaded && engine.selector() && o.tta <= 1 && fs::is_regular_file(model_dir / "extreme.param", ec))
                 extreme_status = engine.load_extreme_motion_model(model_dir, lm_error) ? "réseau dédié" : "réseau dédié indisponible (" + lm_error + ")";
         }
     }

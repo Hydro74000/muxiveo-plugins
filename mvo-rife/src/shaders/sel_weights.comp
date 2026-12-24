@@ -434,7 +434,8 @@ void main()
         const float mc_gap = r05 ? min(pairs[c + 1], pairs[c + 4]) : pairs[c + 1];
         const float nv_gap = r05 ? min(pairs[c + 3], pairs[c + 6]) : pairs[c + 3];
         const float apart = APART / 1023.f;
-        const bool copied = mc_gap > apart && stat(bx, by, 9) > TITLE_ERROR * stat(bx, by, 4) * 1023.f;
+        // 1e9 : erreur non mesurée (MC proche de R1 en moyenne, sel_stats.comp)
+        const bool copied = mc_gap > apart && stat(bx, by, 9) < 1e8f && stat(bx, by, 9) > TITLE_ERROR * stat(bx, by, 4) * 1023.f;
         drop_mc = drop_mc || copied;
         drop_nv = drop_nv || ((p.cands & 16) != 0 && nv_gap > apart && (copied || pairs[c + 8] > apart));
     }

@@ -178,7 +178,8 @@ private:
             if ((in[i].dims != 3 && !flat) || !fits(in[i].w, in[0].w) || !fits(in[i].h, in[0].h)
                 || (!flat && in[i].c * in[i].elempack != channels[i])) return false;
         }
-        return true;
+        // Le masque est lu avec les pas du flux.
+        return in.size() == 3 || (in[3].w == in[2].w && in[3].h == in[2].h);
     }
 
     int interpolation = -1;

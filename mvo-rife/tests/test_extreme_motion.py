@@ -42,6 +42,7 @@ def interpolate(data: bytes, folder: Path, *extra: str):
 @MODES
 def test_only_extreme_pairs_change(tmp_path, mode):
     bare = model(tmp_path / 'sans', without=EXTRA)
+    mode = [*mode, '--large-motion', '1']   # seuil compté en pixels : trop haut pour une mire de 320 px
     for step, same in ((0.005, True), (0.05, False)):
         data = moving(step)
         own, reference = interpolate(data, SHIPPED, *mode), interpolate(data, bare, *mode)
@@ -61,6 +62,37 @@ def test_damaged_file_never_stops_the_run(tmp_path, damaged):
     done, bare = interpolate(data, copy), interpolate(data, model(tmp_path / 'sans', without=EXTRA))
     assert done.returncode == 0 and 'réseau dédié indisponible (' in done.stderr.decode(), done.stderr.decode()
     assert done.stdout == bare.stdout
+
+
+@needs_extreme
+@MODES
+@pytest.mark.parametrize('name,old,new', [
+    ('zone.param', '1 1 e out0 0=1 1=3 3=1 4=1', '1 1 e out0 0=1 1=3 3=1 4=0'),
+    ('extreme.param', '1 1 545_splitncnn_0 557 -23309=1,4 -23310=1,5 -23311=1,0', '1 1 545_splitncnn_0 557 -23309=2,4,0 -23310=2,5,-32 -23311=2,0,1')], ids=['choix rogné', 'masque rogné'])
+def test_wrong_output_size_keeps_the_ordinary_pass(tmp_path, mode, name, old, new):
+    """Graphe lisible dont une sortie n'a pas la taille attendue : jamais lue hors limites, jamais d'arrêt."""
+    copy = model(tmp_path / 'abîmé')
+    text = (copy / name).read_text()
+    assert text.count(old) == 1
+    (copy / name).write_text(text.replace(old, new))
+    data = moving(0.05)
+    mode = [*mode, '--large-motion', '1']   # seuil compté en pixels : trop haut pour une mire de 320 px
+    done, bare = interpolate(data, copy, *mode), interpolate(data, model(tmp_path / 'sans', without=EXTRA), *mode)
+    assert done.returncode == 0, done.stderr.decode()
+    assert done.stderr.decode().count('réseau des mouvements extrêmes désactivé (') == 1
+    assert done.stdout == bare.stdout
+
+
+@needs_extreme
+@MODES
+@pytest.mark.parametrize('size', ['64x320', '64x64', '128x64'])
+def test_narrow_video(mode, size):
+    done = interpolate(make_y4m(f'testsrc2=size={size}:rate=25,loop=-1:1,gblur=2,scroll=vertical=0.05:horizontal=0.05', frames=4),
+                       SHIPPED, '--large-motion', '1', *mode)
+    assert done.returncode == 0, done.stderr.decode()
+    log = done.stderr.decode()
+    assert ('image trop étroite' in log) is size.startswith('64x')
+    assert 'grands mouvements : 3 paire(s) sur 3' in log, log
 
 
 @needs_extreme
@@ -89,7 +121,7 @@ def test_any_size(mode, size):
 
 
 @needs_extreme
-@pytest.mark.parametrize('extra', [['--selector', 'off'], ['--tta', '2'], ['--engine', 'rife']])
+@pytest.mark.parametrize('extra', [['--selector', 'off'], ['--tta', '2'], ['--engine', 'rife'], ['--selector-weights', 'absent.txt']])
 def test_not_loaded_without_the_selector(extra):
     done = interpolate(moving(0.05), SHIPPED, *extra)
     assert done.returncode == 0 and 'mouvements extrêmes : réseau dédié' not in done.stderr.decode()
