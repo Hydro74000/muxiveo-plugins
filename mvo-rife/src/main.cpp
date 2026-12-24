@@ -1763,7 +1763,7 @@ static int run(const Options& o, const fs::path& exe_dir)
                 {
                     FrameBuffer buf = pool.acquire();
                     memcpy(buf->data(), restored.data(), fmt.padded_frame_bytes());
-                    closed = !restored_queue.push(Restored{buf, restore_stage.shot_starts_at(restored_index++) || marks.front(), marks.front()});
+                    closed = !restored_queue.push(Restored{buf, restore_stage.shot_starts_at(restored_index++), marks.front()});
                     marks.pop_front();
                 }
                 if (r == 0 || closed)
@@ -1805,7 +1805,7 @@ static int run(const Options& o, const fs::path& exe_dir)
             // débuts de plan d'un moteur amont (--scene-marks) : jamais d'interpolation à travers, statistiques groupées
             // par plan comme en un seul moteur
             const bool marked = reader.last_frame_cut();
-            if (!deliver(buf, slot, marked, marked))
+            if (!deliver(buf, slot, marked && o.scene_threshold > 0.0, marked))
                 break;
         }
         deliver_last();
@@ -2011,7 +2011,7 @@ static int run(const Options& o, const fs::path& exe_dir)
     int64_t emitted_source = -1;  // trame source de la dernière trame produite
     auto emit = [&](const FrameBuffer& buf, int slot = -1, const FrameBuffer& source = FrameBuffer()) -> bool {
         const ShotStart scene = cur.index == emitted_source ? ShotStart::None
-                                : cur.cut ? ShotStart::Known : cur.after_cut ? ShotStart::Seen : ShotStart::None;
+                                : cur.cut ? ShotStart::Known : cur.after_cut || cur.marked ? ShotStart::Seen : ShotStart::None;
         emitted_source = cur.index;
         if (write_failed || !(async_out ? copy_queue.push(OutTask{buf, slot, scene, source}) : out_queue.push(OutFrame{buf, scene})))
             return false;

@@ -457,11 +457,6 @@ bool RifeEngine::load_model(const std::filesystem::path& dir, int _padding, bool
     if (!load_flownet(flownet, opt, vkdev, dir, uhd, feature_cache_on, shared, &halved_input,
                        fingerprints_on ? &fingerprints[0] : nullptr, error))
         return false;
-    if (halved_input && padding % 2 != 0)
-    {
-        error = "marge de " + std::to_string(padding) + " incompatible avec les images réduites du mode rapide : valeur paire requise";
-        return false;
-    }
     fine_warp = find_warp_blend(flownet) != nullptr;
     separable_ending = final_blend(flownet) != nullptr;
     identify_head_blobs(flownet, 0);

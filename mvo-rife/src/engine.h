@@ -173,7 +173,7 @@ public:
     // images réduites de moitié, son flux et son masque sont appliqués aux images entières.
     bool halved() const { return halved_input; }
     // Passe réduite disponible (RifePass::Reduced) : modèle à fin séparée, réseau principal sur images entières.
-    bool has_reduced() const { return separable_ending && !halved_input && padding % 2 == 0; }
+    bool has_reduced() const { return separable_ending && !halved_input && w_padded % 2 == 0 && h_padded % 2 == 0; }
     InterpEngine engine() const { return engine_mode; }
 
     // Candidats de flux matériel (NVOF) pour la paire courante : flux aller et retour sur une

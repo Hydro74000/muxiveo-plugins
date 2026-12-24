@@ -277,7 +277,7 @@ def test_restore_never_goes_beyond_the_source():
         assert np.all(np.abs(a - r) <= np.abs(b - r) + 1)  # arrondis
 
 
-def test_upstream_cut_is_obeyed_by_restoration_and_interpolation():
+def test_upstream_cut_is_obeyed_by_restoration_and_interpolation(tmp_path):
     """Début de plan annoncé au milieu d'un défilement continu : aucune voisine prise de l'autre côté, aucune image mêlée."""
     head, *frames = _source().split(b"FRAME\n")
     data = lambda marked: head + b"".join((b"FRAME XMVOCUT\n" if marked and i == 15 else b"FRAME\n") + f for i, f in enumerate(frames))  # noqa: E731
@@ -285,8 +285,19 @@ def test_upstream_cut_is_obeyed_by_restoration_and_interpolation():
     plain, marked = _run(data(False), *args)[0], _run(data(True), *args)[0]
     assert len(plain) == len(marked) == 2 * N
     assert np.array_equal(marked[29], marked[28]) and not np.array_equal(plain[29], plain[28])
-    ignored = _run(data(True), *args, "--scene-threshold", "0")[0]   # seuil nul : marque transmise, jamais obéie
-    assert all(np.array_equal(a, b) for a, b in zip(ignored, _run(data(False), *args, "--scene-threshold", "0")[0]))
+    # seuil nul : marque transmise à sa place, jamais obéie, ni par les images ni par les statistiques
+    scenes, outputs = [], []
+    for name, source in (("sans", data(False)), ("avec", data(True))):
+        stats = tmp_path / f"{name}.jsonl"
+        out = subprocess.run([RIFE_BIN, "--matrix", "bt2020nc", "--chroma-loc", "left", "--restore-model", MODELS, *args, "--scene-threshold", "0",
+                              "--transfer", "pq", "--frame-statistics", str(stats)], input=source, capture_output=True, timeout=600)
+        assert out.returncode == 0, out.stderr.decode()[-500:]
+        outputs.append(out.stdout.replace(b"FRAME XMVOCUT\n", b"FRAME\n"))
+        scenes.append(stats.read_text())
+    size = (W * H * 3 // 2) * 2
+    header = out.stdout.index(b"\n") + 1
+    assert out.stdout.index(b"FRAME XMVOCUT\n", header + 100) == header + 14 + size + 29 * (6 + size)
+    assert outputs[0] == outputs[1] and scenes[0] == scenes[1]
     # plan coupé en deux : la première moitié ne dépend plus de la seconde
     alone = _run(head + b"".join(b"FRAME\n" + f for f in frames[:15]), *args)[0]
     assert np.array_equal(marked[28], alone[28]) and not np.array_equal(plain[28], alone[28])
