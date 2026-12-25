@@ -1,0 +1,33 @@
+// Restauration (R2) : luma moyenne des voisines recalées par le réseau (codes de la source), zone utile seulement ;
+// extrêmes écartés à partir de trois voisines (mauvais recalage), doublons de l'image exclus (même grain). Sert à retrouver la trame fine retirée (restore_texture.comp).
+#version 450
+#if NCNN_fp16_storage
+#extension GL_EXT_shader_16bit_storage: require
+#endif
+layout (binding = 0) readonly buffer w0_blob { sfp w0_data[]; };
+layout (binding = 1) readonly buffer w1_blob { sfp w1_data[]; };
+layout (binding = 2) readonly buffer w2_blob { sfp w2_data[]; };
+layout (binding = 3) readonly buffer w3_blob { sfp w3_data[]; };
+layout (binding = 4) writeonly buffer dst_blob { float dst_data[]; };
+layout (push_constant) uniform parameter { int W; int cstep; int w; int h; int edge; float kr; float kb; float y_off; float y_rng; int skip; } p;
+
+void main()
+{
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    if (x >= p.w || y >= p.h || int(gl_GlobalInvocationID.z) >= 1)
+        return;
+    int i = (y + p.edge) * p.W + x + p.edge, g = p.cstep, b = 2 * p.cstep;
+    float kg = 1.0 - p.kr - p.kb;
+    vec4 v = p.kr * vec4(float(w0_data[i]), float(w1_data[i]), float(w2_data[i]), float(w3_data[i]))
+           + kg * vec4(float(w0_data[g + i]), float(w1_data[g + i]), float(w2_data[g + i]), float(w3_data[g + i]))
+           + p.kb * vec4(float(w0_data[b + i]), float(w1_data[b + i]), float(w2_data[b + i]), float(w3_data[b + i]));
+    bvec4 kept = bvec4((p.skip & 1) == 0, (p.skip & 2) == 0, (p.skip & 4) == 0, (p.skip & 8) == 0);
+    vec4 low = mix(vec4(1e9), v, kept), high = mix(vec4(-1e9), v, kept);   // sélection, sans arithmétique
+    float n = dot(vec4(kept), vec4(1.0)), sum = dot(v, vec4(kept));
+    if (n > 2.5)
+    {
+        sum -= min(min(low.x, low.y), min(low.z, low.w)) + max(max(high.x, high.y), max(high.z, high.w));
+        n -= 2.0;
+    }
+    dst_data[y * p.w + x] = p.y_off + p.y_rng * sum / n;
+}

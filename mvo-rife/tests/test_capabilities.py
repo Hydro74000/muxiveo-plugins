@@ -98,7 +98,7 @@ def test_capabilities_describe_restore():
     assert {"restore", "restore-animation", "restore-fast", "restore-model", "restore-dither", "transfer",
             "restore-tile", "frame-statistics", "source-statistics"} <= set(caps["options"])
     restore = caps["restore"]
-    assert restore["levels"] == ["auto", "leger", "moyen", "fort"] and restore["dither"] == ["auto", "off", "8"]
+    assert restore["levels"] == ["auto", "leger", "moyen", "fort", "total"] and restore["dither"] == ["auto", "off", "8"]
     models_dir = Path(RIFE_BIN).resolve().parent / "restore-models"
     files = ("r2_flow.ncnn.param", "r2_flow.ncnn.bin", "r2_body.ncnn.param", "r2_body.ncnn.bin")
     expected = sorted(p.name for p in models_dir.glob("*") if all((p / f).is_file() for f in files))
@@ -107,8 +107,10 @@ def test_capabilities_describe_restore():
 
 @pytest.mark.skipif(not RIFE_BIN or not Path(RIFE_BIN).is_file() or not _has_restore(), reason="Restauration absente du binaire")
 @pytest.mark.parametrize("args,message", [
-    (["--restore", "maximal"], "--restore : auto, leger, moyen ou fort"),
+    (["--restore", "maximal"], "--restore : auto, leger, moyen, fort ou total"),
     (["--restore", "auto", "--restore-dither", "4"], "--restore-dither : auto, off ou 8"),
+    (["--restore", "auto", "--restore-check", "oui"], "--restore-check : on ou off"),
+    (["--relief", "0.6"], "--relief exige --sharpen"),
     (["--restore", "auto", "--transfer", "linear"], "--transfer : sdr, pq ou hlg"),
     (["--restore", "auto", "--restore-tile", "16"], "--restore-tile"),
 ])

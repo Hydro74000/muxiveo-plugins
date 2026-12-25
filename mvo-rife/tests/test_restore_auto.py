@@ -294,6 +294,7 @@ def test_niveaux(lib):
         return lib.ra_level_part(level.encode(), int(animation), ratio)
     assert [part(n, 2.0) for n in ('leger', 'moyen', 'auto', 'fort')] == pytest.approx([0.75, 0.4, 0.4, 0.25])
     assert [part(n, -1) for n in ('leger', 'moyen', 'auto', 'fort')] == [0.375, 0.25, 0.25, 0.125]
+    assert (part('total', 2.0), part('total', -1), part('total', 2.0, True)) == pytest.approx((0.05, 0.025, 0.05))
     assert part('auto', 0.5) == 1.0  # plafond : jamais plus que la source
     assert (part('auto', 2.0, True), part('auto', -1, True)) == (0.25, 0.125)
     assert (part('moyen', 2.0, True), part('leger', 2.0, True)) == pytest.approx((0.4, 0.75))  # animation : Auto seul

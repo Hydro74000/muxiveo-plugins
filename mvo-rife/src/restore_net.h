@@ -73,7 +73,16 @@ public:
     // Mémoire GPU épuisée lors du dernier appel (repli possible sur des tuiles plus petites).
     bool out_of_memory() const { return oom; }
     int tile_size() const { return tile; }
-    void set_tile(int size) { tile = std::max(64, size / 4 * 4); }
+    // relance après un échec d'allocation : flux enregistrés dans la soumission abandonnée oubliés (jamais calculés)
+    void set_tile(int size)
+    {
+        tile = std::max(64, size / 4 * 4);
+        flow_cache.clear();
+    }
+
+    // Contrôle de la luma débruitée face à la source (détail inventé retiré, trait et trame effacés rendus) ; actif par
+    // défaut, à régler avant la première image.
+    void set_check(bool on) { check = on; }
 
     float fixed_scale() const { return fx_scale; }  // pas de la virgule fixe par code : 2^(16 − profondeur)
     int padded_width() const { return W; }
@@ -89,6 +98,7 @@ private:
     {
         ncnn::VkMat rgb;     // W × H × 3
         ncnn::VkMat flowin;  // wu × hu × 3 (luma du flux répliquée)
+        std::vector<uint8_t> lines;  // une ligne de luma sur 16, telle que lue (images doublées)
     };
     ncnn::Pipeline* make_pipeline(const char* data, int size, int lx, int ly, int lz);
     bool resize(ncnn::VkCompute& cmd, const ncnn::VkMat& src, int inc, int outw, int outh, int outc, float mul0, float mul1,
@@ -101,6 +111,15 @@ private:
     // direct : sortie du corps lue telle quelle (image entière TensorRT : tampon dense, largeur direct->w), sans acc / wsum
     bool to_yuv(ncnn::VkCompute& cmd, const ncnn::VkMat& acc, const ncnn::VkMat& wsum, ncnn::VkMat& out,
                 const ncnn::VkMat* direct = nullptr);
+    // luma débruitée face à la source, sur place : trame fine rendue (restore_texture.comp), puis contrôle
+    // (restore_verify.comp)
+    bool verify(ncnn::VkCompute& cmd, const ncnn::VkMat& rgb, const ncnn::VkMat& around, ncnn::VkMat& yuv);
+    void texture(ncnn::VkCompute& cmd, const ncnn::VkMat& rgb, const ncnn::VkMat& around, ncnn::VkMat& yuv);
+    // luma moyenne des voisines recalées (restore_near.comp), lue par texture ; vide : trame laissée telle quelle (sans
+    // contrôle, image de moins de 32 px, groupes de calcul autres que 64 = quatre blocs, mémoire insuffisante)
+    void record_near(ncnn::VkCompute& cmd, const ncnn::VkMat warped[4], unsigned skip, ncnn::VkMat& around);
+    // voisines (bits) presque identiques à l'image t alors que d'autres en diffèrent : doublons
+    unsigned duplicates(int64_t t, const int64_t nb[4]) const;
     bool to_fixed16(ncnn::VkCompute& cmd, const ncnn::VkMat& yuv, ncnn::VkMat& packed);
     std::vector<ncnn::vk_constant_type> tile_constants(int mode, const ncnn::VkMat& x, const ncnn::VkMat& acc, int c, int x0, int y0, int tw,
                                                        int th, int tcstep, int wx0, int wy0, int tpw, int tph) const;
@@ -130,6 +149,10 @@ private:
     ncnn::Pipeline* p_fixed16 = nullptr;
     ncnn::Pipeline* p_median_luma = nullptr;
     ncnn::Pipeline* p_flow_compose = nullptr;
+    ncnn::Pipeline* p_verify = nullptr;
+    ncnn::Pipeline* p_near = nullptr;
+    ncnn::Pipeline* p_texture = nullptr;
+    bool check = true;
     // flux à ± 2 composés de deux flux à ± 1 (2 inférences du graphe de flux par image en régime établi au lieu de 4) ;
     // flux (a → b) de la grille du graphe gardés d'une image à l'autre, retirés avec leurs images (drop_frame)
     std::map<std::pair<int64_t, int64_t>, ncnn::VkMat> flow_cache;

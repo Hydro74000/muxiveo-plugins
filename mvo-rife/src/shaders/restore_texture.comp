@@ -1,0 +1,200 @@
+// Restauration (R2) : trame fine effacée par le réseau (tissu, maille), rendue sans le grain. Le détail retiré de l'image
+// (d0) et celui de la moyenne des voisines recalées (d1) sont comparés par fréquence : la texture leur est commune, le
+// grain est propre à chaque image. Blocs de 16 × 16 px au pas de 8, spectres croisés par cellule de 3 × 3 blocs.
+#version 450
+#if NCNN_fp16_storage
+#extension GL_EXT_shader_16bit_storage: require
+#endif
+layout (binding = 0) readonly buffer rgb_blob { sfp rgb_data[]; };
+layout (binding = 1) readonly buffer around_blob { float around_data[]; };  // luma moyenne des voisines recalées
+layout (binding = 2) buffer out_blob { float out_data[]; };                 // luma débruitée, complétée sur place
+layout (binding = 3) buffer diff_blob { uint diff_data[]; };                // d0 et d1 (codes 10 bits, demi-précision)
+layout (binding = 4) buffer stat_blob { float stat_data[]; };               // cellule × 144 fréquences × (c, v0, v1)
+layout (binding = 5) buffer gain_blob { uint gain_data[]; };                // cellule × 144 fréquences : gains de d0 et d1 (case 0 : cellule active)
+layout (push_constant) uniform parameter { int pass; int W; int cstep; int w; int h; int edge; float kr; float kb; float y_off; float y_rng; float code; int px; int py; } p;
+
+const float PI = 3.14159265;
+shared vec2 buf[4][256];   // quatre blocs à la fois, 16 invocations par bloc (une ligne puis une colonne chacune)
+
+vec2 mul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+// Transformée de Fourier sur 16 points (sens −1 : directe, +1 : inverse, sans division).
+void fft16(inout vec2 v[16], float dir)
+{
+    vec2 t[16];
+    for (int i = 0; i < 4; i++)
+    {
+        vec2 a = v[i] + v[i + 8], b = v[i] - v[i + 8], c = v[i + 4] + v[i + 12], d = v[i + 4] - v[i + 12];
+        d = dir * vec2(-d.y, d.x);
+        vec2 r[4] = vec2[4](a + c, b + d, a - c, b - d);
+        for (int k = 0; k < 4; k++)
+        {
+            float g = dir * PI * float(i * k) / 8.0;
+            t[4 * k + i] = mul(r[k], vec2(cos(g), sin(g)));
+        }
+    }
+    for (int k = 0; k < 4; k++)
+    {
+        vec2 a = t[4 * k] + t[4 * k + 2], b = t[4 * k] - t[4 * k + 2], c = t[4 * k + 1] + t[4 * k + 3], d = t[4 * k + 1] - t[4 * k + 3];
+        d = dir * vec2(-d.y, d.x);
+        v[k] = a + c;
+        v[k + 4] = b + d;
+        v[k + 8] = a - c;
+        v[k + 12] = b - d;
+    }
+}
+int mirror(int x, int n) { return x < 0 ? -x : (x >= n ? 2 * n - 2 - x : x); }
+float window(int i) { return sin(PI * float(i) / 16.0); }   // racine de Hann
+// Bloc (bx, by) transformé dans buf[slot] : d0 en partie réelle, d1 en partie imaginaire.
+void forward(int slot, int me, ivec2 block)
+{
+    vec2 v[16];
+    int y = mirror(8 * block.y - 8 + me, p.h);
+    for (int i = 0; i < 16; i++)
+        v[i] = unpackHalf2x16(diff_data[y * p.w + mirror(8 * block.x - 8 + i, p.w)]) * (window(i) * window(me));
+    fft16(v, -1.0);
+    for (int i = 0; i < 16; i++) buf[slot][16 * me + i] = v[i];
+    barrier();
+    for (int i = 0; i < 16; i++) v[i] = buf[slot][16 * i + me];
+    fft16(v, -1.0);
+    barrier();
+    for (int i = 0; i < 16; i++) buf[slot][16 * i + me] = v[i];
+    barrier();
+}
+// Coefficients des deux signaux à la fréquence (kx, ky), au facteur 2 près (d1 multiplié par i).
+void split(int slot, int kx, int ky, out vec2 s0, out vec2 s1)
+{
+    vec2 a = buf[slot][16 * ky + kx], b = buf[slot][16 * ((16 - ky) & 15) + ((16 - kx) & 15)];
+    b.y = -b.y;
+    s0 = a + b;
+    s1 = a - b;
+}
+float radius(int bin) { int ky = bin / 9; return length(vec2(bin % 9, ky > 8 ? ky - 16 : ky)); }
+
+void main()
+{
+    int cw = ((p.w + 7) / 8 + 3) / 3, ch = ((p.h + 7) / 8 + 3) / 3;   // cellules
+    ivec2 blocks = ivec2((p.w + 7) / 8 + 1, (p.h + 7) / 8 + 1);
+    ivec2 group = ivec2(gl_WorkGroupID.xy);
+    int id = int(gl_LocalInvocationID.x), slot = id >> 4, me = id & 15;
+    if (p.pass == 0)  // détail retiré
+    {
+        int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+        if (x >= p.w || y >= p.h) return;
+        int i = (y + p.edge) * p.W + x + p.edge, o = y * p.w + x;
+        vec3 c = vec3(float(rgb_data[i]), float(rgb_data[p.cstep + i]), float(rgb_data[2 * p.cstep + i]));
+        float s = p.y_off + p.y_rng * (p.kr * c.r + (1.0 - p.kr - p.kb) * c.g + p.kb * c.b);
+        diff_data[o] = packHalf2x16(clamp((vec2(s, around_data[o]) - out_data[o]) / p.code, -2000.0, 2000.0));
+    }
+    else if (p.pass == 1)  // spectre croisé et puissances, moyenne des 9 blocs de la cellule
+    {
+        vec3 acc[9];
+        for (int k = 0; k < 9; k++) acc[k] = vec3(0.0);
+        for (int n = 0; n < 3; n++)
+        {
+            int b = 4 * n + slot;
+            ivec2 block = 3 * group + ivec2(b % 3, min(b / 3, 2));
+            bool inside = b < 9 && block.x < blocks.x && block.y < blocks.y;
+            forward(slot, me, min(block, blocks - 1));
+            for (int k = 0; k < 9; k++)
+            {
+                vec2 s0, s1;
+                split(slot, k, me, s0, s1);
+                if (inside) acc[k] += vec3(s0.x * s1.y - s0.y * s1.x, dot(s0, s0), dot(s1, s1)) / 36.0;
+            }
+            barrier();
+        }
+        for (int k = 0; k < 9; k++)
+        {
+            buf[slot][16 * me + k] = acc[k].xy;
+            buf[slot][16 * me + 9 + k / 2][k & 1] = acc[k].z;
+        }
+        barrier();
+        if (slot > 0) return;
+        for (int k = 0; k < 9; k++)
+        {
+            vec3 s = vec3(0.0);
+            for (int j = 0; j < 4; j++) s += vec3(buf[j][16 * me + k], buf[j][16 * me + 9 + k / 2][k & 1]);
+            int o = 3 * ((group.y * cw + group.x) * 144 + 9 * me + k);
+            stat_data[o] = s.x;
+            stat_data[o + 1] = s.y;
+            stat_data[o + 2] = s.z;
+        }
+    }
+    else if (p.pass == 2)  // gains : part commune aux deux signaux, pondérée par leur bruit
+    {
+        int cell = int(gl_GlobalInvocationID.x);
+        if (cell >= cw * ch) return;
+        int cx = cell % cw, cy = cell / cw;
+        int near[9];
+        for (int j = 0; j < 9; j++) near[j] = clamp(cy + j / 3 - 1, 0, ch - 1) * cw + clamp(cx + j % 3 - 1, 0, cw - 1);
+        // Corrélation des plus hautes fréquences : un grain figé (image doublée, compression) se retrouve d'une image à
+        // l'autre et passerait pour de la texture.
+        float frozen = 0.0, count = 0.0;
+        for (int bin = 0; bin < 144; bin++)
+        {
+            float r = radius(bin);
+            if (r < 6.0 || r > 8.5) continue;
+            vec3 s = vec3(0.0);
+            for (int j = 0; j < 9; j++)
+            {
+                int o = 3 * (near[j] * 144 + bin);
+                s += vec3(stat_data[o], stat_data[o + 1], stat_data[o + 2]) / 9.0;
+            }
+            frozen += s.x / max(sqrt(s.y * s.z), 1e-3);
+            count += 1.0;
+        }
+        frozen = 2.0 * max(frozen / count - 0.15, 0.0);
+        uint any = 0u;
+        for (int bin = 1; bin < 144; bin++)
+        {
+            vec3 s = vec3(0.0);
+            for (int j = 0; j < 9; j++)
+            {
+                int o = 3 * (near[j] * 144 + bin);
+                s += vec3(stat_data[o], stat_data[o + 1], stat_data[o + 2]) / 9.0;
+            }
+            float z = smoothstep(0.28, 0.5, s.x / max(sqrt(s.y * s.z), 1e-3) - frozen), c = max(s.x, 0.0);
+            vec2 a = c / max(s.yz - c, vec2(0.01));
+            uint packed = packUnorm2x16(z * a / (1.0 + a.x + a.y));
+            any |= packed;
+            gain_data[cell * 144 + bin] = packed;
+        }
+        gain_data[cell * 144] = any;   // fréquence nulle jamais rendue : sa case dit si la cellule rend quelque chose
+    }
+    else  // texture rendue : blocs de même parité (disjoints), quatre passes
+    {
+        ivec2 block = 2 * ivec2(4 * group.x + slot, group.y) + ivec2(p.px, p.py);
+        bool inside = block.x < blocks.x && block.y < blocks.y;
+        uint any = 0u;
+        for (int j = 0; j < 4; j++)
+        {
+            ivec2 b = min(2 * ivec2(4 * group.x + j, group.y) + ivec2(p.px, p.py), blocks - 1) / 3;
+            any |= gain_data[(b.y * cw + b.x) * 144];
+        }
+        if (any == 0u) return;   // même résultat pour tout le groupe
+        forward(slot, me, min(block, blocks - 1));
+        ivec2 c = min(block, blocks - 1) / 3;
+        vec2 v[16];
+        for (int k = 0; k < 16; k++)
+        {
+            vec2 s0, s1;
+            split(slot, k, me, s0, s1);
+            vec2 g = unpackUnorm2x16(gain_data[(c.y * cw + c.x) * 144 + (k > 8 ? 9 * ((16 - me) & 15) + 16 - k : 9 * me + k)]);
+            if (k == 0 && me == 0) g = vec2(0.0);
+            v[k] = 0.5 * (g.x * s0 + g.y * vec2(s1.y, -s1.x));
+        }
+        barrier();
+        fft16(v, 1.0);
+        for (int i = 0; i < 16; i++) buf[slot][16 * me + i] = v[i];
+        barrier();
+        for (int i = 0; i < 16; i++) v[i] = buf[slot][16 * i + me];
+        fft16(v, 1.0);
+        int x = 8 * block.x - 8 + me;
+        if (!inside || x < 0 || x >= p.w) return;
+        for (int i = 0; i < 16; i++)
+        {
+            int y = 8 * block.y - 8 + i;
+            if (y >= 0 && y < p.h) out_data[y * p.w + x] += v[i].x * window(i) * window(me) * p.code / 256.0;
+        }
+    }
+}

@@ -19,6 +19,14 @@ Muxiveo : l'application retient la version la plus récente dont le contrat (`--
 - **Netteté adaptative** (`--sharpen-max <k>`, avec `--sharpen`) : une image interpolée est plus molle que le film, plus ou
   moins selon le mouvement. La force y monte par zone de 16 px, de `--sharpen` jusqu'à `k`, pour rendre le détail moyen de
   ses deux images d'origine accentuées ; un fond fixe et les images d'origine restent à la force de base.
+- **Relief** (`--relief <r>`, r ∈ ]0 ; 2], avec `--sharpen`) : contraste local de la luma et creux des textures plus profonds, sans
+  halo (base guidée, rayon ≈ 24 px). Presque nul sur la peau et le ciel, éteint dans les hautes lumières et près du noir.
+- **Débruitage « total »** (`--restore total`) : une part infime du grain est remise (contre 60 % à tout au niveau moyen sur
+  un film courant), pour un traitement en aval qui accentue l'image.
+- **Débruitage contrôlé face à la source** (`--restore-check on|off`, actif par défaut, tous niveaux) : le détail fin que la
+  source n'a pas est retiré (stries d'une voisine mal recalée), les traits effacés (flocons, gouttes) et la trame fine des
+  tissus sont rendus d'après les images voisines, la sortie reste dans les valeurs de la source alentour ; bandes noires
+  recopiées, lignes voisines au niveau du film.
 - **Sortie 8 bits unique** (`--output-depth 8`, entrée 10 bits 4:2:0) : tous les traitements restent en 10 bits, la
   réduction tramée est faite une seule fois, à l'écriture. Les codes venant d'une source 8 bits montée en 10 bits sont
   rendus exactement. Les statistiques de lumière portent sur les trames écrites.
@@ -355,7 +363,7 @@ muxiveo-rife --factor 2 --restore moyen ...          # débruitage puis interpol
   fenêtre glissante sans état (aucune image future au-delà de t + 2). Coupes de scène respectées.
 - **Dosage par plan** : le réseau rend l'estimation propre ; une part du résidu réel (source − sortie) est
   réinjectée, égalisée par image sur le niveau du plan. `auto` dose d'après le grain mesuré du plan
-  (`--restore-animation` : un cran vers `fort`), `leger` / `moyen` / `fort` du plus au moins de texture gardée.
+  (`--restore-animation` : un cran vers `fort`), `leger` / `moyen` / `fort` / `total` du plus au moins de texture gardée.
   Une ligne `info` par plan donne le grain mesuré et la part réinjectée.
 - `--restore-fast` : graphes `r2q`, flux optique au quart de la définition au lieu de la moitié (plus rapide,
   perte de qualité très faible).

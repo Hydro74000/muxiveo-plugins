@@ -315,3 +315,34 @@ def test_refused_combinations():
     ten = _pattern(64, 64, 10, False)
     assert b"--output-depth 8" in _run([ten], 10, "--factor", "1", "--restore", "moyen", "--restore-dither", "8",
                                        "--work-depth", "16", code=1).stderr
+
+
+def _relief_scene(w: int = 640, h: int = 368, depth: int = 10) -> Planes:
+    """Gauche : ondulation large (24 px) sur texture fine ; droite : dégradé lisse ; bande noire en haut."""
+    y, x = np.mgrid[0:h, 0:w].astype(np.float64)
+    textured = 380 + 25 * np.sin(x / 4) * np.sin(y / 4) + 14 * np.sin(x / 1.6 + y / 2)
+    luma = np.where(x < w // 2, textured, 300 + 150 * y / h)
+    luma[:32] = 64
+    c = np.full(((h + 1) // 2, (w + 1) // 2), 512 << (depth - 10))
+    return np.rint(luma).astype(np.int64) << (depth - 10), c, c
+
+
+def test_relief_deepens_textures_and_spares_smooth_areas():
+    w, h = 640, 368
+    y, u, v = _relief_scene()
+    args = ("--factor", "1", "--transfer", "pq", "--sharpen", "1")
+    _, [(plain, _, _)] = _frames(_run([(y, u, v)], 10, *args).stdout, w, h, 10)
+    first = _run([(y, u, v)], 10, *args, "--relief", "0.6").stdout
+    _, [(relief, ru, rv)] = _frames(first, w, h, 10)
+    assert (ru == u).all() and (rv == v).all() and _run([(y, u, v)], 10, *args, "--relief", "0.6").stdout == first
+    left, right = (slice(64, h - 32), slice(32, w // 2 - 32)), (slice(64, h - 32), slice(w // 2 + 48, w - 32))
+    assert relief[left].std() > 1.02 * plain[left].std()
+    assert np.abs(relief[right].astype(int) - y[right]).max() <= 1
+    assert (relief[:28] == 64).all() and relief.min() >= 64 and relief.max() <= 940
+
+
+@pytest.mark.parametrize("w,h", [(2, 2), (16, 2), (64, 1), (1, 64), (33, 17), (322, 1102)])
+def test_relief_accepts_every_size(w, h):
+    y, u, v = _pattern(w, h, 10, False)
+    _, [(q, qu, qv)] = _frames(_run([(y, u, v)], 10, "--factor", "1", "--sharpen", "1", "--relief", "2").stdout, w, h, 10)
+    assert (qu == u).all() and (qv == v).all() and q.min() >= 64 and q.max() <= 940

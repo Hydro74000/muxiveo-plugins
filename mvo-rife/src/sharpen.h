@@ -23,7 +23,7 @@ public:
     SharpenStage& operator=(const SharpenStage&) = delete;
 
     bool init(ncnn::VulkanDevice* device, const FrameFormat& fmt, const ColorParams& color, double strength, double top,
-              std::string& error);
+              double relief, bool pq, std::string& error);
     // src et dst : trames complètes (padded_frame_bytes), distinctes ; src n'est jamais modifiée.
     bool process(const uint8_t* src, uint8_t* dst, std::string& error);
 
@@ -50,12 +50,12 @@ private:
     ncnn::Option opt;
     FrameFormat fmt;
     ColorParams color;
-    float strength = 0.f, top = 0.f;
+    float strength = 0.f, top = 0.f, relief = 0.f, light0 = 0.f, light1 = 0.f;
     int band = 0;
     ncnn::Pipeline *p_blur = nullptr, *p_tensor = nullptr, *p_weight = nullptr, *p_force = nullptr, *p_hist = nullptr,
-                   *p_sigma = nullptr, *p_maxrgb = nullptr, *p_apply = nullptr;
+                   *p_sigma = nullptr, *p_maxrgb = nullptr, *p_apply = nullptr, *p_relief = nullptr;
     ncnn::VkMat out_host;                        // tampon visible du CPU
-    ncnn::VkMat g1, tensor, weights, maxrgb, hist, sigma, force_tmp, force, own;
+    ncnn::VkMat g1, tensor, weights, maxrgb, hist, sigma, force_tmp, force, own, relief_a, relief_b;
 };
 
 // Profondeur de travail (--work-depth 16) : trame 10 bits 4:2:0 montée en 16 bits sur place, avant tous les traitements.

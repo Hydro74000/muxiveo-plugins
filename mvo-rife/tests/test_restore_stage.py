@@ -239,7 +239,10 @@ def test_restore_sharpen_needs_removed_detail():
         i = j + size
     untouched = [t for t in range(N) if np.array_equal(plain[t], raw[t])]
     assert untouched  # images rendues telles quelles
-    assert all(np.array_equal(sharp[t], plain[t]) for t in untouched)
+    # part réinjectée un peu inférieure à 1 : image égale à la source à l'arrondi près, un code d'écart sur quelques pixels
+    change = [np.abs(sharp[t] - plain[t]) for t in untouched]
+    assert all(d.max() <= 1 and np.mean(d > 0) < 0.005 for d in change)
+    assert any(d.max() == 0 for d in change)
 
 def _grain_then_clean(grain: float, clean: int) -> bytes:
     """Un seul plan : dégradé et damier qui défilent, grain gaussien puis `clean` dernières images sans grain (fin de plan
@@ -301,3 +304,49 @@ def test_upstream_cut_is_obeyed_by_restoration_and_interpolation(tmp_path):
     # plan coupé en deux : la première moitié ne dépend plus de la seconde
     alone = _run(head + b"".join(b"FRAME\n" + f for f in frames[:15]), *args)[0]
     assert np.array_equal(marked[28], alone[28]) and not np.array_equal(plain[28], alone[28])
+
+
+def _woven(order: list[int], grain: float) -> tuple[bytes, list[np.ndarray], list[np.ndarray]]:
+    """Tissu fin (période 5 px, ± 3 codes, moitié gauche) qui défile de 1 px par image, sous un grain indépendant."""
+    rng = np.random.default_rng(11)
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float64)
+    weave = [3 * np.sin(2 * np.pi * (xx + t) / 5) * np.sin(2 * np.pi * yy / 5) * ((xx + t) < W // 2) for t in range(N)]
+    clean = [400 + 80 * np.sin((xx + t) / 60.0) + weave[t] for t in range(N)]
+    noisy = [np.clip(np.rint(c + rng.normal(0, grain, c.shape)), 64, 940).astype("<u2") for c in clean]
+    c = np.full((H // 2, W // 2), 512, "<u2").tobytes()
+    head = b"YUV4MPEG2 W%d H%d F24:1 Ip A1:1 C420p10 XYSCSS=420P10\n" % (W, H)
+    return head + b"".join(b"FRAME\n" + noisy[t].tobytes() + c + c for t in order), [clean[t] for t in order], [weave[t] for t in order]
+
+
+@pytest.mark.parametrize("order", [list(range(N)), [t - (t % 5 == 4) for t in range(N)]], ids=["normales", "doublees"])
+def test_fine_weave_comes_back_without_grain(order):
+    """Trame fine effacée par le réseau rendue d'après les voisines, sans retour du grain, même si une image est doublée."""
+    src, clean, weave = _woven(order, 5.0)
+    fabric, plain = (slice(24, -24), slice(16, W // 2 - 48)), (slice(24, -24), slice(W // 2 + 16, W - 16))
+    kept, left = {}, {}
+    for check in ("off", "on"):
+        out, _ = _run(src, "--factor", "1", "--restore", "total", "--restore-check", check)
+        y = [out[t][: W * H].reshape(H, W) for t in range(N)]
+        middle = range(8, N - 8)
+        kept[check] = np.mean([(y[t][fabric] * weave[t][fabric]).sum() / (weave[t][fabric] ** 2).sum() for t in middle])
+        left[check] = np.mean([np.std((y[t] - clean[t])[plain]) for t in middle])
+    assert kept["on"] > kept["off"] + 0.1
+    assert left["on"] < left["off"] + 0.1
+
+
+def test_letterbox_bars_and_bounds_follow_the_source():
+    """Bandes noires recopiées, luma jamais hors des valeurs de la source alentour (12 px)."""
+    rng = np.random.default_rng(4)
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float64)
+    frames, src = [], [b"YUV4MPEG2 W%d H%d F24:1 Ip A1:1 C420p10 XYSCSS=420P10\n" % (W, H)]
+    for t in range(N):
+        y = 700 + 60 * np.sin((xx + 2 * t) / 40) + rng.normal(0, 6, xx.shape)
+        y[:32] = y[-32:] = 64
+        frames.append(np.rint(y).astype("<u2"))
+        src.append(b"FRAME\n" + frames[-1].tobytes() + np.full(2 * (H // 2) * (W // 2), 512, "<u2").tobytes())
+    out, _ = _run(b"".join(src), "--factor", "1", "--restore", "total", "--restore-dither", "off")
+    for t in range(8, N - 8):
+        y = out[t][: W * H].reshape(H, W)
+        assert (y[:28] == 64).all() and (y[-28:] == 64).all()
+        assert y[36:-36].max() <= frames[t].max() + 1 and y[36:-36].min() >= frames[t][32:-32].min() - 1
+        assert abs(y[32:36].mean() - frames[t][32:36].mean()) < 2.0

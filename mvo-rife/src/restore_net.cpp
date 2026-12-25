@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -19,6 +20,9 @@
 #include "restore_copy.comp.hex.h"
 #include "restore_fixed16.comp.hex.h"
 #include "restore_median_luma.comp.hex.h"
+#include "restore_near.comp.hex.h"
+#include "restore_texture.comp.hex.h"
+#include "restore_verify.comp.hex.h"
 #include "restore_flow_compose.comp.hex.h"
 #include "restore_luma_area.comp.hex.h"
 #include "restore_resize.comp.hex.h"
@@ -107,7 +111,7 @@ void RestoreNet::release()
     trt_flow.reset();
     trt_body.reset();
     trt_on = false;
-    for (ncnn::Pipeline** p : {&p_yuv_to_rgb, &p_luma_area, &p_resize, &p_assemble, &p_tile, &p_rgb_to_yuv, &p_copy, &p_fixed16, &p_median_luma, &p_flow_compose})
+    for (ncnn::Pipeline** p : {&p_yuv_to_rgb, &p_luma_area, &p_resize, &p_assemble, &p_tile, &p_rgb_to_yuv, &p_copy, &p_fixed16, &p_median_luma, &p_flow_compose, &p_near, &p_texture, &p_verify})
     {
         delete *p;
         *p = nullptr;
@@ -172,10 +176,13 @@ bool RestoreNet::init(ncnn::VulkanDevice* dev, const ncnn::Option& base, const s
     p_rgb_to_yuv = make_pipeline(restore_rgb_to_yuv_aa_comp_data, sizeof(restore_rgb_to_yuv_aa_comp_data), 8, 8, 1);
     p_copy = make_pipeline(restore_copy_comp_data, sizeof(restore_copy_comp_data), 8, 8, 1);
     p_fixed16 = make_pipeline(restore_fixed16_comp_data, sizeof(restore_fixed16_comp_data), 256, 1, 1);
+    p_near = make_pipeline(restore_near_comp_data, sizeof(restore_near_comp_data), 8, 8, 1);
+    p_texture = make_pipeline(restore_texture_comp_data, sizeof(restore_texture_comp_data), 64, 1, 1);
+    p_verify = make_pipeline(restore_verify_comp_data, sizeof(restore_verify_comp_data), 8, 8, 1);
     p_median_luma = make_pipeline(restore_median_luma_comp_data, sizeof(restore_median_luma_comp_data), 8, 8, 1);
     p_flow_compose = make_pipeline(restore_flow_compose_comp_data, sizeof(restore_flow_compose_comp_data), 8, 8, 1);
     if (!p_yuv_to_rgb || !p_luma_area || !p_resize || !p_assemble || !p_tile || !p_rgb_to_yuv || !p_copy || !p_fixed16
-        || !p_median_luma || !p_flow_compose)
+        || !p_median_luma || !p_flow_compose || !p_near || !p_texture || !p_verify)
     {
         error = "compilation des shaders de restauration impossible";
         return false;
@@ -233,6 +240,16 @@ bool RestoreNet::add_frame(int64_t index, const void* frame, std::string& error)
     if (cache.count(index))
         return true;
     Cached& e = cache[index];
+    if (check)
+    {
+        const size_t row = (size_t)fmt.width * fmt.bytes_per_sample;
+        e.lines.reserve(row * (size_t)(fmt.height / 16 + 1));
+        for (int y = 8; y < fmt.height; y += 16)
+        {
+            const uint8_t* p = (const uint8_t*)frame + row * (size_t)y;
+            e.lines.insert(e.lines.end(), p, p + row);
+        }
+    }
     ncnn::VkCompute cmd(vkdev);
     ncnn::VkMat raw;
     {
@@ -381,6 +398,126 @@ bool RestoreNet::record_reference(ncnn::VkCompute& cmd, const ncnn::VkMat& rgb, 
         return false;
     cmd.record_clone(packed, host_ref, opt);
     return !host_ref.empty();
+}
+
+unsigned RestoreNet::duplicates(int64_t t, const int64_t nb[4]) const
+{
+    const auto distance = [this](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+        uint64_t sum = 0;
+        if (fmt.bytes_per_sample == 1)
+        {
+            for (size_t i = 0; i < a.size(); i++) sum += (uint64_t)std::abs((int)a[i] - (int)b[i]);
+            return sum;
+        }
+        const uint16_t* p = reinterpret_cast<const uint16_t*>(a.data());
+        const uint16_t* q = reinterpret_cast<const uint16_t*>(b.data());
+        for (size_t i = 0; i < a.size() / 2; i++) sum += (uint64_t)std::abs((int)p[i] - (int)q[i]);
+        return sum;
+    };
+    uint64_t d[4], top = 0;
+    for (int j = 0; j < 4; j++)
+    {
+        d[j] = nb[j] == t ? 0 : distance(cache.at(t).lines, cache.at(nb[j]).lines);
+        top = std::max(top, d[j]);
+    }
+    unsigned skip = 0;
+    for (int j = 0; j < 4; j++)
+        if (d[j] * 10 < top * 3)
+            skip |= 1u << j;
+    return skip;
+}
+
+void RestoreNet::record_near(ncnn::VkCompute& cmd, const ncnn::VkMat warped[4], unsigned skip, ncnn::VkMat& around)
+{
+    if (!check || fmt.width < 32 || fmt.height < 32 || p_texture->local_size_x() != 64)
+        return;
+    around.create(fmt.width * fmt.height, (size_t)4u, 1, blob_alloc);
+    if (around.empty())
+        return;
+    const Scale s = code_scale(fmt, color.full_range);
+    std::vector<ncnn::vk_constant_type> k(10);
+    k[0].i = W;
+    k[1].i = (int)warped[0].cstep;
+    k[2].i = fmt.width;
+    k[3].i = fmt.height;
+    k[4].i = EDGE;
+    k[5].f = color.kr;
+    k[6].f = color.kb;
+    k[7].f = s.y_off;
+    k[8].f = s.y_range;
+    k[9].i = (int)skip;
+    cmd.record_pipeline(p_near, {warped[0], warped[1], warped[2], warped[3], around}, k, dispatch_of(fmt.width, fmt.height, 1));
+}
+
+void RestoreNet::texture(ncnn::VkCompute& cmd, const ncnn::VkMat& rgb, const ncnn::VkMat& around, ncnn::VkMat& yuv)
+{
+    if (around.empty())
+        return;
+    const int w = fmt.width, h = fmt.height, bw = (w + 7) / 8 + 1, bh = (h + 7) / 8 + 1, cw = (bw + 2) / 3, ch = (bh + 2) / 3;
+    ncnn::VkMat diff, stat, gain;
+    diff.create(w * h, (size_t)4u, 1, blob_alloc);
+    stat.create(cw * ch * 144 * 3, (size_t)4u, 1, blob_alloc);
+    gain.create(cw * ch * 144, (size_t)4u, 1, blob_alloc);
+    if (diff.empty() || stat.empty() || gain.empty())   // mémoire insuffisante : image débruitée gardée telle quelle
+        return;
+    const Scale s = code_scale(fmt, color.full_range);
+    std::vector<ncnn::vk_constant_type> k(13);
+    k[1].i = W;
+    k[2].i = (int)rgb.cstep;
+    k[3].i = w;
+    k[4].i = h;
+    k[5].i = EDGE;
+    k[6].f = color.kr;
+    k[7].f = color.kb;
+    k[8].f = s.y_off;
+    k[9].f = s.y_range;
+    k[10].f = std::ldexp(1.f, fmt.bit_depth - 10);
+    const int size[4][2] = {{w, h}, {64 * cw, ch}, {cw * ch, 1}, {64 * ((bw + 7) / 8), (bh + 1) / 2}};
+    for (int pass = 0; pass < 7; pass++)   // 3 à 6 : blocs de chaque parité
+    {
+        const int kind = std::min(pass, 3);
+        k[0].i = kind;
+        k[11].i = (pass - kind) & 1;
+        k[12].i = (pass - kind) >> 1;
+        cmd.record_pipeline(p_texture, {rgb, around, yuv, diff, stat, gain}, k, dispatch_of(size[kind][0], size[kind][1], 1));
+    }
+}
+
+bool RestoreNet::verify(ncnn::VkCompute& cmd, const ncnn::VkMat& rgb, const ncnn::VkMat& around, ncnn::VkMat& yuv)
+{
+    if (!check)
+        return true;
+    texture(cmd, rgb, around, yuv);
+    const int w = fmt.width, h = fmt.height, w4 = (w + 3) / 4, h4 = (h + 3) / 4, w2 = (w + 1) / 2, h2 = (h + 1) / 2;
+    const int wg = (w2 + 7) / 8, hg = (h2 + 7) / 8;
+    ncnn::VkMat mean, stat, half, wide, range, edge;
+    mean.create(w4 * h4 * 4, (size_t)4u, 1, blob_alloc);
+    stat.create(w4 * h4 * 4, (size_t)4u, 1, blob_alloc);
+    range.create(w4 * h4 * 4, (size_t)4u, 1, blob_alloc);
+    edge.create(w4 * h4 * 4, (size_t)4u, 1, blob_alloc);
+    half.create(w2 * h2 * 4, (size_t)4u, 1, blob_alloc);
+    wide.create(wg * hg, (size_t)4u, 1, blob_alloc);
+    if (mean.empty() || stat.empty() || half.empty() || wide.empty() || range.empty() || edge.empty())
+        return false;
+    const Scale s = code_scale(fmt, color.full_range);
+    std::vector<ncnn::vk_constant_type> k(11);
+    k[1].i = W;
+    k[2].i = (int)rgb.cstep;
+    k[3].i = w;
+    k[4].i = h;
+    k[5].i = EDGE;
+    k[6].f = color.kr;
+    k[7].f = color.kb;
+    k[8].f = s.y_off;
+    k[9].f = s.y_range;
+    k[10].f = std::ldexp(1.f, fmt.bit_depth - 10);
+    const int size[9][2] = {{w4, h4}, {w4, h4}, {w4, h4}, {w4, h4}, {w2, h2}, {w2, h2}, {wg, hg}, {w4, h4}, {w, h}};
+    for (int pass = 0; pass < 9; pass++)
+    {
+        k[0].i = pass;
+        cmd.record_pipeline(p_verify, {rgb, yuv, mean, stat, half, wide, range, edge}, k, dispatch_of(size[pass][0], size[pass][1], 1));
+    }
+    return true;
 }
 
 bool RestoreNet::to_fixed16(ncnn::VkCompute& cmd, const ncnn::VkMat& yuv, ncnn::VkMat& packed)
@@ -556,8 +693,10 @@ bool RestoreNet::process(int64_t t, const int64_t nb[4], const uint8_t* grain_ma
     }
 
     // référence du contre-accentuage (voisines recalées), rapatriée avec la sortie
+    ncnn::VkMat around;
     if (ref && !record_reference(cmd, ct.rgb, warped, *ref))
         return fail_oom();
+    record_near(cmd, warped, duplicates(t, nb), around);
 
     // entrée du corps (17 canaux), corps par tuiles, accumulation pondérée (fenêtre de Hann), comme r1r_infer.run
     ncnn::VkMat x, acc, wsum, dummy;
@@ -612,7 +751,7 @@ bool RestoreNet::process(int64_t t, const int64_t nb[4], const uint8_t* grain_ma
 
     // codes Y'CbCr flottants (sous-échantillonnage chroma antirepliement) ; copies brutes, flux fp16 convertis ensuite
     ncnn::VkMat out, packed;
-    if (!to_yuv(cmd, acc, wsum, out) || !to_fixed16(cmd, out, packed))
+    if (!to_yuv(cmd, acc, wsum, out) || !verify(cmd, ct.rgb, around, out) || !to_fixed16(cmd, out, packed))
         return fail_oom();
     ncnn::Mat host_out;
     cmd.record_clone(packed, host_out, opt);
@@ -864,8 +1003,10 @@ bool RestoreNet::process_trt(int64_t t, const int64_t nb[4], const uint8_t* grai
             if (j < 3)
                 cmd = std::make_unique<ncnn::VkCompute>(vkdev);
         }
+    ncnn::VkMat around;
     if (ref && !record_reference(*cmd, ct.rgb, warped, *ref))
         return fail_oom();
+    record_near(*cmd, warped, duplicates(t, nb), around);
     ncnn::VkMat x;
     // image entière assemblée directement dans le tampon d'entrée du corps (bords répliqués jusqu'au multiple de 4)
     if (!assemble(*cmd, ct.rgb, warped, grain_map, x, &trt_body->input(0)))
@@ -879,7 +1020,7 @@ bool RestoreNet::process_trt(int64_t t, const int64_t nb[4], const uint8_t* grai
     // que la copie dans un accumulateur de poids 1, sans les 130 Mo écrits puis relus
     const ncnn::VkMat& o = trt_body->output();
     ncnn::VkMat out, packed;
-    if (!to_yuv(*cmd, o, o, out, &o) || !to_fixed16(*cmd, out, packed))
+    if (!to_yuv(*cmd, o, o, out, &o) || !verify(*cmd, ct.rgb, around, out) || !to_fixed16(*cmd, out, packed))
         return fail_oom();
     ncnn::Mat host_out;
     cmd->record_clone(packed, host_out, opt);

@@ -10,6 +10,8 @@ layout (binding = 2) readonly buffer w_blob { float w_data[]; };
 layout (binding = 3) readonly buffer m_blob { uint m_data[]; };
 layout (binding = 4) readonly buffer k_blob { float force[]; };   // une force par bloc de 16 × 16 px (blocks_w > 0)
 layout (binding = 5) writeonly buffer dst_blob { uint dst_data[]; };
+layout (binding = 7) readonly buffer sigma_blob { float sigma[]; };
+layout (binding = 6) readonly buffer r_blob { vec4 r_data[]; };   // sharpen_relief : coefficients, structure
 
 layout (push_constant) uniform parameter
 {
@@ -38,6 +40,11 @@ layout (push_constant) uniform parameter
     float g_unit;
     int blocks_w;
     int blocks_h;
+    float relief;     // 0 : aucun relief ni creux
+    float light0;     // codes 10 bits : le relief clair s'éteint de light0 à light1
+    float light1;
+    int qw;
+    int qh;
 } p;
 
 int fetch(int idx)
@@ -101,6 +108,8 @@ int guard(int x, int y, int q0, int qc)
         for (int i = max(x - 1, 0); i <= min(x + 1, p.w - 1); i++)
             bound = max(bound, int(m_data[(j - p.m_row0) * p.w + i]));
     bound -= 1;
+    if (p.relief > 0.0)   // relief : admis jusqu'au niveau où il s'éteint, jamais au-delà du voisinage
+        bound = max(bound, int((p.light0 - 64.0) / 876.0 * 65535.0));
     int xa, xb, ya, yb;
     float fx, fy;
     tap(x, p.mode_x, p.cw, xa, xb, fx);
@@ -142,6 +151,19 @@ float force_at(int x, int y)
                mix(force[b.y * p.blocks_w + a.x], force[b.y * p.blocks_w + b.x], f.x), f.y);
 }
 
+// écart de la luma lissée à sa base guidée, estompé sous le grain, plus fort dans les creux, nul près du noir ; en codes 10 bits
+float relief_at(int x, int y, float g, float level, float noise, float foot)
+{
+    vec2 c = clamp((vec2(x, y) + 0.5) * 0.25 - 0.5, vec2(0.0), vec2(p.qw - 1, p.qh - 1));
+    ivec2 a = ivec2(c), b = min(a + 1, ivec2(p.qw - 1, p.qh - 1));
+    vec2 f = c - vec2(a);
+    vec4 ab = mix(mix(r_data[a.y * p.qw + a.x], r_data[a.y * p.qw + b.x], f.x), mix(r_data[b.y * p.qw + a.x], r_data[b.y * p.qw + b.x], f.x), f.y);
+    float d = g - (ab.x * g + ab.y);
+    float m = max(abs(d) - 0.5 * noise, 0.0);
+    m = p.relief * mix(0.2, 1.0, smoothstep(0.02, 0.2, ab.z)) * m / (1.0 + m / 12.0);   // peau, ciel : presque rien
+    return d < 0.0 ? -1.6 * m * foot : m * (1.0 - smoothstep(p.light0, p.light1, level));
+}
+
 uint sharpened(int idx)
 {
     int q0 = fetch(idx);
@@ -150,10 +172,11 @@ uint sharpened(int idx)
     int y = idx / p.w;
     int x = idx - y * p.w;
     float weight = weight_at(x, y);
-    if (weight <= 0.0)
+    if (weight <= 0.0 && p.relief <= 0.0)
         return uint(q0);
     uint gw = g_data[y * p.stride + (x >> 1)];
-    float d = float(q0) - float((x & 1) == 0 ? (gw & 0xffffu) : (gw >> 16)) * p.g_unit;
+    float g = float((x & 1) == 0 ? (gw & 0xffffu) : (gw >> 16)) * p.g_unit;
+    float d = float(q0) - g;
     int lo = q0;
     int hi = q0;
     for (int b = max(y - 1, 0); b <= min(y + 1, p.h - 1); b++)
@@ -163,7 +186,18 @@ uint sharpened(int idx)
             lo = min(lo, v);
             hi = max(hi, v);
         }
-    float ys = clamp(float(q0) + force_at(x, y) * (weight * d), float(lo), float(hi));
+    float ys = float(q0) + force_at(x, y) * (weight * d);
+    if (p.relief > 0.0)
+    {
+        float s = 1.0 / (p.y_scale * 876.0);   // codes par code 10 bits
+        float level = (g - p.y_off) / s + 64.0;
+        float foot = smoothstep(76.0, 150.0, level);
+        float floor_ = float(lo) - min(0.6 * p.relief * float(hi - lo), 12.0 * s) * weight * foot;   // creux plus profonds
+        ys = clamp(ys, floor_, float(hi)) + s * relief_at(x, y, g / s, level, sigma[0] / s, foot);
+        ys = clamp(ys, min(float(q0), p.y_off), max(float(q0), p.y_off + 876.0 * s));
+    }
+    else
+        ys = clamp(ys, float(lo), float(hi));
     int qc = int(clamp(floor(ys + 0.5), 0.0, p.maxcode));
     return uint(qc > q0 ? guard(x, y, q0, qc) : qc);
 }

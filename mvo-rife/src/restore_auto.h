@@ -121,10 +121,13 @@ struct RestoreLevel
     double k;
     double unknown_part;
 };
-constexpr RestoreLevel LEGER{1.5, 0.375}, MOYEN{0.8, 0.25}, FORT{0.5, 0.125};
+constexpr RestoreLevel LEGER{1.5, 0.375}, MOYEN{0.8, 0.25}, FORT{0.5, 0.125}, TOTAL{0.1, 0.025};
 
-// Niveau d'après son nom : « leger », « moyen », « fort » ; « auto » (et tout autre nom) : Moyen.
-inline RestoreLevel level_of(std::string_view name) { return name == "fort" ? FORT : (name == "leger" ? LEGER : MOYEN); }
+// Niveau d'après son nom : « leger », « moyen », « fort », « total » (grain presque entièrement retiré) ; « auto » (et tout autre nom) : Moyen.
+inline RestoreLevel level_of(std::string_view name)
+{
+    return name == "total" ? TOTAL : (name == "fort" ? FORT : (name == "leger" ? LEGER : MOYEN));
+}
 
 // Niveau de l'Auto ; contenu animé : un cran vers Fort (jamais au-delà de Fort).
 inline RestoreLevel auto_level(RestoreLevel l, bool animation)

@@ -1,0 +1,202 @@
+// Restauration (R2) : contrôle de la luma débruitée face à la source (codes flottants, sortie modifiée sur place).
+// (a) détail fin sans équivalent dans la source (stries recopiées d'une voisine mal recalée) : retiré, d'après la
+//     covariance locale des bandes fines ; (b) trait de la source effacé (flocon, goutte) : rendu, d'après la moyenne
+//     orientée du résidu face à son écart type local ; (c) sortie bornée aux valeurs de la source alentour (12 px) :
+//     débordement du réseau au bord des bandes noires, elles-mêmes recopiées ; lignes voisines (8 px) ramenées au niveau
+//     moyen de la source le long du bord. Cellules : c4 = 4 × 4 px, c2 = 2 × 2 px, grille large = 16 px.
+#version 450
+#if NCNN_fp16_storage
+#extension GL_EXT_shader_16bit_storage: require
+#endif
+layout (binding = 0) readonly buffer rgb_blob { sfp rgb_data[]; };
+layout (binding = 1) buffer out_blob { float out_data[]; };
+layout (binding = 2) buffer mean_blob { vec4 mean_data[]; };   // c4 : moyennes source / sortie (xy), lissées 3 × 3 (zw)
+layout (binding = 3) buffer stat_blob { vec4 stat_data[]; };   // c4 : variance de la sortie, covariance (xy), part gardée (z), bande noire (w)
+layout (binding = 4) buffer half_blob { vec4 half_data[]; };   // c2 : résidu (x), meilleure moyenne orientée (y), |moyenne| (z)
+layout (binding = 5) buffer wide_blob { float wide_data[]; };  // grille large : écart type des moyennes orientées
+layout (binding = 6) buffer range_blob { vec4 range_data[]; }; // c4 : bornes de la source (xy), élargies 3 × 3 (zw)
+layout (binding = 7) buffer edge_blob { vec4 edge_data[]; };   // c4 au bord d'une bande : écart moyen à la source, ligne par ligne
+layout (push_constant) uniform parameter { int pass; int W; int cstep; int w; int h; int edge; float kr; float kb; float y_off; float y_rng; float code; } p;
+
+int w4, h4, w2, h2, wg, hg;
+
+float source(int x, int y)
+{
+    int i = (y + p.edge) * p.W + x + p.edge;
+    vec3 c = vec3(float(rgb_data[i]), float(rgb_data[p.cstep + i]), float(rgb_data[2 * p.cstep + i]));
+    return p.y_off + p.y_rng * (p.kr * c.r + (1.0 - p.kr - p.kb) * c.g + p.kb * c.b);
+}
+vec2 pair(int x, int y)
+{
+    x = clamp(x, 0, p.w - 1);
+    y = clamp(y, 0, p.h - 1);
+    return vec2(source(x, y), out_data[y * p.w + x]);
+}
+int at4(int x, int y) { return clamp(y, 0, h4 - 1) * w4 + clamp(x, 0, w4 - 1); }
+int at2(int x, int y) { return clamp(y, 0, h2 - 1) * w2 + clamp(x, 0, w2 - 1); }
+// Position bilinéaire du pixel (x, y) sur une grille de pas n : cellule basse et fractions.
+ivec2 base(int x, int y, float n, out vec2 f)
+{
+    vec2 s = (vec2(x, y) + 0.5) / n - 0.5;
+    f = fract(s);
+    return ivec2(floor(s));
+}
+// Cellule c4 noire et sans grain (bande) : au plus 8 codes au-dessus du noir, 3 codes d'étendue.
+bool bar(int x, int y)
+{
+    vec2 r = range_data[at4(x, y)].xy;
+    return r.y <= p.y_off + 8.0 * p.code && r.y - r.x <= 3.0 * p.code;
+}
+vec2 low(int x, int y)
+{
+    vec2 f;
+    ivec2 b = base(x, y, 4.0, f);
+    return mix(mix(mean_data[at4(b.x, b.y)].zw, mean_data[at4(b.x + 1, b.y)].zw, f.x),
+               mix(mean_data[at4(b.x, b.y + 1)].zw, mean_data[at4(b.x + 1, b.y + 1)].zw, f.x), f.y);
+}
+float wide(int x, int y)
+{
+    x = clamp(x, 0, wg - 1);
+    y = clamp(y, 0, hg - 1);
+    return wide_data[y * wg + x];
+}
+float line(int x, int y, float sigma)
+{
+    float v = half_data[at2(x, y)].y;
+    float z = smoothstep(5.0, 7.0, abs(v) / max(sigma, 0.05 * p.code));
+    return v * z * clamp((abs(v) / p.code - 0.8) / 0.8, 0.0, 1.0);
+}
+
+void main()
+{
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    w4 = (p.w + 3) / 4; h4 = (p.h + 3) / 4;
+    w2 = (p.w + 1) / 2; h2 = (p.h + 1) / 2;
+    wg = (w2 + 7) / 8; hg = (h2 + 7) / 8;
+    if (p.pass == 0)  // moyennes des cellules c4
+    {
+        if (x >= w4 || y >= h4) return;
+        vec2 s = vec2(0.0), r = vec2(1e9, -1e9);
+        for (int j = 0; j < 4; j++)
+            for (int i = 0; i < 4; i++)
+            {
+                vec2 v = pair(4 * x + i, 4 * y + j);
+                s += v;
+                r = vec2(min(r.x, v.x), max(r.y, v.x));
+            }
+        mean_data[y * w4 + x] = vec4(s / 16.0, 0.0, 0.0);
+        range_data[y * w4 + x] = vec4(r, 0.0, 0.0);
+    }
+    else if (p.pass == 1)  // lissage 3 × 3
+    {
+        if (x >= w4 || y >= h4) return;
+        vec2 s = vec2(0.0), r = vec2(1e9, -1e9);
+        for (int j = -1; j <= 1; j++)
+            for (int i = -1; i <= 1; i++)
+            {
+                int c = at4(x + i, y + j);
+                s += mean_data[c].xy;
+                r = vec2(min(r.x, range_data[c].x), max(r.y, range_data[c].y));
+            }
+        mean_data[y * w4 + x].zw = s / 9.0;
+        range_data[y * w4 + x].zw = r;
+    }
+    else if (p.pass == 2)  // variance et covariance des bandes fines
+    {
+        if (x >= w4 || y >= h4) return;
+        vec2 s = vec2(0.0);
+        for (int j = 0; j < 4; j++)
+            for (int i = 0; i < 4; i++)
+            {
+                int px = min(4 * x + i, p.w - 1), py = min(4 * y + j, p.h - 1);
+                vec2 d = (pair(px, py) - low(px, py)) / p.code;
+                s += vec2(d.y * d.y, d.x * d.y);
+            }
+        stat_data[y * w4 + x] = vec4(s / 16.0, 0.0, 0.0);
+    }
+    else if (p.pass == 3)  // part du détail fin gardée
+    {
+        if (x >= w4 || y >= h4) return;
+        vec2 s = vec2(0.0);
+        for (int j = -1; j <= 1; j++)
+            for (int i = -1; i <= 1; i++) s += stat_data[at4(x + i, y + j)].xy;
+        s /= 9.0;
+        stat_data[y * w4 + x].z = s.x < 0.05 ? 1.0 : clamp((s.y / (s.x + 0.02) - 0.5) / 0.35, 0.0, 1.0);
+        // 1 : bande ; 2 : bord horizontal à moins de deux cellules ; 3 : bord vertical
+        bool rows = bar(x, y - 1) || bar(x, y - 2) || bar(x, y + 1) || bar(x, y + 2);
+        bool cols = bar(x - 1, y) || bar(x - 2, y) || bar(x + 1, y) || bar(x + 2, y);
+        stat_data[y * w4 + x].w = bar(x, y) ? 1.0 : (rows ? 2.0 : (cols ? 3.0 : 0.0));
+    }
+    else if (p.pass == 4)  // résidu à demi-définition
+    {
+        if (x >= w2 || y >= h2) return;
+        vec2 s = pair(2 * x, 2 * y) + pair(2 * x + 1, 2 * y) + pair(2 * x, 2 * y + 1) + pair(2 * x + 1, 2 * y + 1);
+        half_data[y * w2 + x] = vec4((s.x - s.y) / 4.0, 0.0, 0.0, 0.0);
+    }
+    else if (p.pass == 5)  // moyennes du résidu sur 9 échantillons, 8 directions
+    {
+        if (x >= w2 || y >= h2) return;
+        const vec2 dir[8] = vec2[8](vec2(1.0, 0.0), vec2(0.92388, 0.382683), vec2(0.707107, 0.707107), vec2(0.382683, 0.92388),
+                                    vec2(0.0, 1.0), vec2(-0.382683, 0.92388), vec2(-0.707107, 0.707107), vec2(-0.92388, 0.382683));
+        float c = half_data[y * w2 + x].x, best = 0.0, sum = 0.0;
+        for (int k = 0; k < 8; k++)
+        {
+            float s = c;
+            for (int i = 1; i <= 4; i++)
+            {
+                ivec2 o = ivec2(roundEven(dir[k] * float(i)));
+                s += half_data[at2(x + o.x, y + o.y)].x + half_data[at2(x - o.x, y - o.y)].x;
+            }
+            s /= 9.0;
+            sum += abs(s);
+            if (abs(s) > abs(best)) best = s;
+        }
+        half_data[y * w2 + x].yz = vec2(best, sum / 8.0);
+    }
+    else if (p.pass == 6)  // écart type local (loi normale) sur 9 × 9 points espacés de 16 px
+    {
+        if (x >= wg || y >= hg) return;
+        float s = 0.0;
+        for (int j = -4; j <= 4; j++)
+            for (int i = -4; i <= 4; i++)
+                s += half_data[at2(8 * clamp(x + i, 0, wg - 1), 8 * clamp(y + j, 0, hg - 1))].z;
+        wide_data[y * wg + x] = 1.2533 * s / 81.0;
+    }
+    else if (p.pass == 7)  // écart moyen à la source le long du bord d'une bande (33 points, ± 64 px)
+    {
+        if (x >= w4 || y >= h4) return;
+        float edge = stat_data[y * w4 + x].w;
+        vec4 s = vec4(0.0);
+        if (edge > 1.5)
+            for (int n = 0; n < 4; n++)
+                for (int k = -16; k <= 16; k++)
+                {
+                    vec2 v = edge < 2.5 ? pair(4 * (x + k) + 1, 4 * y + n) : pair(4 * x + n, 4 * (y + k) + 1);
+                    s[n] += (v.x - v.y) / 33.0;
+                }
+        edge_data[y * w4 + x] = s;
+    }
+    else  // application
+    {
+        if (x >= p.w || y >= p.h) return;
+        int i = y * p.w + x;
+        vec2 f;
+        ivec2 b = base(x, y, 4.0, f);
+        float g = mix(mix(stat_data[at4(b.x, b.y)].z, stat_data[at4(b.x + 1, b.y)].z, f.x),
+                      mix(stat_data[at4(b.x, b.y + 1)].z, stat_data[at4(b.x + 1, b.y + 1)].z, f.x), f.y);
+        float r = out_data[i];
+        float v = r - (1.0 - g) * (r - low(x, y).y);
+        b = base(x, y, 16.0, f);
+        float sigma = mix(mix(wide(b.x, b.y), wide(b.x + 1, b.y), f.x), mix(wide(b.x, b.y + 1), wide(b.x + 1, b.y + 1), f.x), f.y);
+        b = base(x, y, 2.0, f);
+        v += mix(mix(line(b.x, b.y, sigma), line(b.x + 1, b.y, sigma), f.x),
+                 mix(line(b.x, b.y + 1, sigma), line(b.x + 1, b.y + 1, sigma), f.x), f.y);
+        float edge = stat_data[(y / 4) * w4 + x / 4].w;
+        if (edge > 1.5)
+            v = r + edge_data[(y / 4) * w4 + x / 4][edge < 2.5 ? y % 4 : x % 4];
+        else if (edge > 0.5)
+            v = source(x, y);
+        vec2 bound = range_data[(y / 4) * w4 + x / 4].zw;
+        out_data[i] = clamp(v, bound.x, bound.y);
+    }
+}

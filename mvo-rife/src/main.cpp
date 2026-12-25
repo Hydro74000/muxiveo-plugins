@@ -385,12 +385,14 @@ struct Options
     double progress_interval = 1.0;
     int watchdog = 600;  // secondes sans progrès avant d'arrêter (0 : pas de détection de blocage)
     // Restauration (R2), étage avant l'interpolation
-    std::string restore;                  // vide : désactivée | auto | leger | moyen | fort
+    std::string restore;                  // vide : désactivée | auto | leger | moyen | fort | total
     bool restore_animation = false;       // contenu animé (niveau auto : un cran vers fort)
     bool restore_fast = false;            // poids du mode rapide (flux au quart)
     std::string restore_model;            // dossier des graphes (défaut : <exe>/restore-models/r2 ou r2q)
+    bool restore_check = true;            // contrôle de la luma débruitée face à la source
     double restore_sharpen = 0.0;          // contre-accentuage temporel après le dosage (0 : aucun)
     double sharpen = 0.0;                  // netteté de toutes les trames produites (0 : aucune)
+    double relief = 0.0;                   // contraste local et creux (0 : aucun ; exige sharpen)
     double sharpen_max = 0.0;              // plafond de la force adaptée des images interpolées (0 : force constante)
     int output_depth = 0;                  // 8 : réduction unique à l'écriture (0 : profondeur d'entrée)
     int work_depth = 0;                    // 16 : traitements en 16 bits (0 : profondeur d'entrée)
@@ -441,13 +443,15 @@ static void print_usage(FILE* fp)
             "  --padding <n>           padding du réseau (défaut : selon le modèle, x2 avec --uhd)\n"
             "  -j, --threads <n>       threads CPU ncnn (défaut : 2)\n"
             "  --allow-interlaced      accepter une entrée entrelacée\n"
-            "  --restore <niveau>      Restauration (grain et bruit), avant l'interpolation : auto | leger | moyen | fort ;\n"
-            "                          seule avec --factor 1\n"
+            "  --restore <niveau>      Restauration (grain et bruit), avant l'interpolation : auto | leger | moyen | fort |\n"
+            "                          total (grain presque entièrement retiré) ; seule avec --factor 1\n"
             "  --restore-animation     contenu animé (niveau auto : un cran vers fort)\n"
             "  --restore-fast          Restauration rapide (flux au quart de la définition)\n"
             "  --restore-model <dir>   graphes de restauration (défaut : <exe>/restore-models/r2, r2q avec --restore-fast)\n"
             "  --restore-sharpen <s>   contre-accentuage temporel de la luma après le dosage (0 : aucun, défaut ; 1 : réglage\n"
             "                          de référence) : rend un peu de la netteté retirée, seulement là où le détail est stable\n"
+            "  --restore-check <c>     on (défaut) | off : image débruitée comparée à la source (détail inventé retiré, trame\n"
+            "                          fine et traits effacés rendus)\n"
             "  --restore-dither <d>    arrondi de sortie : auto (tramé ±1 code, défaut) | off | 8 (±1 pas 8 bits, sortie\n"
             "                          10 bits destinée à un encodeur 8 bits)\n"
             "  --transfer <t>          sdr | pq | hlg : fonction de transfert de la source (Restauration ; défaut : sdr)\n"
@@ -456,6 +460,8 @@ static void print_usage(FILE* fp)
             "  --sharpen <k>           netteté de la luma de toutes les trames produites, après l'interpolation (]0 ; 4], défaut :\n"
             "                          aucune) : contours accentués, grain épargné, pic HDR jamais dépassé ; possible seule avec\n"
             "                          --factor 1\n"
+            "  --relief <r>            contraste local de la luma et creux plus profonds, sans halo (]0 ; 2], défaut : aucun ;\n"
+            "                          exige --sharpen)\n"
             "  --sharpen-max <k>       netteté adaptative des images interpolées : la force monte par zone, de --sharpen à <k> (≤ 4),\n"
             "                          pour rendre le détail de leurs deux images d'origine (défaut : force constante)\n"
             "  --output-depth <n>      8 : trames 10 bits 4:2:0 réduites à 8 bits une seule fois, à l'écriture, avec tramage\n"
@@ -594,9 +600,9 @@ static bool parse_args(const std::vector<std::string>& args, Options& o, std::st
         else if (a == "--restore")
         {
             if (!value(v)) return false;
-            if (v != "auto" && v != "leger" && v != "moyen" && v != "fort")
+            if (v != "auto" && v != "leger" && v != "moyen" && v != "fort" && v != "total")
             {
-                error = "--restore : auto, leger, moyen ou fort attendu (reçu : " + v + ")";
+                error = "--restore : auto, leger, moyen, fort ou total attendu (reçu : " + v + ")";
                 return false;
             }
             o.restore = v;
@@ -608,6 +614,16 @@ static bool parse_args(const std::vector<std::string>& args, Options& o, std::st
         {
             if (!value(v) || !parse_double_option(a, v, 0.0, 2.0, o.restore_sharpen, error)) return false;
         }
+        else if (a == "--restore-check")
+        {
+            if (!value(v)) return false;
+            if (v != "on" && v != "off")
+            {
+                error = "--restore-check : on ou off attendu (reçu : " + v + ")";
+                return false;
+            }
+            o.restore_check = v == "on";
+        }
         else if (a == "--restore-dither")
         {
             if (!value(v)) return false;
@@ -617,6 +633,10 @@ static bool parse_args(const std::vector<std::string>& args, Options& o, std::st
                 return false;
             }
             o.restore_dither = v;
+        }
+        else if (a == "--relief")
+        {
+            if (!value(v) || !parse_double_option(a, v, 0.0, 2.0, o.relief, error)) return false;
         }
         else if (a == "--sharpen-max")
         {
@@ -679,6 +699,11 @@ static bool parse_args(const std::vector<std::string>& args, Options& o, std::st
     if (!o.factor.empty() && !o.fps.empty())
     {
         error = "--factor et --fps sont exclusifs";
+        return false;
+    }
+    if (o.relief > 0.0 && o.sharpen <= 0.0)
+    {
+        error = "--relief exige --sharpen";
         return false;
     }
     if (o.sharpen_max > 0.0 && (o.sharpen <= 0.0 || o.sharpen_max < o.sharpen))
@@ -833,7 +858,7 @@ static int print_capabilities(const Options& o, const fs::path& exe_dir)
         "fp32", "feature-cache", "feature-cache-reserve", "tta", "engine", "trt-plugin", "trt-cache", "backend", "nvof", "large-motion", "selector",
         "selector-weights", "ultra", "padding", "threads", "allow-interlaced", "progress-interval", "quiet", "verbose",
         "list-gpus", "capabilities", "version", "restore", "restore-animation", "restore-fast", "restore-model",
-        "restore-dither", "transfer", "restore-tile", "frame-statistics", "source-statistics", "watchdog", "scene-marks", "restore-sharpen", "sharpen", "sharpen-max", "output-depth", "work-depth"};
+        "restore-dither", "transfer", "restore-tile", "frame-statistics", "source-statistics", "watchdog", "scene-marks", "restore-sharpen", "restore-check", "sharpen", "sharpen-max", "relief", "output-depth", "work-depth"};
     std::vector<std::string> models;
     std::error_code ec;
     for (fs::directory_iterator it(exe_dir / "rife-models", ec), end; !ec && it != end; it.increment(ec))
@@ -885,7 +910,7 @@ static int print_capabilities(const Options& o, const fs::path& exe_dir)
             restore_models.push_back(path_to_utf8(it->path().filename()));
     }
     std::sort(restore_models.begin(), restore_models.end());
-    json += ", \"restore\": {\"levels\": [\"auto\", \"leger\", \"moyen\", \"fort\"], \"dither\": [\"auto\", \"off\", \"8\"], \"models\": [";
+    json += ", \"restore\": {\"levels\": [\"auto\", \"leger\", \"moyen\", \"fort\", \"total\"], \"dither\": [\"auto\", \"off\", \"8\"], \"models\": [";
     for (size_t i = 0; i < restore_models.size(); i++)
         json += std::string(i ? ", " : "") + "\"" + json_escape(restore_models[i]) + "\"";
     json += "]}}\n";
@@ -1285,6 +1310,7 @@ static int run(const Options& o, const fs::path& exe_dir)
         // une seule réduction, un seul bruit : à l'écriture si elle réduit la profondeur
         ro.dither_step = o.restore_dither == "off" || deep || o.output_depth == 8 ? 0 : (o.restore_dither == "8" ? 4 : 1);
         ro.sharpen = o.restore_sharpen;
+        restore_net.set_check(o.restore_check);
         if (!restore_net.init(rdev, ropt, rdir, rfs, error)
                 || !restore_net.configure(fmt, color, o.transfer == "pq", o.restore_tile, error)
                 || !restore_stage.init(&restore_net, fmt, color, ro, error))
@@ -1341,7 +1367,7 @@ static int run(const Options& o, const fs::path& exe_dir)
             fprintf(stderr, "error: %s\n", why.c_str());
             return EXIT_GPU;
         }
-        if (!sharpen_stage.init(ncnn::get_gpu_device(gpu_index), fmt, color, o.sharpen, o.sharpen_max, error))
+        if (!sharpen_stage.init(ncnn::get_gpu_device(gpu_index), fmt, color, o.sharpen, o.sharpen_max, o.relief, o.transfer == "pq", error))
         {
             fprintf(stderr, "error: %s\n", error.c_str());
             return EXIT_GPU;

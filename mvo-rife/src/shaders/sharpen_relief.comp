@@ -1,0 +1,65 @@
+// Muxiveo — Relief : base guidée de la luma lissée, au quart de la définition (rayon 6 cellules, soit ≈ 24 px).
+// mode 0 : réduction par 4, structure moyenne ; modes 1 et 2 : moyennes horizontale et verticale, coefficients (a, b) du filtre guidé ;
+// modes 3 et 4 : moyennes des coefficients. Valeurs en codes 10 bits. L'écart à la base est appliqué par sharpen_apply.
+
+#version 450
+
+layout (binding = 0) readonly buffer g_blob { uint g_data[]; };
+layout (binding = 1) readonly buffer src_blob { vec4 src[]; };
+layout (binding = 2) writeonly buffer dst_blob { vec4 dst[]; };
+layout (binding = 3) readonly buffer sigma_blob { float sigma[]; };
+layout (binding = 4) readonly buffer w_blob { float w_data[]; };   // poids de structure, une cellule par 2 × 2 px
+
+layout (push_constant) uniform parameter
+{
+    int mode;
+    int w;
+    int h;
+    int stride;
+    int qw;
+    int qh;
+    float unit;       // 16 bits → codes 10 bits
+    float s;
+} p;
+
+const int R = 6;
+
+void main()
+{
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    if (x >= p.qw || y >= p.qh)
+        return;
+    int o = y * p.qw + x;
+    if (p.mode == 0)
+    {
+        uint sum = 0u;
+        for (int j = 0; j < 4; j++)
+            for (int i = 0; i < 2; i++)
+            {
+                uint word = g_data[min(4 * y + j, p.h - 1) * p.stride + min(2 * x + i, p.stride - 1)];
+                sum += (word & 0xffffu) + (word >> 16);
+            }
+        float q = float(sum) * p.unit / 8.0;
+        if (4 * x + 4 > p.w)   // dernière colonne incomplète : premier échantillon, répété
+            q = float(g_data[min(4 * y, p.h - 1) * p.stride + 2 * x] & 0xffffu) * p.unit;
+        else
+            q *= 0.5;
+        int xa = min(2 * x, p.stride - 1), xb = min(2 * x + 1, p.stride - 1), rows = (p.h + 1) / 2;
+        int ya = min(2 * y, rows - 1) * p.stride, yb = min(2 * y + 1, rows - 1) * p.stride;
+        dst[o] = vec4(q, q * q, 0.25 * (w_data[ya + xa] + w_data[ya + xb] + w_data[yb + xa] + w_data[yb + xb]), 0.0);
+        return;
+    }
+    vec4 m = vec4(0.0);
+    for (int i = -R; i <= R; i++)
+        m += (p.mode & 1) == 1 ? src[y * p.qw + clamp(x + i, 0, p.qw - 1)] : src[clamp(y + i, 0, p.qh - 1) * p.qw + x];
+    m /= float(2 * R + 1);
+    if (p.mode == 2)
+    {
+        float e = max(16.0, 4.0 * sigma[0] / p.s);
+        float v = max(m.y - m.x * m.x, 0.0);
+        float a = v / (v + e * e);
+        m = vec4(a, m.x - a * m.x, m.z, 0.0);
+    }
+    dst[o] = m;
+}
