@@ -16,6 +16,8 @@ layout (binding = 4) buffer half_blob { vec4 half_data[]; };   // c2 : résidu (
 layout (binding = 5) buffer wide_blob { float wide_data[]; };  // grille large : écart type des moyennes orientées
 layout (binding = 6) buffer range_blob { vec4 range_data[]; }; // c4 : bornes de la source (xy), élargies 3 × 3 (zw)
 layout (binding = 7) buffer edge_blob { vec4 edge_data[]; };   // c4 au bord d'une bande : écart moyen à la source, ligne par ligne
+// Une passe qui écrit des composantes d'un tampon n'en lit et n'en écrit que composante par composante : un accès au vec4
+// entier toucherait celles des cellules voisines.
 layout (push_constant) uniform parameter { int pass; int W; int cstep; int w; int h; int edge; float kr; float kb; float y_off; float y_rng; float code; } p;
 
 int w4, h4, w2, h2, wg, hg;
@@ -95,11 +97,14 @@ void main()
             for (int i = -1; i <= 1; i++)
             {
                 int c = at4(x + i, y + j);
-                s += mean_data[c].xy;
+                s += vec2(mean_data[c].x, mean_data[c].y);
                 r = vec2(min(r.x, range_data[c].x), max(r.y, range_data[c].y));
             }
-        mean_data[y * w4 + x].zw = s / 9.0;
-        range_data[y * w4 + x].zw = r;
+        s /= 9.0;
+        mean_data[y * w4 + x].z = s.x;
+        mean_data[y * w4 + x].w = s.y;
+        range_data[y * w4 + x].z = r.x;
+        range_data[y * w4 + x].w = r.y;
     }
     else if (p.pass == 2)  // variance et covariance des bandes fines
     {
@@ -119,7 +124,11 @@ void main()
         if (x >= w4 || y >= h4) return;
         vec2 s = vec2(0.0);
         for (int j = -1; j <= 1; j++)
-            for (int i = -1; i <= 1; i++) s += stat_data[at4(x + i, y + j)].xy;
+            for (int i = -1; i <= 1; i++)
+            {
+                int c = at4(x + i, y + j);
+                s += vec2(stat_data[c].x, stat_data[c].y);
+            }
         s /= 9.0;
         stat_data[y * w4 + x].z = s.x < 0.05 ? 1.0 : clamp((s.y / (s.x + 0.02) - 0.5) / 0.35, 0.0, 1.0);
         // 1 : bande ; 2 : bord horizontal à moins de deux cellules ; 3 : bord vertical
@@ -151,7 +160,8 @@ void main()
             sum += abs(s);
             if (abs(s) > abs(best)) best = s;
         }
-        half_data[y * w2 + x].yz = vec2(best, sum / 8.0);
+        half_data[y * w2 + x].y = best;
+        half_data[y * w2 + x].z = sum / 8.0;
     }
     else if (p.pass == 6)  // écart type local (loi normale) sur 9 × 9 points espacés de 16 px
     {

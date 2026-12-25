@@ -41,10 +41,19 @@ void main()
                 sum += (word & 0xffffu) + (word >> 16);
             }
         float q = float(sum) * p.unit / 8.0;
-        if (4 * x + 4 > p.w)   // dernière colonne incomplète : premier échantillon, répété
-            q = float(g_data[min(4 * y, p.h - 1) * p.stride + 2 * x] & 0xffffu) * p.unit;
-        else
-            q *= 0.5;
+        if (4 * x + 4 > p.w)   // dernière colonne incomplète : son dernier pixel répété
+        {
+            sum = 0u;
+            for (int j = 0; j < 4; j++)
+                for (int i = 0; i < 4; i++)
+                {
+                    int c = min(4 * x + i, p.w - 1);
+                    uint word = g_data[min(4 * y + j, p.h - 1) * p.stride + c / 2];
+                    sum += (c & 1) == 0 ? word & 0xffffu : word >> 16;
+                }
+            q = float(sum) * p.unit / 8.0;
+        }
+        q *= 0.5;
         int xa = min(2 * x, p.stride - 1), xb = min(2 * x + 1, p.stride - 1), rows = (p.h + 1) / 2;
         int ya = min(2 * y, rows - 1) * p.stride, yb = min(2 * y + 1, rows - 1) * p.stride;
         dst[o] = vec4(q, q * q, 0.25 * (w_data[ya + xa] + w_data[ya + xb] + w_data[yb + xa] + w_data[yb + xb]), 0.0);

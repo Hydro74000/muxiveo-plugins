@@ -227,8 +227,10 @@ def test_output_depth_8_on_flat_codes(full, siting, token, work):
         per_code = got.reshape(n, got.shape[1], 1024, block)
         stretched = full and plane == 0
         x = codes * 255 / 1023 if stretched else codes / 4
-        lo, hi = (0, 255) if full else (1, 254)
-        expected = np.clip(np.rint(x[:, None] + noise[None, :]), lo, hi).mean(1)
+        lo, hi = np.full(1024, 0 if full else 1), np.full(1024, 255 if full else 254)
+        if plane == 0 and not full:     # luma : noir et blanc nominaux jamais franchis par le tramage
+            lo[codes >= 64], hi[codes <= 940] = 16, 235
+        expected = np.clip(np.rint(x[:, None] + noise[None, :]), lo[:, None], hi[:, None]).mean(1)
         exact = _grid(codes, stretched)
         assert (per_code[:, :, exact] == (codes[exact] >> 2)[None, None, :, None]).all()
         assert np.abs(per_code.mean((0, 1, 3)) - expected)[~exact].max() < (0.06 if plane == 0 else 0.12)
@@ -339,6 +341,21 @@ def test_relief_deepens_textures_and_spares_smooth_areas():
     assert relief[left].std() > 1.02 * plain[left].std()
     assert np.abs(relief[right].astype(int) - y[right]).max() <= 1
     assert (relief[:28] == 64).all() and relief.min() >= 64 and relief.max() <= 940
+
+
+def test_relief_right_edge_repeats_the_last_pixel():
+    """Largeur hors multiple de 4 : même rendu que l'image prolongée par sa dernière colonne."""
+    w, h = 322, 64
+    y, u, v = _pattern(w, h, 10, False)
+    y = y.copy()
+    y[:, -1] = y[:, -2]
+    u, v = np.full_like(u, 512), np.full_like(v, 512)
+    wide = np.concatenate([y, y[:, -1:], y[:, -1:]], 1)
+    grey = np.full((h // 2, (w + 2) // 2), 512, u.dtype)
+    args = ("--factor", "1", "--sharpen", "1", "--relief", "2")
+    _, [(a, _, _)] = _frames(_run([(y, u, v)], 10, *args).stdout, w, h, 10)
+    _, [(b, _, _)] = _frames(_run([(wide, grey, grey)], 10, *args).stdout, w + 2, h, 10)
+    assert np.abs(a.astype(int) - b[:, :w])[:, :-2].max() <= 1
 
 
 @pytest.mark.parametrize("w,h", [(2, 2), (16, 2), (64, 1), (1, 64), (33, 17), (322, 1102)])

@@ -394,6 +394,8 @@ void reduce_depth(const uint8_t* src, uint8_t* dst, const FrameFormat& from, int
     const int shift = from.bit_depth - depth;
     const unsigned top = (1u << depth) - 1, unit = 1u << (depth - 8);
     const float lo = full_range ? 0.f : (float)unit, hi = full_range ? (float)top : (float)(255 * unit - 1);
+    // luma dans sa plage nominale : le tramage ne la fait pas passer sous le noir ni au-dessus du blanc
+    const unsigned black = 16u << (from.bit_depth - 8), white = 235u << (from.bit_depth - 8);
     const float step = 1.f / (float)(1 << shift), stretch = (float)top / (float)((1 << from.bit_depth) - 1);
     const size_t BLOCK = 65536;
     // sel : bruit indépendant de celui du dosage de MVO-R2 (même mélangeur, mêmes rangs)
@@ -411,7 +413,9 @@ void reduce_depth(const uint8_t* src, uint8_t* dst, const FrameFormat& from, int
                 const float u = (float)((z >> 40) * (1.0 / 16777216.0));
                 // 8 bits : bruit triangulaire ±1 code ; au-delà : uniforme ±½ code (moyenne exacte, erreur moindre)
                 const float t = depth == 8 ? u + (float)((z & 0xFFFFFFull) * (1.0 / 16777216.0)) - 1.f : u - 0.5f;
-                c = (unsigned)std::clamp(std::nearbyint(x + t), lo, hi);
+                const bool nominal = !full_range && i < luma;
+                c = (unsigned)std::clamp(std::nearbyint(x + t), nominal && v >= black ? (float)(16 * unit) : lo,
+                                         nominal && v <= white ? (float)(235 * unit) : hi);
             }
             if (depth == 8)
                 dst[i] = (uint8_t)c;

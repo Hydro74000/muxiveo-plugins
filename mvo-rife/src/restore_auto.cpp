@@ -1035,9 +1035,15 @@ void dose_frame(const uint8_t* src, int bytes_per_sample, const uint16_t* out_fx
     parallel_for(blocks, [&](int b0, int b1) {
     for (std::size_t i = (std::size_t)b0 * 65536; i < std::min(n, (std::size_t)b1 * 65536); i++)
     {
-        float v;
+        float v, low = lo, high = hi;
         if (i < nl)
+        {
             v = luma[i];
+            // ni le contre-accentuage ni le tramage ne sortent de la plage nominale là où la source y reste
+            const float c = (float)sample_at(src, bytes_per_sample, i);
+            low = std::max(low, std::min(c, sharpen->black));
+            high = std::min(high, std::max(c, sharpen->white));
+        }
         else
         {
             const float o = out_fx[i] * inv_fx;
@@ -1050,17 +1056,17 @@ void dose_frame(const uint8_t* src, int bytes_per_sample, const uint16_t* out_fx
             const float nz = (float)((z >> 40) * (1.0 / 16777216.0)) + (float)((z & 0xFFFFFFull) * (1.0 / 16777216.0)) - 1.f;
             if (step > 1.f)
             {
-                const float qs = std::clamp(std::nearbyint(v / step + nz), std::ceil(lo / step), std::floor(hi / step));
+                const float qs = std::clamp(std::nearbyint(v / step + nz), std::ceil(low / step), std::floor(high / step));
                 q = (uint16_t)(qs * step);
             }
             else
             {
                 v += nz;
-                q = (uint16_t)std::clamp(std::nearbyint(v), (float)lo, (float)hi);
+                q = (uint16_t)std::clamp(std::nearbyint(v), low, high);
             }
         }
         else
-            q = (uint16_t)std::clamp(std::nearbyint(v), (float)lo, (float)hi);
+            q = (uint16_t)std::clamp(std::nearbyint(v), low, high);
         if (bytes_per_sample == 1)
             dst[i] = (uint8_t)q;
         else
