@@ -19,6 +19,7 @@ namespace {
 // Penchant vers l'image la plus proche, en logit du masque : entier jusqu'à un dixième du milieu, nul au milieu.
 const float LEAN = 1.5f;
 thread_local float blend_lean = 0.f;
+thread_local int blend_visible[4] = {0, -1, 0, -1};
 
 enum { BILINEAR = 0, BICUBIC = 1 };
 
@@ -146,8 +147,12 @@ public:
             || (flow.elempack != 1 && flow.elempack != 4)) return -1;
         out[0].create(in[0].w, in[0].h, 3, scalar, 1, opt.blob_vkallocator);
         if (out[0].empty()) return -100;
-        std::vector<ncnn::vk_constant_type> constants(10);
+        std::vector<ncnn::vk_constant_type> constants(14);
         constants[9].f = blend_lean;
+        const int* v = blend_visible;
+        const bool bounds = v[0] >= 0 && v[0] <= v[1] && v[1] < in[0].w && v[2] >= 0 && v[2] <= v[3] && v[3] < in[0].h;
+        const int whole[4] = {0, in[0].w - 1, 0, in[0].h - 1};
+        for (int k = 0; k < 4; k++) constants[10 + k].i = bounds ? v[k] : whole[k];
         constants[7].i = flow.w;
         constants[8].i = flow.h;
         constants[0].i = in[0].w;
@@ -256,9 +261,11 @@ private:
 };
 }
 
-void set_warp_blend_time(float t)
+void set_warp_blend_time(float t, const int* visible)
 {
-    blend_lean = LEAN * bounded((0.5f - t) * 10.f, -1.f, 1.f);
+    blend_lean = t >= 0.f && t <= 1.f ? LEAN * bounded((0.5f - t) * 10.f, -1.f, 1.f) : 0.f;
+    const int whole[4] = {0, -1, 0, -1};
+    std::copy(visible ? visible : whole, (visible ? visible : whole) + 4, blend_visible);
 }
 
 DEFINE_LAYER_CREATOR(WarpBlend)

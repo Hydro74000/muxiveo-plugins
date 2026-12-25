@@ -1607,7 +1607,10 @@ bool RifeEngine::infer_rife(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const 
                             ncnn::VkMat& out, std::string& error, RifePass pass, uint64_t a_id, uint64_t b_id, int flip,
                             ncnn::VkMat* motion_only)
 {
-    set_warp_blend_time(t);   // passe inversée (Ultra, TTA) : instant et images inversés ensemble
+    // Passe inversée (Ultra, TTA) : instant et images inversés ensemble. Miroir : le remplissage change de bord.
+    const int left = flip & 1 ? w_padded - fmt.width : 0, top = flip & 2 ? h_padded - fmt.height : 0;
+    const int visible[4] = {left, left + fmt.width - 1, top, top + fmt.height - 1};
+    set_warp_blend_time(t, visible);
     const int role = (int)pass;
     ncnn::Net& net = pass == RifePass::Extreme ? flownet_extreme : pass == RifePass::Wide ? flownet_lm : flownet;
     TrtBackend*& backend = trt[role];

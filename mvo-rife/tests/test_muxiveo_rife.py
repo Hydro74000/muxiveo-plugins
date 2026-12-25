@@ -7,6 +7,7 @@ Binaire : ``MUXIVEO_RIFE_BIN`` ou ``muxiveo-rife`` dans le PATH ; ignorés sinon
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -1144,6 +1145,35 @@ def test_fused_addition_preserves_native_intermediate_rounding(
         assert result.returncode == 0, result.stderr.decode()
         outputs.append(parse_y4m(result.stdout).frames)
     assert outputs[0] == outputs[1]
+
+
+@pytest.mark.parametrize("extra", [[], ["--uhd"], ["--tta", "2"], ["--tta", "8"], ["--fp32"]])
+def test_every_pass_gives_its_time_to_the_final_blend(tmp_path: Path, extra: list[str]) -> None:
+    """Flux et masque nuls, deux aplats : moyenne au milieu, penchant vers l'image proche aux quarts, bords compris."""
+    (tmp_path / "flownet.bin").write_bytes(b"")
+    (tmp_path / "flownet.param").write_text("""7767517
+9 12
+Input a 0 1 in0
+Input b 0 1 in1
+Input t 0 1 in2
+Split sa 1 2 in0 a0 a1
+Split st 1 2 in2 t0 t1
+Concat c 2 1 a1 t0 four 0=0
+BinaryOp zf 1 1 four flow 0=2 1=1 2=0.0
+BinaryOp zm 1 1 t1 mask 0=2 1=1 2=0.0
+mvo.WarpBlend blend 4 1 a0 in1 flow mask out0 0=1
+""")
+    width, height, high, low = 100, 60, 800, 200
+    plane = lambda y: np.concatenate([np.full(width * height, y, "<u2"), np.full(width * height // 2, 512, "<u2")]).tobytes()  # noqa: E731
+    head = f"YUV4MPEG2 W{width} H{height} F24:1 Ip A1:1 C420p10 XYSCSS=420P10\n".encode()
+    data = head + b"".join(b"FRAME\n" + plane(y) for y in (high, low))
+    proc = run_rife(data, "--model", str(tmp_path), "--backend", "vulkan", "--engine", "rife", "--scene-threshold", "0",
+                    "--factor", "4", *extra)
+    assert proc.returncode == 0, proc.stderr.decode()
+    near = 1 / (1 + math.exp(-1.5))
+    for frame, share in zip(parse_y4m(proc.stdout).frames[1:4], (near, .5, 1 - near)):
+        luma = np.frombuffer(frame, "<u2", width * height).astype(int)
+        assert np.abs(luma - (share * high + (1 - share) * low)).max() <= 2
 
 
 @needs_selector

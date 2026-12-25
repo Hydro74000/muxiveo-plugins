@@ -1,6 +1,6 @@
 // Exécute un graphe ncnn (couches du moteur comprises) sur des tenseurs bruts float32.
 //   graph_runner PARAM BIN vulkan|cpu fp16|fp32 pack|nopack RÉPÉTITIONS nom,w,h,c,fichier… = blob,fichier…
-// MUXIVEO_BLEND_TIME : instant des couches mvo.WarpBlend (0,5 par défaut).
+// MUXIVEO_BLEND_TIME : t[,colonnes,lignes] des couches mvo.WarpBlend (instant 0,5 par défaut, bornes de l'image visible).
 // RÉPÉTITIONS > 0 : durée moyenne d'une exécution (ms) sur la sortie standard, soumises d'un bloc.
 #include <algorithm>
 #include <chrono>
@@ -32,7 +32,14 @@ int run(int argc, char** argv)
 {
     const bool vulkan = std::string(argv[3]) == "vulkan", fp16 = std::string(argv[4]) == "fp16";
     const int repeats = atoi(argv[6]);
-    if (const char* time = getenv("MUXIVEO_BLEND_TIME")) set_warp_blend_time((float)atof(time));
+    if (const char* text = getenv("MUXIVEO_BLEND_TIME"))
+    {
+        float t = -1.f;
+        int visible[4], used = 0;
+        const int read = sscanf(text, "%f%n,%d,%d,%d,%d%n", &t, &used, visible, visible + 1, visible + 2, visible + 3, &used);
+        if ((read != 1 && read != 5) || text[used] || !(t >= 0.f && t <= 1.f)) return 2;
+        set_warp_blend_time(t, read == 5 ? visible : nullptr);
+    }
     ncnn::Net net;
     net.opt.num_threads = 4;
     net.opt.use_vulkan_compute = vulkan;
@@ -42,6 +49,7 @@ int run(int argc, char** argv)
     net.opt.use_bf16_storage = false;
     net.opt.use_packing_layout = std::string(argv[5]) == "pack";
     if (vulkan) net.set_vulkan_device(ncnn::get_gpu_device());
+    if (vulkan && fp16 && !ncnn::get_gpu_info().support_fp16_storage()) return 78;   // ncnn passerait en FP32 sans le dire
     net.register_custom_layer("rife.Warp", Warp_layer_creator);
     net.register_custom_layer("rife.AddRelu", AddRelu_layer_creator);
     net.register_custom_layer("mvo.WarpBlend", WarpBlend_layer_creator);

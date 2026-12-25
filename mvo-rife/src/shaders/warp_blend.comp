@@ -29,6 +29,10 @@ layout (push_constant) uniform parameter
     int flow_w;         // dimensions du flux et du masque : celles des images, ou la moitié
     int flow_h;
     float lean;         // logit ajouté là où les deux images se contredisent ; positif : vers image0
+    int left;           // première et dernière colonnes, première et dernière lignes de l'image sans son remplissage
+    int right;          // (scalaires : ncnn compte un tableau pour une seule constante)
+    int top;
+    int bottom;
 } p;
 
 float flow_at(int pixel, int component)
@@ -81,6 +85,18 @@ vec4 cubic(float t)
                 (1.25f * u - 2.25f) * u * u + 1.f, -0.75f * u * t * t);
 }
 
+// Prise bilinéaire du voisinage : le remplissage n'est jamais lu, et le résultat varie sans saut avec la position.
+vec3 around(int which, vec2 pos)
+{
+    pos = clamp(pos, vec2(p.left, p.top), vec2(p.right, p.bottom));
+    const ivec2 a = ivec2(pos), b = min(a + 1, ivec2(p.right, p.bottom));
+    const vec2 t = pos - vec2(a);
+    const int at[4] = int[4](a.y * p.w + a.x, a.y * p.w + b.x, b.y * p.w + a.x, b.y * p.w + b.x);
+    if (which == 0)
+        return mix(mix(image0(at[0]), image0(at[1]), t.x), mix(image0(at[2]), image0(at[3]), t.x), t.y);
+    return mix(mix(image1(at[0]), image1(at[1]), t.x), mix(image1(at[2]), image1(at[3]), t.x), t.y);
+}
+
 float largest(vec3 v)
 {
     return max(v.r, max(v.g, v.b));
@@ -88,7 +104,7 @@ float largest(vec3 v)
 
 // Contradiction des deux images déformées en ce pixel, de 0 à 1. Un petit motif visible d'un seul côté, ou inversé,
 // deviendrait gris une fois mélangé. L'écart moyen du voisinage (25 prises, rayon 8) est rapporté au relief propre des
-// images : une texture à peine décalée n'est pas une contradiction. Un masque sûr de lui est laissé tel quel.
+// images : une texture à peine décalée n'est pas une contradiction. Plus le masque est sûr de lui, moins elle compte.
 float contradiction(vec3 side0, vec3 side1, vec2 pos0, vec2 pos1, float logit)
 {
     const vec3 gap = side0 - side1;
@@ -96,16 +112,13 @@ float contradiction(vec3 side0, vec3 side1, vec2 pos0, vec2 pos1, float logit)
     if (here == 0.f)
         return 0.f;
     vec3 sum0 = side0, sum1 = side1, square0 = side0 * side0, square1 = side1 * side1, gaps = gap * gap;
-    const ivec2 near0 = ivec2(floor(pos0 + 0.5f)), near1 = ivec2(floor(pos1 + 0.5f));
-    const ivec2 last = ivec2(p.w - 1, p.h - 1);
-    // Trois couronnes de huit pixels : six positions et leurs quarts de tour.
-    const ivec2 ring[6] = ivec2[6](ivec2(3, 0), ivec2(2, 2), ivec2(5, 1), ivec2(3, 5), ivec2(7, 4), ivec2(2, 8));
+    // Trois couronnes de huit pixels, symétriques : six positions et leurs quarts de tour.
+    const vec2 ring[6] = vec2[6](vec2(3, 0), vec2(2, 2), vec2(5, 2), vec2(2, 5), vec2(8, 0), vec2(6, 6));
     for (int k = 0; k < 24; k++)
     {
-        const ivec2 r = ring[k / 4], turned = (k & 1) == 0 ? r : ivec2(-r.y, r.x);
-        const ivec2 step = (k & 2) == 0 ? turned : -turned;
-        const ivec2 at0 = clamp(near0 + step, ivec2(0), last), at1 = clamp(near1 + step, ivec2(0), last);
-        const vec3 a = image0(at0.y * p.w + at0.x), b = image1(at1.y * p.w + at1.x);
+        const vec2 r = ring[k / 4], turned = (k & 1) == 0 ? r : vec2(-r.y, r.x);
+        const vec2 step = (k & 2) == 0 ? turned : -turned;
+        const vec3 a = around(0, pos0 + step), b = around(1, pos1 + step);
         sum0 += a;
         sum1 += b;
         square0 += a * a;
@@ -177,7 +190,7 @@ void main()
     }
 
     if (p.lean != 0.f)
-        logit += p.lean * contradiction(side0, side1, pos0, pos1, logit);
+        logit += p.lean * contradiction(side0, side1, vec2(gx, gy) + flow.xy, vec2(gx, gy) + flow.zw, logit);
     const float m = 1.f / (1.f + exp(-logit));
     const vec3 v = clamp(side0 * m + side1 * (1.f - m), lowest, highest);
     buffer_st1(top_data, at, afp(v.x));

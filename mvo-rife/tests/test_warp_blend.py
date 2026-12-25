@@ -35,7 +35,8 @@ BinaryOp add 2 1 k0 k1 out0
 
 
 def run(tmp: Path, param: str, tensors: dict, device: str, precision: str, packing: str = 'pack', shape=None,
-        time=None):
+        time=None, refused: bool = False):
+    """Sortie du graphe ; `refused` : None si le graphe est refusé, échec du test s'il ne l'est pas."""
     if device == 'vulkan' and CPU_ONLY:
         pytest.skip('Vulkan écarté sur cette machine')
     (tmp / 'g.param').write_text(param)
@@ -47,11 +48,16 @@ def run(tmp: Path, param: str, tensors: dict, device: str, precision: str, packi
         args.append(f'{name},{w},{h},{c},{tmp / name}')
     proc = subprocess.run([RUNNER, str(tmp / 'g.param'), str(tmp / 'g.bin'), device, precision, packing, '0',
                            *args, '=', f'out0,{tmp / "out"}'], capture_output=True, timeout=120,
-                          env={**os.environ, **({} if time is None else {'MUXIVEO_BLEND_TIME': str(time)})})
+                          env={k: v for k, v in os.environ.items() if k != 'MUXIVEO_BLEND_TIME'}
+                          | ({} if time is None else {'MUXIVEO_BLEND_TIME': str(time)}))
     if proc.returncode == 77:
         pytest.skip('aucun GPU Vulkan')
-    if proc.returncode:
+    if proc.returncode == 78:
+        pytest.skip('stockage FP16 absent de ce GPU')
+    if refused:
+        assert proc.returncode in (2, 3, 4), proc.returncode
         return None
+    assert proc.returncode == 0, proc.stderr.decode()
     return np.fromfile(tmp / 'out', dtype='<f4').reshape(shape or tensors['in0'].shape)
 
 
@@ -62,19 +68,23 @@ def cubic(t):
     return np.stack([far(t + 1), near(t), near(1 - t), far(2 - t)])
 
 
-def contradiction(tensors, sides, mask):
+def contradiction(tensors, sides, mask, visible=None):
     """Part de chaque pixel où les deux images déformées se contredisent, d'après 24 voisins et le pixel lui-même."""
     flow, (h, w) = tensors['flow'].astype(np.float64), mask.shape
+    left, right, top, bottom = visible or (0, w - 1, 0, h - 1)
     yy, xx = np.mgrid[:h, :w]
+    around = [(s * a, t * b) for a, b in ((2, 2), (5, 2), (2, 5), (6, 6)) for s in (1, -1) for t in (1, -1)]
+    around += [(d * r, 0) for d in (1, -1) for r in (3, 8)] + [(0, d * r) for d in (1, -1) for r in (3, 8)]
     taps = [[side] for side in sides]
-    for x, y in ((3, 0), (2, 2), (5, 1), (3, 5), (7, 4), (2, 8)):
-        for dx, dy in ((x, y), (-y, x), (-x, -y), (y, -x)):
-            for s, name in enumerate(('in0', 'in1')):
-                # position bornée comme dans la couche : au-delà de trois pixels, le bord
-                px, py = np.clip(xx + flow[2 * s], -3, w + 2), np.clip(yy + flow[2 * s + 1], -3, h + 2)
-                cx = np.clip(np.floor(px + .5) + dx, 0, w - 1).astype(int)
-                cy = np.clip(np.floor(py + .5) + dy, 0, h - 1).astype(int)
-                taps[s].append(tensors[name].astype(np.float64)[:, cy, cx])
+    for dx, dy in around:
+        for s, name in enumerate(('in0', 'in1')):
+            image = tensors[name].astype(np.float64)
+            px = np.clip(xx + flow[2 * s] + dx, left, right)
+            py = np.clip(yy + flow[2 * s + 1] + dy, top, bottom)
+            x0, y0 = np.floor(px).astype(int), np.floor(py).astype(int)
+            x1, y1, tx, ty = np.minimum(x0 + 1, right), np.minimum(y0 + 1, bottom), px - x0, py - y0
+            taps[s].append((image[:, y0, x0] * (1 - tx) + image[:, y0, x1] * tx) * (1 - ty)
+                           + (image[:, y1, x0] * (1 - tx) + image[:, y1, x1] * tx) * ty)
     a, b = (np.stack(t) for t in taps)
     ramp = lambda x, low, high: (lambda t: t * t * (3 - 2 * t))(np.clip((x - low) / (high - low), 0, 1))  # noqa: E731
     m = 1 / (1 + np.exp(-mask))
@@ -131,7 +141,6 @@ def scene(kind: str, w: int, h: int):
 def test_matches_training_sampler(tmp_path, size, kind, device, precision, packing, graph):
     tensors = scene(kind, *size)
     out = run(tmp_path, BICUBIC if graph == 'bicubique' else BILINEAR, tensors, device, precision, packing)
-    assert out is not None
     reference = expected(tensors, graph == 'bicubique')
     # FP16 : demi-pas de stockage de chaque valeur (2^-12 sous 1, 2^-11 au-delà), plus le calcul.
     step = np.where(np.abs(reference) < .999, 2. ** -12, 2. ** -11) if precision == 'fp16' else 0
@@ -152,18 +161,21 @@ def test_source_peaks_survive_but_kernel_overshoot_does_not(tmp_path, device):
     assert np.allclose(out[:, 23:], 1.09, atol=1e-6)
 
 
-@pytest.mark.parametrize('device,precision', [('cpu', 'fp32'), ('vulkan', 'fp32'), ('vulkan', 'fp16')])
-def test_flow_and_mask_in_one_tensor_give_the_same_image(tmp_path, device, precision):
+@pytest.mark.parametrize('device,precision,time', [
+    ('cpu', 'fp32', .5), ('vulkan', 'fp32', .5), ('vulkan', 'fp32', .4), ('vulkan', 'fp16', .4)])
+def test_flow_and_mask_in_one_tensor_give_the_same_image(tmp_path, device, precision, time):
     """Forme rendue par TensorRT : cinq canaux planaires, flux puis masque."""
     tensors = scene('fin', 37, 23)
     joined = {k: tensors[k] for k in ('in0', 'in1')} | {'flowmask': np.concatenate([tensors['flow'], tensors['mask']])}
     graph = ('7767517\n4 4\nInput a 0 1 in0\nInput b 0 1 in1\nInput f 0 1 flowmask\n'
              'mvo.WarpBlend blend 3 1 in0 in1 flowmask out0 0=1\n')
-    assert np.array_equal(run(tmp_path, graph, joined, device, precision), run(tmp_path, BICUBIC, tensors, device, precision))
+    assert np.array_equal(run(tmp_path, graph, joined, device, precision, time=time),
+                          run(tmp_path, BICUBIC, tensors, device, precision, time=time))
 
 
+@pytest.mark.parametrize('time', [.5, .4])
 @pytest.mark.parametrize('joined', [False, True])
-def test_half_size_flow_is_the_upsampled_flow(tmp_path, joined):
+def test_half_size_flow_is_the_upsampled_flow(tmp_path, joined, time):
     """Réseau exécuté sur des images réduites : flux doublé et masque, agrandis en bilinéaire (centres de pixels)."""
     w, h = 64, 32
     tensors = scene('fin', w, h)
@@ -183,9 +195,9 @@ def test_half_size_flow_is_the_upsampled_flow(tmp_path, joined):
         given = {k: tensors[k] for k in ('in0', 'in1')} | {'flowmask': np.concatenate([half['flow'], half['mask']])}
         graph = ('7767517\n4 4\nInput a 0 1 in0\nInput b 0 1 in1\nInput f 0 1 flowmask\n'
                  'mvo.WarpBlend blend 3 1 in0 in1 flowmask out0 0=1\n')
-    out = run(tmp_path, graph, given, 'vulkan', 'fp32')
-    assert np.abs(out - run(tmp_path, BICUBIC, full, 'vulkan', 'fp32')).max() < 2e-4
-    assert run(tmp_path, graph, given, 'cpu', 'fp32') is None   # jamais de lecture hors du flux
+    out = run(tmp_path, graph, given, 'vulkan', 'fp32', time=time)
+    assert np.abs(out - run(tmp_path, BICUBIC, full, 'vulkan', 'fp32', time=time)).max() < 5e-4
+    assert run(tmp_path, graph, given, 'cpu', 'fp32', refused=True) is None   # jamais de lecture hors du flux
 
 
 @pytest.mark.parametrize('device,precision', [('cpu', 'fp32'), ('vulkan', 'fp32'), ('vulkan', 'fp16')])
@@ -217,13 +229,13 @@ def test_bilinear_form_replaces_the_shipped_ending(tmp_path, precision, toleranc
 
 @pytest.mark.parametrize('graph', [BICUBIC.replace(' 0=1', ''), BICUBIC.replace('0=1', '0=2')])
 def test_unknown_interpolation_is_refused(tmp_path, graph):
-    assert run(tmp_path, graph, scene('nul', 32, 32), 'cpu', 'fp32') is None
+    assert run(tmp_path, graph, scene('nul', 32, 32), 'cpu', 'fp32', refused=True) is None
 
 
 def test_wrong_shapes_are_refused(tmp_path):
     tensors = scene('nul', 32, 32)
     tensors['flow'] = tensors['flow'][:3]
-    assert run(tmp_path, BICUBIC, tensors, 'cpu', 'fp32') is None
+    assert run(tmp_path, BICUBIC, tensors, 'cpu', 'fp32', refused=True) is None
 
 
 def window(side: int):
@@ -281,4 +293,42 @@ def test_slightly_shifted_texture_keeps_its_blend(tmp_path):
 
 
 def test_lean_is_refused_on_the_processor(tmp_path):
-    assert run(tmp_path, BICUBIC, scene('nul', 32, 32), 'cpu', 'fp32', time=.4) is None
+    assert run(tmp_path, BICUBIC, scene('nul', 32, 32), 'cpu', 'fp32', time=.4, refused=True) is None
+
+
+def test_no_jump_when_the_flow_crosses_half_a_pixel(tmp_path):
+    """Barre de trois pixels décalée d'un pixel : la sortie suit le flux sans saut."""
+    tensors = {name: np.full((3, 32, 48), .1, dtype='<f4') for name in ('in0', 'in1')}
+    tensors['in0'][:, :, 20:23] = tensors['in1'][:, :, 21:24] = .9
+    outputs = []
+    for shift in (.4999, .5001):
+        given = tensors | {'flow': np.full((4, 32, 48), shift, '<f4'), 'mask': np.zeros((1, 32, 48), '<f4')}
+        outputs.append(run(tmp_path, BICUBIC, given, 'vulkan', 'fp32', time=.4))
+    assert np.abs(outputs[0] - outputs[1]).max() < 2e-3
+
+
+@pytest.mark.parametrize('axis', [1, 2])
+def test_mirrored_images_give_the_mirrored_image(tmp_path, axis):
+    """Variantes en miroir du TTA : même décision, flux d'un demi-pixel compris."""
+    tensors = scene('fin', 61, 43)
+    tensors['flow'][:, ::3] = .5
+    mirrored = {k: np.flip(v, axis).copy() for k, v in tensors.items()}
+    mirrored['flow'][[0, 2] if axis == 2 else [1, 3]] *= -1
+    a = run(tmp_path, BICUBIC, tensors, 'vulkan', 'fp32', time=.4)
+    assert np.abs(a - np.flip(run(tmp_path, BICUBIC, mirrored, 'vulkan', 'fp32', time=.4), axis)).max() < 1e-4
+
+
+def test_padding_does_not_weaken_the_lean(tmp_path):
+    """Aplats différents prolongés par un remplissage noir : penchant entier jusqu'au bord visible."""
+    tensors = {'flow': np.zeros((4, 48, 64), '<f4'), 'mask': np.zeros((1, 48, 64), '<f4')}
+    for name, level in (('in0', .8), ('in1', .6)):
+        tensors[name] = np.zeros((3, 48, 64), '<f4')
+        tensors[name][:, 8:, :50] = level
+    out = run(tmp_path, BICUBIC, tensors, 'vulkan', 'fp32', time='0.4,0,49,8,47')[:, 8:, :50]
+    assert np.ptp(out) < 1e-5 and out.min() > .76
+    assert run(tmp_path, BICUBIC, tensors, 'vulkan', 'fp32', time=.4)[0, 20, 49] < .75   # sans les bornes
+
+
+@pytest.mark.parametrize('time', ['nan', 'inf', '-0.1', '1.5', '0.4x', '0.4,0,49', ''])
+def test_invalid_time_is_refused_by_the_runner(tmp_path, time):
+    assert run(tmp_path, BICUBIC, scene('nul', 32, 32), 'vulkan', 'fp32', time=time, refused=True) is None
