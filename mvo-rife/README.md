@@ -53,6 +53,10 @@ Muxiveo : l'application retient la version la plus récente dont le contrat (`--
   qu'aux motifs répétitifs et aux textures nettes ; ailleurs (zones unies, flou de bougé), le choix linéaire est gardé.
   Là où le mélange de deux candidats décalés effacerait des lames, des barreaux ou un montant, un seul est retenu pour la
   zone : celui que d'autres confirment, jamais un candidat isolé ; le fond d'un titre incrusté garde le mélange.
+- **Images contradictoires** (mvo2) : un petit motif visible dans une seule des deux images déformées (barreaux, fenêtres,
+  gouttes) devenait gris une fois mélangé. Le mélange y penche vers l'image de la source la plus proche dans le temps ;
+  les textures à peine décalées et les zones où le réseau est sûr de lui gardent leur mélange. Sans effet à mi-chemin
+  (×2, image centrale du ×4), où aucune image n'est la plus proche. Même rendu en Vulkan et avec TensorRT, coût négligeable.
 - **Candidats plus fins** : avec un modèle à déformation bicubique (mvo2), la compensation de mouvement et le flux NVIDIA
   déplacent aussi les images en bicubique (même noyau, mêmes bornes) ; les autres modèles gardent leur rendu.
 - **Recherche de mouvement plus rapide**, à résultat égal aux arrondis près : lectures partagées entre lignes, blocs unis

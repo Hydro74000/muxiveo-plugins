@@ -1,5 +1,6 @@
 // Exécute un graphe ncnn (couches du moteur comprises) sur des tenseurs bruts float32.
 //   graph_runner PARAM BIN vulkan|cpu fp16|fp32 pack|nopack RÉPÉTITIONS nom,w,h,c,fichier… = blob,fichier…
+// MUXIVEO_BLEND_TIME : instant des couches mvo.WarpBlend (0,5 par défaut).
 // RÉPÉTITIONS > 0 : durée moyenne d'une exécution (ms) sur la sortie standard, soumises d'un bloc.
 #include <algorithm>
 #include <chrono>
@@ -31,6 +32,7 @@ int run(int argc, char** argv)
 {
     const bool vulkan = std::string(argv[3]) == "vulkan", fp16 = std::string(argv[4]) == "fp16";
     const int repeats = atoi(argv[6]);
+    if (const char* time = getenv("MUXIVEO_BLEND_TIME")) set_warp_blend_time((float)atof(time));
     ncnn::Net net;
     net.opt.num_threads = 4;
     net.opt.use_vulkan_compute = vulkan;

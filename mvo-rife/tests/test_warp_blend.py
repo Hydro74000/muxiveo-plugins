@@ -34,7 +34,8 @@ BinaryOp add 2 1 k0 k1 out0
 '''
 
 
-def run(tmp: Path, param: str, tensors: dict, device: str, precision: str, packing: str = 'pack', shape=None):
+def run(tmp: Path, param: str, tensors: dict, device: str, precision: str, packing: str = 'pack', shape=None,
+        time=None):
     if device == 'vulkan' and CPU_ONLY:
         pytest.skip('Vulkan écarté sur cette machine')
     (tmp / 'g.param').write_text(param)
@@ -45,7 +46,8 @@ def run(tmp: Path, param: str, tensors: dict, device: str, precision: str, packi
         c, h, w = data.shape
         args.append(f'{name},{w},{h},{c},{tmp / name}')
     proc = subprocess.run([RUNNER, str(tmp / 'g.param'), str(tmp / 'g.bin'), device, precision, packing, '0',
-                           *args, '=', f'out0,{tmp / "out"}'], capture_output=True, timeout=120)
+                           *args, '=', f'out0,{tmp / "out"}'], capture_output=True, timeout=120,
+                          env={**os.environ, **({} if time is None else {'MUXIVEO_BLEND_TIME': str(time)})})
     if proc.returncode == 77:
         pytest.skip('aucun GPU Vulkan')
     if proc.returncode:
@@ -60,7 +62,28 @@ def cubic(t):
     return np.stack([far(t + 1), near(t), near(1 - t), far(2 - t)])
 
 
-def expected(tensors, bicubic=True):
+def contradiction(tensors, sides, mask):
+    """Part de chaque pixel où les deux images déformées se contredisent, d'après 24 voisins et le pixel lui-même."""
+    flow, (h, w) = tensors['flow'].astype(np.float64), mask.shape
+    yy, xx = np.mgrid[:h, :w]
+    taps = [[side] for side in sides]
+    for x, y in ((3, 0), (2, 2), (5, 1), (3, 5), (7, 4), (2, 8)):
+        for dx, dy in ((x, y), (-y, x), (-x, -y), (y, -x)):
+            for s, name in enumerate(('in0', 'in1')):
+                # position bornée comme dans la couche : au-delà de trois pixels, le bord
+                px, py = np.clip(xx + flow[2 * s], -3, w + 2), np.clip(yy + flow[2 * s + 1], -3, h + 2)
+                cx = np.clip(np.floor(px + .5) + dx, 0, w - 1).astype(int)
+                cy = np.clip(np.floor(py + .5) + dy, 0, h - 1).astype(int)
+                taps[s].append(tensors[name].astype(np.float64)[:, cy, cx])
+    a, b = (np.stack(t) for t in taps)
+    ramp = lambda x, low, high: (lambda t: t * t * (3 - 2 * t))(np.clip((x - low) / (high - low), 0, 1))  # noqa: E731
+    m = 1 / (1 + np.exp(-mask))
+    relief = (a.var(0) + b.var(0)).sum(0) / 2
+    return (ramp(np.abs(sides[0] - sides[1]).max(0), .08, .2) * 4 * m * (1 - m)
+            * ramp(((a - b) ** 2).mean(0).sum(0) / (relief + 1e-5), .96, 2.24))
+
+
+def expected(tensors, bicubic=True, time=.5):
     """Référence indépendante en double précision : formule publiée de PyTorch, prises bornées une à une."""
     flow, mask = tensors['flow'].astype(np.float64), tensors['mask'][0].astype(np.float64)
     h, w = mask.shape
@@ -83,6 +106,8 @@ def expected(tensors, bicubic=True):
                 if first + i in (0, 1) and first + j in (0, 1):
                     low, high = np.minimum(low, image[:, cy, cx]), np.maximum(high, image[:, cy, cx])
         sides.append(total)
+    if time != .5:
+        mask = mask + 1.5 * np.clip((.5 - time) * 10, -1, 1) * contradiction(tensors, sides, mask)
     m = 1 / (1 + np.exp(-mask))
     return np.clip(sides[0] * m + sides[1] * (1 - m), low, high)
 
@@ -199,3 +224,61 @@ def test_wrong_shapes_are_refused(tmp_path):
     tensors = scene('nul', 32, 32)
     tensors['flow'] = tensors['flow'][:3]
     assert run(tmp_path, BICUBIC, tensors, 'cpu', 'fp32') is None
+
+
+def window(side: int):
+    """Petite fenêtre claire sur fond sombre, présente dans une seule des deux images ; masque indécis."""
+    tensors = {name: np.full((3, 64, 64), .1, dtype='<f4') for name in ('in0', 'in1')}
+    tensors[f'in{side}'][:, 26:38, 26:38] = .8
+    return tensors | {'flow': np.zeros((4, 64, 64), '<f4'), 'mask': np.zeros((1, 64, 64), '<f4')}
+
+
+@pytest.mark.parametrize('time', [.2, .4, .45, .6, .8])
+@pytest.mark.parametrize('kind', ['fin', 'hors-plage', 'sortie', 'aplats'])
+@pytest.mark.parametrize('precision', ['fp32', 'fp16'])
+def test_contradicting_images_lean_to_the_nearest(tmp_path, time, kind, precision):
+    """Penchant conforme à la référence indépendante, y compris hors du cadre."""
+    tensors = scene('fin' if kind == 'aplats' else kind, 61, 43)
+    if kind == 'aplats':   # texture peu marquée sur des niveaux différents : penchant entier par endroits
+        tensors['in0'] = (tensors['in0'] / 8 + .1).astype('<f2').astype('<f4')
+        tensors['in1'] = (tensors['in1'] / 8 + np.linspace(.1, .8, 61)).astype('<f2').astype('<f4')
+        tensors['mask'] /= 8
+    out = run(tmp_path, BICUBIC, tensors, 'vulkan', precision, time=time)
+    reference = expected(tensors, time=time)
+    assert kind != 'aplats' or np.abs(reference - expected(tensors)).max() > .1
+    assert np.abs(out - reference).max() < (6e-4 if precision == 'fp16' else 1e-4)
+
+
+def test_nothing_changes_midway(tmp_path):
+    """À mi-chemin aucune image n'est la plus proche : même image, au bit près, que sans instant."""
+    tensors = scene('fin', 61, 43)
+    assert np.array_equal(run(tmp_path, BICUBIC, tensors, 'vulkan', 'fp16', time=.5), run(tmp_path, BICUBIC, tensors, 'vulkan', 'fp16'))
+
+
+@pytest.mark.parametrize('side,time,bright', [(0, .4, True), (0, .6, False), (1, .4, False), (1, .6, True)])
+def test_one_sided_window_is_no_longer_grey(tmp_path, side, time, bright):
+    out = run(tmp_path, BICUBIC, window(side), 'vulkan', 'fp32', time=time)[0]
+    centre = out[32, 32]
+    assert centre > .65 if bright else centre < .25   # moyenne des deux images : 0,45
+    assert np.allclose(out[:16], .1)                  # rien ailleurs
+
+
+def test_swapped_images_and_time_give_the_same_image(tmp_path):
+    """Passe inversée (Ultra, TTA) : images, flux, masque et instant échangés ensemble."""
+    tensors = scene('fin', 61, 43)
+    swapped = {'in0': tensors['in1'], 'in1': tensors['in0'], 'flow': tensors['flow'][[2, 3, 0, 1]], 'mask': -tensors['mask']}
+    a = run(tmp_path, BICUBIC, tensors, 'vulkan', 'fp32', time=.4)
+    assert np.abs(a - run(tmp_path, BICUBIC, swapped, 'vulkan', 'fp32', time=.6)).max() < 1e-5
+
+
+def test_slightly_shifted_texture_keeps_its_blend(tmp_path):
+    """Texture contrastée décalée d'un pixel entre les deux images : pas une contradiction."""
+    x = np.arange(96)
+    line = .5 + .3 * np.sin(x * 2 * np.pi / 16)
+    tensors = {name: np.broadcast_to(np.roll(line, s), (3, 48, 96)).astype('<f4').copy() for s, name in enumerate(('in0', 'in1'))}
+    tensors |= {'flow': np.zeros((4, 48, 96), '<f4'), 'mask': np.zeros((1, 48, 96), '<f4')}
+    assert np.array_equal(run(tmp_path, BICUBIC, tensors, 'vulkan', 'fp32', time=.4), run(tmp_path, BICUBIC, tensors, 'vulkan', 'fp32'))
+
+
+def test_lean_is_refused_on_the_processor(tmp_path):
+    assert run(tmp_path, BICUBIC, scene('nul', 32, 32), 'cpu', 'fp32', time=.4) is None

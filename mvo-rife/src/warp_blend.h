@@ -6,5 +6,8 @@
 #include "layer.h"
 
 ncnn::Layer* WarpBlend_layer_creator(void* userdata);
+// Instant (0 : première image, 1 : seconde) des prochaines mvo.WarpBlend enregistrées par ce fil. Là où les deux
+// images déformées se contredisent, le mélange penche vers la plus proche dans le temps ; 0,5 (défaut) : aucune.
+void set_warp_blend_time(float t);
 ncnn::Layer* Clamp_layer_creator(void* userdata);
 #endif

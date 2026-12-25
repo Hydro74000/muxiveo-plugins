@@ -16,6 +16,10 @@
 #include "warp_blend.comp.hex.h"
 
 namespace {
+// Penchant vers l'image la plus proche, en logit du masque : entier jusqu'à un dixième du milieu, nul au milieu.
+const float LEAN = 1.5f;
+thread_local float blend_lean = 0.f;
+
 enum { BILINEAR = 0, BICUBIC = 1 };
 
 inline float bounded(float v, float low, float high) { return std::min(std::max(v, low), high); }
@@ -84,8 +88,8 @@ public:
 
     int forward(const std::vector<ncnn::Mat>& in, std::vector<ncnn::Mat>& out, const ncnn::Option& opt) const override
     {
-        // Flux à la moitié des images : chemin Vulkan seul, le moteur n'infère jamais sur processeur.
-        if (!valid(in) || in[2].w != in[0].w) return -1;
+        // Flux à la moitié des images, penchant vers l'image proche : chemin Vulkan seul, le moteur n'infère jamais sur processeur.
+        if (!valid(in) || in[2].w != in[0].w || blend_lean != 0.f) return -1;
         const ncnn::Mat mask = in.size() == 3 ? in[2].channel(4) : in[3].channel(0);
         const int w = in[0].w, h = in[0].h;
         out[0].create(w, h, 3, (size_t)4u, opt.blob_allocator);
@@ -142,7 +146,8 @@ public:
             || (flow.elempack != 1 && flow.elempack != 4)) return -1;
         out[0].create(in[0].w, in[0].h, 3, scalar, 1, opt.blob_vkallocator);
         if (out[0].empty()) return -100;
-        std::vector<ncnn::vk_constant_type> constants(9);
+        std::vector<ncnn::vk_constant_type> constants(10);
+        constants[9].f = blend_lean;
         constants[7].i = flow.w;
         constants[8].i = flow.h;
         constants[0].i = in[0].w;
@@ -249,6 +254,11 @@ public:
 private:
     ncnn::Pipeline* pipeline = nullptr;
 };
+}
+
+void set_warp_blend_time(float t)
+{
+    blend_lean = LEAN * bounded((0.5f - t) * 10.f, -1.f, 1.f);
 }
 
 DEFINE_LAYER_CREATOR(WarpBlend)

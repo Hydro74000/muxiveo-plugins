@@ -1607,6 +1607,7 @@ bool RifeEngine::infer_rife(ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const 
                             ncnn::VkMat& out, std::string& error, RifePass pass, uint64_t a_id, uint64_t b_id, int flip,
                             ncnn::VkMat* motion_only)
 {
+    set_warp_blend_time(t);   // passe inversée (Ultra, TTA) : instant et images inversés ensemble
     const int role = (int)pass;
     ncnn::Net& net = pass == RifePass::Extreme ? flownet_extreme : pass == RifePass::Wide ? flownet_lm : flownet;
     TrtBackend*& backend = trt[role];

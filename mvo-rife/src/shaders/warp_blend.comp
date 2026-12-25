@@ -28,6 +28,7 @@ layout (push_constant) uniform parameter
     int mask_start;     // premier élément du masque
     int flow_w;         // dimensions du flux et du masque : celles des images, ou la moitié
     int flow_h;
+    float lean;         // logit ajouté là où les deux images se contredisent ; positif : vers image0
 } p;
 
 float flow_at(int pixel, int component)
@@ -78,6 +79,43 @@ vec4 cubic(float t)
     const float u = 1.f - t;
     return vec4(-0.75f * t * u * u, (1.25f * t - 2.25f) * t * t + 1.f,
                 (1.25f * u - 2.25f) * u * u + 1.f, -0.75f * u * t * t);
+}
+
+float largest(vec3 v)
+{
+    return max(v.r, max(v.g, v.b));
+}
+
+// Contradiction des deux images déformées en ce pixel, de 0 à 1. Un petit motif visible d'un seul côté, ou inversé,
+// deviendrait gris une fois mélangé. L'écart moyen du voisinage (25 prises, rayon 8) est rapporté au relief propre des
+// images : une texture à peine décalée n'est pas une contradiction. Un masque sûr de lui est laissé tel quel.
+float contradiction(vec3 side0, vec3 side1, vec2 pos0, vec2 pos1, float logit)
+{
+    const vec3 gap = side0 - side1;
+    const float here = smoothstep(0.08f, 0.2f, largest(abs(gap)));
+    if (here == 0.f)
+        return 0.f;
+    vec3 sum0 = side0, sum1 = side1, square0 = side0 * side0, square1 = side1 * side1, gaps = gap * gap;
+    const ivec2 near0 = ivec2(floor(pos0 + 0.5f)), near1 = ivec2(floor(pos1 + 0.5f));
+    const ivec2 last = ivec2(p.w - 1, p.h - 1);
+    // Trois couronnes de huit pixels : six positions et leurs quarts de tour.
+    const ivec2 ring[6] = ivec2[6](ivec2(3, 0), ivec2(2, 2), ivec2(5, 1), ivec2(3, 5), ivec2(7, 4), ivec2(2, 8));
+    for (int k = 0; k < 24; k++)
+    {
+        const ivec2 r = ring[k / 4], turned = (k & 1) == 0 ? r : ivec2(-r.y, r.x);
+        const ivec2 step = (k & 2) == 0 ? turned : -turned;
+        const ivec2 at0 = clamp(near0 + step, ivec2(0), last), at1 = clamp(near1 + step, ivec2(0), last);
+        const vec3 a = image0(at0.y * p.w + at0.x), b = image1(at1.y * p.w + at1.x);
+        sum0 += a;
+        sum1 += b;
+        square0 += a * a;
+        square1 += b * b;
+        gaps += (a - b) * (a - b);
+    }
+    const vec3 one = vec3(1.f / 25.f);
+    const float relief = 0.5f * dot(square0 + square1 - (sum0 * sum0 + sum1 * sum1) / 25.f, one);
+    const float m = 1.f / (1.f + exp(-logit));
+    return here * 4.f * m * (1.f - m) * smoothstep(0.96f, 2.24f, dot(gaps, one) / (relief + 1e-5f));
 }
 
 void main()
@@ -138,6 +176,8 @@ void main()
         }
     }
 
+    if (p.lean != 0.f)
+        logit += p.lean * contradiction(side0, side1, pos0, pos1, logit);
     const float m = 1.f / (1.f + exp(-logit));
     const vec3 v = clamp(side0 * m + side1 * (1.f - m), lowest, highest);
     buffer_st1(top_data, at, afp(v.x));
