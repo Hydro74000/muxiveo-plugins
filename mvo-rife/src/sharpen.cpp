@@ -9,16 +9,19 @@
 
 #include "sharpen_apply.comp.hex.h"
 #include "sharpen_blur.comp.hex.h"
+#include "sharpen_force.comp.hex.h"
 #include "sharpen_hist.comp.hex.h"
 #include "sharpen_maxrgb.comp.hex.h"
 #include "sharpen_sigma.comp.hex.h"
 #include "sharpen_tensor.comp.hex.h"
+#include "sharpen_weight.comp.hex.h"
 
 namespace
 {
 const int BAND_ROWS = 512;   // image traitée par bandes : mémoire de travail indépendante de la hauteur ; multiple de 4
                              // (bande alignée sur un mot de 32 bits, quelle que soit la largeur)
-const int TENSOR_RADIUS = 8; // σ 2,0
+const int CELL_RADIUS = 4;   // lissage vertical du tenseur, en cellules de 2 px
+const float GAIN = 0.33f;    // hausse relative du détail par unité de force (mesurée : 0,29–0,40)
 
 ncnn::VkMat extent(int w, int h)
 {
@@ -52,9 +55,9 @@ inline uint64_t mix64(uint64_t z)
 
 SharpenStage::~SharpenStage()
 {
-    for (ncnn::Pipeline* p : {p_blur, p_tensor, p_hist, p_sigma, p_maxrgb, p_apply})
+    for (ncnn::Pipeline* p : {p_blur, p_tensor, p_weight, p_force, p_hist, p_sigma, p_maxrgb, p_apply})
         delete p;
-    for (ncnn::VkMat* m : {&out_host, &g1, &tensor, &tiles, &maxrgb, &hist, &sigma})
+    for (ncnn::VkMat* m : {&out_host, &g1, &tensor, &weights, &maxrgb, &hist, &sigma, &force_tmp, &force, &own})
         m->release();
     delete blobs;
     delete host;
@@ -75,12 +78,14 @@ ncnn::Pipeline* SharpenStage::make_pipeline(const char* data, int size, int lx, 
     return p;
 }
 
-bool SharpenStage::init(ncnn::VulkanDevice* device, const FrameFormat& f, const ColorParams& c, double k, std::string& error)
+bool SharpenStage::init(ncnn::VulkanDevice* device, const FrameFormat& f, const ColorParams& c, double k, double k_top,
+                        std::string& error)
 {
     vkdev = device;
     fmt = f;
     color = c;
     strength = (float)k;
+    top = (float)k_top;
     opt.use_vulkan_compute = true;
     opt.use_fp16_packed = opt.use_fp16_storage = opt.use_fp16_arithmetic = opt.use_int8_storage = false;
     blobs = new ncnn::VkBlobAllocator(vkdev);
@@ -90,17 +95,19 @@ bool SharpenStage::init(ncnn::VulkanDevice* device, const FrameFormat& f, const 
 
     p_blur = make_pipeline(sharpen_blur_comp_data, sizeof(sharpen_blur_comp_data), 8, 8);
     p_tensor = make_pipeline(sharpen_tensor_comp_data, sizeof(sharpen_tensor_comp_data), 8, 8);
+    p_weight = make_pipeline(sharpen_weight_comp_data, sizeof(sharpen_weight_comp_data), 8, 8);
+    p_force = make_pipeline(sharpen_force_comp_data, sizeof(sharpen_force_comp_data), 8, 8);
     p_hist = make_pipeline(sharpen_hist_comp_data, sizeof(sharpen_hist_comp_data), 16, 16);
     p_sigma = make_pipeline(sharpen_sigma_comp_data, sizeof(sharpen_sigma_comp_data), 1, 1);
     p_maxrgb = make_pipeline(sharpen_maxrgb_comp_data, sizeof(sharpen_maxrgb_comp_data), 8, 8);
     p_apply = make_pipeline(sharpen_apply_comp_data, sizeof(sharpen_apply_comp_data), 8, 8);
-    if (!p_blur || !p_tensor || !p_hist || !p_sigma || !p_maxrgb || !p_apply)
+    if (!p_blur || !p_tensor || !p_weight || !p_force || !p_hist || !p_sigma || !p_maxrgb || !p_apply)
     {
         error = "compilation des shaders de netteté impossible";
         return false;
     }
-    // ces deux passes partagent la mémoire d'un groupe de 8 × 8 exactement ; ncnn l'agrandit si un sous-groupe le dépasse
-    for (const ncnn::Pipeline* p : {p_blur, p_tensor})
+    // ces passes partagent la mémoire d'un groupe de 8 × 8 exactement ; ncnn l'agrandit si un sous-groupe le dépasse
+    for (const ncnn::Pipeline* p : {p_blur, p_tensor, p_weight})
         if (p->local_size_x() != 8 || p->local_size_y() != 8)
         {
             error = "taille de groupe de calcul non prise en charge par la netteté sur ce GPU";
@@ -112,13 +119,17 @@ bool SharpenStage::init(ncnn::VulkanDevice* device, const FrameFormat& f, const 
     band = std::min(BAND_ROWS, h);
     auto rows = [&](int margin) { return std::min(h, band + 2 * margin); };
     out_host.create(words, (size_t)4u, 1, host);
-    g1.create(w * rows(TENSOR_RADIUS + 1), (size_t)4u, 1, blobs);
-    tensor.create(w * rows(TENSOR_RADIUS) * 3, (size_t)4u, 1, blobs);
-    tiles.create((w + 7) / 8 * ((rows(TENSOR_RADIUS) + 7) / 8), (size_t)4u, 1, blobs);
+    const int hw = (w + 1) / 2, hh = (h + 1) / 2;
+    g1.create((w + 1) / 2 * h, (size_t)4u, 1, blobs);
+    tensor.create(hw * std::min(hh, band / 2 + 2 * CELL_RADIUS) * 3, (size_t)4u, 1, blobs);
+    weights.create(hw * hh, (size_t)4u, 1, blobs);
+    force_tmp.create(blocks() * 2, (size_t)4u, 1, blobs);
+    force.create(blocks(), (size_t)4u, 1, blobs);
+    own.create(detail_words(), (size_t)4u, 1, blobs);
     maxrgb.create(w * rows(1), (size_t)4u, 1, blobs);
     hist.create(512, (size_t)4u, 1, blobs);
     sigma.create(4, (size_t)4u, 1, blobs);
-    for (const ncnn::VkMat* m : {&out_host, &g1, &tensor, &tiles, &maxrgb, &hist, &sigma})
+    for (const ncnn::VkMat* m : {&out_host, &g1, &tensor, &weights, &maxrgb, &hist, &sigma, &force_tmp, &force, &own})
         if (m->empty())
         {
             error = "mémoire GPU insuffisante pour la netteté";
@@ -132,7 +143,8 @@ bool SharpenStage::init(ncnn::VulkanDevice* device, const FrameFormat& f, const 
     return true;
 }
 
-void SharpenStage::record(ncnn::VkCompute& cmd, const ncnn::VkMat& raw, const ncnn::VkMat& dst)
+void SharpenStage::record(ncnn::VkCompute& cmd, const ncnn::VkMat& raw, const ncnn::VkMat& dst, const ncnn::VkMat* detail,
+                          const ncnn::VkMat* before, const ncnn::VkMat* after, float t)
 {
     using Constants = std::vector<ncnn::vk_constant_type>;
     const int w = fmt.width, h = fmt.height;
@@ -148,50 +160,94 @@ void SharpenStage::record(ncnn::VkCompute& cmd, const ncnn::VkMat& raw, const nc
     const int mode_y = fmt.sub_y == 1 ? 0 : (color.siting == ChromaSiting::TopLeft ? 1 : 2);
     const float s = (color.full_range ? maxcode : 219.f * shift) / 876.f;  // échelle des seuils absolus
 
+    const int hist_step = w >= 1280 ? 2 : 1;   // médiane sur un pixel sur quatre : assez d'échantillons
     auto sigma_pass = [&](int mode) {
         Constants k(4);
         k[0].i = mode;
-        k[1].i = w >= 3 && h >= 3 ? (w - 2) * (h - 2) : 0;
+        k[1].i = w >= 3 && h >= 3 ? (hist_step == 2 ? ((w - 2) / 2) * ((h - 2) / 2) : (w - 2) * (h - 2)) : 0;
         k[2].f = s / 8.f;
         k[3].f = s;
         cmd.record_pipeline(p_sigma, {hist, sigma}, k, extent(1, 1));
     };
     sigma_pass(0);
     {
-        Constants k(5);
+        Constants k(6);
         k[0].i = w;
         k[1].i = h;
         k[2].i = bytes;
         k[3].f = s / 8.f;
-        k[4].i = (int)(p_hist->local_size_x() * p_hist->local_size_y());
+        k[4].i = hist_step;
+        k[5].i = (int)(p_hist->local_size_x() * p_hist->local_size_y());
         cmd.record_pipeline(p_hist, {raw, hist}, k, extent((w + 3) / 4, (h + 3) / 4));
     }
     sigma_pass(1);
 
+    const int stride = (w + 1) / 2, hw = (w + 1) / 2, hh = (h + 1) / 2, bw = (w + 15) / 16, bh = (h + 15) / 16;
+    const float g_scale = 65535.f / maxcode, g_unit = maxcode / 65535.f;
+    const bool adaptive = before && after;
+    const ncnn::VkMat& sheet = detail ? *detail : own;
+    {
+        Constants k(7);
+        k[0].i = w;
+        k[1].i = h;
+        k[2].i = bytes;
+        k[3].i = 0;
+        k[4].i = h;
+        k[5].f = g_scale;
+        k[6].i = stride;
+        cmd.record_pipeline(p_blur, {raw, g1}, k, extent(w, h));
+    }
+    for (int y = 0; y < hh; y += band / 2)
+    {
+        const Rows out{y, std::min(band / 2, hh - y)}, rt = widen(out, CELL_RADIUS, hh);
+        {
+            Constants k(7);
+            k[0].i = w;
+            k[1].i = h;
+            k[2].i = stride;
+            k[3].i = hw;
+            k[4].i = rt.first;
+            k[5].i = rt.count;
+            k[6].f = g_unit;
+            cmd.record_pipeline(p_tensor, {g1, tensor}, k, extent(hw, rt.count));
+        }
+        Constants k(13);
+        k[0].i = w;
+        k[1].i = h;
+        k[2].i = stride;
+        k[3].i = hw;
+        k[4].i = hh;
+        k[5].i = rt.first;
+        k[6].i = out.first;
+        k[7].i = out.count;
+        k[8].i = bytes;
+        k[9].i = bw;
+        k[10].i = detail || adaptive ? bw * bh : 0;
+        k[11].f = g_unit;
+        k[12].f = s;
+        cmd.record_pipeline(p_weight, {tensor, g1, raw, sigma, weights, sheet}, k, extent((hw + 7) / 8 * 8, (out.count + 7) / 8 * 8));
+    }
+    if (adaptive)
+        for (int mode = 0; mode < 2; mode++)
+        {
+            Constants k(8);
+            k[0].i = mode;
+            k[1].i = bw;
+            k[2].i = bh;
+            k[3].f = t;
+            k[4].f = strength;
+            k[5].f = top;
+            k[6].f = GAIN;
+            k[7].f = s;
+            cmd.record_pipeline(p_force, {*before, *after, sheet, force_tmp, force}, k, extent(bw, bh));
+        }
+    if (dst.empty())
+        return;
+
     for (int y = 0; y < h; y += band)
     {
         const Rows out{y, std::min(band, h - y)};
-        const Rows rt = widen(out, TENSOR_RADIUS, h), rg = widen(out, TENSOR_RADIUS + 1, h),
-                   rm = widen(out, 1, h);
-        {
-            Constants k(5);
-            k[0].i = w;
-            k[1].i = h;
-            k[2].i = bytes;
-            k[3].i = rg.first;
-            k[4].i = rg.count;
-            cmd.record_pipeline(p_blur, {raw, g1}, k, extent(w, rg.count));
-        }
-        {
-            Constants k(6);
-            k[0].i = w;
-            k[1].i = h;
-            k[2].i = rg.first;
-            k[3].i = rt.first;
-            k[4].i = rt.count;
-            k[5].i = (w + 7) / 8;
-            cmd.record_pipeline(p_tensor, {g1, tensor, sigma, tiles}, k, extent(w, rt.count));
-        }
+        const Rows rm = widen(out, 1, h);
         {
             Constants k(15);
             k[0].i = w;
@@ -215,7 +271,7 @@ void SharpenStage::record(ncnn::VkCompute& cmd, const ncnn::VkMat& raw, const nc
         const int64_t first = (int64_t)out.first * w / per_word,
                       last = ((int64_t)(out.first + out.count) * w + per_word - 1) / per_word;
         const int dispatch_w = std::max(1, (w + per_word - 1) / per_word);
-        Constants k(24);
+        Constants k(25);
         k[0].i = w;
         k[1].i = h;
         k[2].i = fmt.chroma_width();
@@ -225,22 +281,23 @@ void SharpenStage::record(ncnn::VkCompute& cmd, const ncnn::VkMat& raw, const nc
         k[6].i = mode_y;
         k[7].i = out.first;
         k[8].i = out.count;
-        k[9].i = rg.first;
-        k[10].i = rt.first;
-        k[11].i = rm.first;
-        k[12].i = dispatch_w;
-        k[13].f = y_off;
-        k[14].f = y_scale;
-        k[15].f = c_off;
-        k[16].f = c_scale;
-        k[17].f = color.kr;
-        k[18].f = color.kb;
-        k[19].f = strength;
-        k[20].f = s;
+        k[9].i = stride;
+        k[10].i = hw;
+        k[11].i = hh;
+        k[12].i = rm.first;
+        k[13].i = dispatch_w;
+        k[14].f = y_off;
+        k[15].f = y_scale;
+        k[16].f = c_off;
+        k[17].f = c_scale;
+        k[18].f = color.kr;
+        k[19].f = color.kb;
+        k[20].f = strength;
         k[21].f = maxcode;
-        k[22].i = rt.count;
-        k[23].i = (w + 7) / 8;
-        cmd.record_pipeline(p_apply, {raw, g1, tensor, maxrgb, sigma, dst, tiles}, k,
+        k[22].f = g_unit;
+        k[23].i = adaptive ? bw : 0;
+        k[24].i = bh;
+        cmd.record_pipeline(p_apply, {raw, g1, weights, maxrgb, force, dst}, k,
                             extent(dispatch_w, (int)((last - first + dispatch_w - 1) / dispatch_w)));
     }
 }

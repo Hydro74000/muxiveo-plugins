@@ -1,0 +1,52 @@
+// Muxiveo — Netteté adaptative : force de chaque bloc de 16 × 16 px d'une image interpolée, pour rendre le détail moyen de
+// ses deux images d'origine accentuées à la force de base. Énergies lissées (σ 4 blocs) ; fond fixe laissé à la base.
+// mode 0 : lissage horizontal, mode 1 : lissage vertical et force.
+
+#version 450
+
+layout (binding = 0) readonly buffer a_blob { float da[]; };
+layout (binding = 1) readonly buffer b_blob { float db[]; };
+layout (binding = 2) readonly buffer o_blob { float dout[]; };
+layout (binding = 3) buffer tmp_blob { vec2 tmp[]; };
+layout (binding = 4) writeonly buffer k_blob { float force[]; };
+
+layout (push_constant) uniform parameter
+{
+    int mode;
+    int bw;
+    int bh;
+    float t;
+    float base;
+    float top;
+    float gain;       // hausse relative du détail par unité de force
+    float s;
+} p;
+
+const float K[13] = float[13](0.099908358, 0.096834501, 0.088168817, 0.075414785, 0.060597482, 0.045741379, 0.032435495, 0.021606698, 0.013521126, 0.0079486599, 0.0043896669, 0.0022773292, 0.0011098816);
+
+void main()
+{
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    if (x >= p.bw || y >= p.bh)
+        return;
+    int n = p.bw * p.bh, o = y * p.bw + x;
+    vec2 e = vec2(0.0);
+    for (int i = -12; i <= 12; i++)
+    {
+        int q = p.mode == 0 ? y * p.bw + clamp(x + i, 0, p.bw - 1) : clamp(y + i, 0, p.bh - 1) * p.bw + x;
+        e += K[abs(i)] * (p.mode == 0 ? vec2(mix(da[1 + q], db[1 + q], p.t), dout[1 + q]) : tmp[q]);
+    }
+    if (p.mode == 0)
+    {
+        tmp[o] = e;
+        return;
+    }
+    float move = 0.0;
+    for (int i = 0; i < 16; i++)
+        move += abs(da[1 + n + o * 16 + i] - db[1 + n + o * 16 + i]);
+    move /= 16.0 * da[0];
+    float eps = 1e-4 * p.s * p.s;
+    float k = (sqrt((e.x + eps) / (e.y + eps)) * (1.0 + p.gain * p.base) - 1.0) / p.gain;
+    force[o] = p.base + smoothstep(0.8, 2.0, move) * (clamp(k, p.base, p.top) - p.base);
+}

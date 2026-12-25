@@ -1,0 +1,86 @@
+// Muxiveo — Netteté : lissage vertical du tenseur, poids w = cohérence × contraste par cellule de 2 × 2 px. Dans la même
+// passe, relevé du groupe (bloc de 16 × 16 px) : énergie de détail moyenne w · d² et luma lissée réduite par 4.
+
+#version 450
+
+layout (binding = 0) readonly buffer t_blob { float t_data[]; };
+layout (binding = 1) readonly buffer g_blob { uint g_data[]; };
+layout (binding = 2) readonly buffer raw_blob { uint raw_data[]; };
+layout (binding = 3) readonly buffer sigma_blob { float sigma[]; };
+layout (binding = 4) writeonly buffer w_blob { float w_data[]; };
+layout (binding = 5) writeonly buffer detail_blob { float detail[]; };   // σn, puis énergies, puis 16 lumas par bloc
+
+layout (push_constant) uniform parameter
+{
+    int w;
+    int h;
+    int stride;
+    int hw;
+    int hh;
+    int t_row0;
+    int row0;         // multiple de 8
+    int rows;
+    int bytes_per_sample;
+    int blocks_w;
+    int blocks;       // 0 : pas de relevé
+    float g_unit;
+    float s;
+} p;
+
+shared vec3 s_t[8 * 16];
+shared vec2 s_e[64];   // énergie, luma lissée
+
+const float K[5] = float[5](0.41213100, 0.24170960, 0.048760678, 0.0033834737, 0.000080755683);
+
+void main()
+{
+    int n0 = int(gl_LocalInvocationIndex);
+    int x0 = int(gl_WorkGroupID.x) * 8;
+    int y0 = p.row0 + int(gl_WorkGroupID.y) * 8;
+    for (int n = n0; n < 8 * 16; n += 64)
+    {
+        int y = y0 - 4 + n / 8;
+        y = y < 0 ? min(-1 - y, p.hh - 1) : (y >= p.hh ? max(2 * p.hh - 1 - y, 0) : y);
+        int o = ((y - p.t_row0) * p.hw + min(x0 + n % 8, p.hw - 1)) * 3;
+        s_t[n] = vec3(t_data[o], t_data[o + 1], t_data[o + 2]);
+    }
+    barrier();
+    int lx = n0 % 8, ly = n0 / 8;
+    int x = min(x0 + lx, p.hw - 1), y = min(y0 + ly, p.hh - 1);
+    int c = (ly + 4) * 8 + lx;
+    vec3 j = K[0] * s_t[c];
+    for (int i = 1; i <= 4; i++)
+        j += K[i] * (s_t[c - 8 * i] + s_t[c + 8 * i]);
+    float tr = j.x + j.y;
+    float half_diff = (j.x - j.y) * 0.5;
+    float dl = sqrt(half_diff * half_diff + j.z * j.z);
+    float coherence = 2.0 * dl / (tr + 1e-6 * p.s * p.s);
+    float contrast = sqrt(max(tr * 0.5 + dl, 0.0)) / sigma[0];
+    float weight = smoothstep(0.20, 0.55, coherence) * smoothstep(2.5, 6.0, contrast);
+    if (x0 + lx < p.hw && y0 + ly < p.hh)
+        w_data[y * p.hw + x] = weight;
+    if (p.blocks == 0)
+        return;
+    int px = min(2 * x, p.w - 1), py = min(2 * y, p.h - 1), idx = py * p.w + px;
+    uint gw = g_data[py * p.stride + (px >> 1)];
+    float g = float((px & 1) == 0 ? (gw & 0xffffu) : (gw >> 16)) * p.g_unit;
+    float v = p.bytes_per_sample == 2 ? float((raw_data[idx >> 1] >> (16 * (idx & 1))) & 0xffffu)
+                                      : float((raw_data[idx >> 2] >> (8 * (idx & 3))) & 0xffu);
+    s_e[n0] = vec2(weight * (v - g) * (v - g), g);
+    barrier();
+    int block = int(gl_WorkGroupID.x) + (y0 >> 3) * p.blocks_w;
+    if (n0 < 16)
+    {
+        int o = (n0 / 4) * 16 + (n0 % 4) * 2;
+        detail[1 + p.blocks + block * 16 + n0] = 0.25 * (s_e[o].y + s_e[o + 1].y + s_e[o + 8].y + s_e[o + 9].y);
+    }
+    if (n0 == 0)
+    {
+        float e = 0.0;
+        for (int i = 0; i < 64; i++)
+            e += s_e[i].x;
+        detail[1 + block] = e / 64.0;
+        if (block == 0)
+            detail[0] = sigma[0];
+    }
+}

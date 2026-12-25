@@ -82,12 +82,14 @@ struct GpuFrame
 {
     ncnn::VkMat rgb;
     ncnn::VkMat lum[4];   // pyramide de luminance 1, 1/2, 1/4, 1/8 (moteurs MC / hybride)
+    ncnn::VkMat detail;   // relevé de la netteté adaptative (SharpenStage::record)
     uint64_t id = 0;      // numéro d'envoi : identifie la paire (cache du champ de vecteurs)
     bool ready = false;
 
     void reset()
     {
         rgb.release();
+        detail.release();
         for (ncnn::VkMat& l : lum)
             l.release();
         id = 0;
@@ -235,9 +237,12 @@ private:
     std::vector<ncnn::VkMat> out_ring;
     int out_slot = -1;
     SharpenStage* sharpen = nullptr;
+    const GpuFrame *pair_a = nullptr, *pair_b = nullptr;   // trames de l'interpolation en cours (netteté adaptative)
+    float pair_t = 0.5f;
     ncnn::VkAllocator* in_alloc = nullptr;
     std::vector<ncnn::VkMat> in_ring;
     bool upload_impl(const uint8_t* frame, int slot, GpuFrame& out, std::string& error, int sharp_slot);
+    void record_output(ncnn::VkCompute& cmd, const ncnn::VkMat& src, int slot);
     bool convert_and_download(ncnn::VkCompute& cmd, const ncnn::VkMat& rgb, uint8_t* dst, std::string& error);
     bool record_timestep(ncnn::VkCompute& cmd, float t, int w, int h, ncnn::VkMat& timestep, std::string& error);
     bool record_network(ncnn::Net& net, ncnn::VkCompute& cmd, const ncnn::VkMat& in0, const ncnn::VkMat& in1,

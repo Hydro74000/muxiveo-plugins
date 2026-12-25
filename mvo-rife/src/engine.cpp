@@ -1449,10 +1449,32 @@ bool RifeEngine::upload_impl(const uint8_t* frame, int slot, GpuFrame& out, std:
 
     std::unique_lock<std::mutex> held;   // tampons de la netteté : jusqu'à la fin de l'exécution
     const bool sharpening = sharpen && sharp_slot >= 0;
-    if (sharpening)
+    const bool detailing = sharpen && sharpen->adaptive();
+    if (detailing)
+    {
+        out.detail.create(sharpen->detail_words(), (size_t)4u, 1, blob_vkallocator);
+        if (out.detail.empty())
+        {
+            error = "allocation mémoire GPU impossible (netteté)";
+            return false;
+        }
+    }
+    if (sharpening || detailing)
     {
         held = sharpen->lock();
-        sharpen->record(cmd, raw_gpu, out_ring[sharp_slot]);
+        ncnn::VkMat luma;
+        if (sharpening)
+        {
+            luma.create((int)((fmt.luma_samples() * fmt.bytes_per_sample + 3) / 4), (size_t)4u, 1, blob_vkallocator);
+            if (luma.empty())
+            {
+                error = "allocation mémoire GPU impossible (netteté)";
+                return false;
+            }
+        }
+        sharpen->record(cmd, raw_gpu, luma, detailing ? &out.detail : nullptr);
+        if (sharpening)
+            record_output(cmd, luma, sharp_slot);
     }
 
     if (cmd.submit_and_wait() != 0)
@@ -1823,6 +1845,14 @@ bool RifeEngine::record_ending(const ncnn::Layer* ending, ncnn::VkCompute& cmd, 
 bool RifeEngine::interpolate(const GpuFrame& a, const GpuFrame& b, float t, uint8_t* dst, std::string& error,
                              const std::function<void()>& before_mc)
 {
+    struct Pair   // trames connues de la netteté le temps de cette interpolation seulement
+    {
+        RifeEngine& e;
+        ~Pair() { e.pair_a = e.pair_b = nullptr; }
+    } pair{*this};
+    pair_a = &a;
+    pair_b = &b;
+    pair_t = t;
     if (sel_stats_a != a.id || sel_stats_b != b.id)
     {
         // La paire précédente ne doit pas retenir ses grandes cartes pendant le réseau suivant.
@@ -2731,6 +2761,17 @@ bool RifeEngine::roundtrip(const GpuFrame& a, uint8_t* dst, std::string& error)
     return convert_and_download(cmd, a.rgb, dst, error);
 }
 
+// Trame (ou luma seule) vers l'anneau de sortie, d'un bloc : l'écriture directe par un shader coûtait jusqu'à 1 ms en 4K.
+void RifeEngine::record_output(ncnn::VkCompute& cmd, const ncnn::VkMat& src, int slot)
+{
+    ncnn::VkMat dst = out_ring[slot];
+    dst.w = src.w;
+    dst.cstep = src.cstep;
+    ncnn::Option o = opt;
+    o.blob_vkallocator = out_alloc;
+    cmd.record_clone(src, dst, o);
+}
+
 bool RifeEngine::convert_and_download(ncnn::VkCompute& cmd, const ncnn::VkMat& out_rgb, uint8_t* dst, std::string& error)
 {
     ncnn::Option o = opt;
@@ -2742,11 +2783,12 @@ bool RifeEngine::convert_and_download(ncnn::VkCompute& cmd, const ncnn::VkMat& o
 
     ncnn::VkMat yuvf;
     yuvf.create((int)fmt.total_samples(), (size_t)4u, 1, blob_vkallocator);
-    ncnn::VkMat packed;
+    ncnn::VkMat packed, sharp;
     const bool sharpening = sharpen && out_slot >= 0;
-    if (out_slot < 0 || sharpening)
-        packed.create(words, (size_t)4u, 1, blob_vkallocator);
-    if (yuvf.empty() || ((out_slot < 0 || sharpening) && packed.empty()))
+    packed.create(words, (size_t)4u, 1, blob_vkallocator);
+    if (sharpening)
+        sharp.create(words, (size_t)4u, 1, blob_vkallocator);
+    if (yuvf.empty() || packed.empty() || (sharpening && sharp.empty()))
     {
         error = "allocation mémoire GPU impossible (download)";
         return false;
@@ -2811,12 +2853,16 @@ bool RifeEngine::convert_and_download(ncnn::VkCompute& cmd, const ncnn::VkMat& o
         const int luma_words = (int)((fmt.luma_samples() + per_word - 1) / per_word);
         held = sharpen->lock();
         pack(packed, 0);
-        sharpen->record(cmd, packed, out_ring[slot]);
+        const bool adaptive = sharpen->adaptive() && pair_a && !pair_a->detail.empty() && !pair_b->detail.empty();
+        sharpen->record(cmd, packed, sharp, nullptr, adaptive ? &pair_a->detail : nullptr,
+                        adaptive ? &pair_b->detail : nullptr, pair_t);
         if (luma_words < words)
-            pack(out_ring[slot], luma_words);
+            pack(sharp, luma_words);
     }
     else
-        pack(slot >= 0 ? out_ring[slot] : packed, 0);
+        pack(packed, 0);
+    if (slot >= 0)
+        record_output(cmd, sharpening ? sharp : packed, slot);
 
     if (slot >= 0)
     {

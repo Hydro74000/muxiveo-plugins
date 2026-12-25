@@ -12,6 +12,7 @@ layout (push_constant) uniform parameter
     int h;
     int bytes_per_sample;
     float bin_width;
+    int step;         // 2 : un pixel sur deux dans chaque sens
     int group_size;   // invocations par groupe, fixées par ncnn (gl_WorkGroupSize ne le rend pas toujours)
 } p;
 
@@ -41,6 +42,8 @@ void main()
         {
             int x = x0 + i;
             int y = y0 + j;
+            if (p.step == 2 && ((x | y) & 1) != 0)
+                continue;
             if (x < 1 || y < 1 || x > p.w - 2 || y > p.h - 2)
                 continue;
             int o = y * p.w + x;

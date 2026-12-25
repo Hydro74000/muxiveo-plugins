@@ -22,7 +22,8 @@ public:
     SharpenStage(const SharpenStage&) = delete;
     SharpenStage& operator=(const SharpenStage&) = delete;
 
-    bool init(ncnn::VulkanDevice* device, const FrameFormat& fmt, const ColorParams& color, double strength, std::string& error);
+    bool init(ncnn::VulkanDevice* device, const FrameFormat& fmt, const ColorParams& color, double strength, double top,
+              std::string& error);
     // src et dst : trames complètes (padded_frame_bytes), distinctes ; src n'est jamais modifiée.
     bool process(const uint8_t* src, uint8_t* dst, std::string& error);
 
@@ -30,9 +31,15 @@ public:
     // aller-retour par la mémoire centrale. Tampons de travail partagés avec process() : garder `lock()` de
     // l'enregistrement jusqu'à la fin de l'exécution de `cmd`.
     std::unique_lock<std::mutex> lock() { return std::unique_lock<std::mutex>(busy); }
-    void record(ncnn::VkCompute& cmd, const ncnn::VkMat& raw, const ncnn::VkMat& dst);
+    // `detail` : relevé de cette trame (detail_words mots), écrit si demandé. `before` et `after` : relevés des deux trames
+    // d'origine d'une image interpolée à l'instant t ; la force suit alors leur détail. `dst` vide : relevé seul.
+    void record(ncnn::VkCompute& cmd, const ncnn::VkMat& raw, const ncnn::VkMat& dst, const ncnn::VkMat* detail = nullptr,
+                const ncnn::VkMat* before = nullptr, const ncnn::VkMat* after = nullptr, float t = 0.5f);
+    bool adaptive() const { return top > strength; }
+    int detail_words() const { return 1 + 17 * blocks(); }
 
 private:
+    int blocks() const { return ((fmt.width + 15) / 16) * ((fmt.height + 15) / 16); }
     ncnn::Pipeline* make_pipeline(const char* data, int size, int lx, int ly);
 
     std::mutex busy;
@@ -43,12 +50,12 @@ private:
     ncnn::Option opt;
     FrameFormat fmt;
     ColorParams color;
-    float strength = 0.f;
+    float strength = 0.f, top = 0.f;
     int band = 0;
-    ncnn::Pipeline *p_blur = nullptr, *p_tensor = nullptr, *p_hist = nullptr, *p_sigma = nullptr, *p_maxrgb = nullptr,
-                   *p_apply = nullptr;
+    ncnn::Pipeline *p_blur = nullptr, *p_tensor = nullptr, *p_weight = nullptr, *p_force = nullptr, *p_hist = nullptr,
+                   *p_sigma = nullptr, *p_maxrgb = nullptr, *p_apply = nullptr;
     ncnn::VkMat out_host;                        // tampon visible du CPU
-    ncnn::VkMat g1, tensor, tiles, maxrgb, hist, sigma;
+    ncnn::VkMat g1, tensor, weights, maxrgb, hist, sigma, force_tmp, force, own;
 };
 
 // Profondeur de travail (--work-depth 16) : trame 10 bits 4:2:0 montée en 16 bits sur place, avant tous les traitements.

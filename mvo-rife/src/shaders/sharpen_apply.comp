@@ -1,16 +1,15 @@
-// Muxiveo — Netteté : y' = clamp(y + k · w · d, min 3×3, max 3×3), d = y − G(y, σ 1,0), w = cohérence × contraste du
-// tenseur de structure (lissage vertical σ 2,0 fait ici), puis garde HDR : le code retenu est le plus grand dont le
+// Muxiveo — Netteté : y' = clamp(y + k · w · d, min 3×3, max 3×3), d = y − G(y, σ 1,0), w = poids de
+// sharpen_weight, k = force constante ou carte de sharpen_force, puis garde HDR : le code retenu est le plus grand dont le
 // maxRGB reste sous le maximum 3×3 de la trame d'origine, moins un code PQ 16 bits. Un mot de 32 bits par invocation.
 
 #version 450
 
 layout (binding = 0) readonly buffer raw_blob { uint raw_data[]; };
-layout (binding = 1) readonly buffer g_blob { float g_data[]; };
-layout (binding = 2) readonly buffer t_blob { float t_data[]; };
+layout (binding = 1) readonly buffer g_blob { uint g_data[]; };
+layout (binding = 2) readonly buffer w_blob { float w_data[]; };
 layout (binding = 3) readonly buffer m_blob { uint m_data[]; };
-layout (binding = 4) readonly buffer sigma_blob { float sigma[]; };
+layout (binding = 4) readonly buffer k_blob { float force[]; };   // une force par bloc de 16 × 16 px (blocks_w > 0)
 layout (binding = 5) writeonly buffer dst_blob { uint dst_data[]; };
-layout (binding = 6) readonly buffer tile_blob { uint tile_data[]; };
 
 layout (push_constant) uniform parameter
 {
@@ -23,8 +22,9 @@ layout (push_constant) uniform parameter
     int mode_y;
     int row0;         // bande écrite
     int rows;
-    int g_row0;
-    int t_row0;
+    int stride;
+    int hw;
+    int hh;
     int m_row0;
     int dispatch_w;
     float y_off;
@@ -34,14 +34,11 @@ layout (push_constant) uniform parameter
     float kr;
     float kb;
     float strength;
-    float s;
     float maxcode;
-    int t_rows;
-    int tiles_w;
+    float g_unit;
+    int blocks_w;
+    int blocks_h;
 } p;
-
-const float K[9] = float[9](0.19947465, 0.17603576, 0.12098749, 0.06475993, 0.026995959, 0.008764304, 0.002215963,
-                            0.00043634904, 0.00006691629);
 
 int fetch(int idx)
 {
@@ -52,26 +49,6 @@ int fetch(int idx)
     }
     uint word = raw_data[idx >> 2];
     return int((word >> (8 * (idx & 3))) & 0xffu);
-}
-
-int mirror(int i, int n)
-{
-    if (n > 16)   // cas courant, sans division : |i| < 2 (n − 1), les rayons ne dépassant pas 8
-    {
-        i = abs(i);
-        return i >= n ? 2 * (n - 1) - i : i;
-    }
-    if (n == 1)
-        return 0;
-    int period = 2 * (n - 1);
-    i = abs(i) % period;   // % d'un entier négatif : résultat indéfini en GLSL
-    return i >= n ? period - i : i;
-}
-
-vec3 tensor(int x, int y)
-{
-    int o = ((y - p.t_row0) * p.w + x) * 3;
-    return vec3(t_data[o], t_data[o + 1], t_data[o + 2]);
 }
 
 void tap(int x, int mode, int n, out int a, out int b, out float f)
@@ -146,15 +123,23 @@ int guard(int x, int y, int q0, int qc)
     return lo;
 }
 
-// faux : gradient sous le seuil de contraste sur toute la colonne du lissage vertical, donc poids nul
-bool contrasted(int x, int y)
+// cartes interpolées entre les centres de leurs mailles (2 px, 16 px)
+float weight_at(int x, int y)
 {
-    int a = max(y - 8 - p.t_row0, 0) >> 3;
-    int b = min(y + 8 - p.t_row0, p.t_rows - 1) >> 3;
-    for (int t = a; t <= b; t++)
-        if (tile_data[t * p.tiles_w + (x >> 3)] != 0u)
-            return true;
-    return false;
+    int xa = x >> 1, ya = y >> 1;
+    int xb = clamp(xa + ((x & 1) * 2 - 1), 0, p.hw - 1), yb = clamp(ya + ((y & 1) * 2 - 1), 0, p.hh - 1);
+    return 0.0625 * (9.0 * w_data[ya * p.hw + xa] + 3.0 * (w_data[ya * p.hw + xb] + w_data[yb * p.hw + xa]) + w_data[yb * p.hw + xb]);
+}
+
+float force_at(int x, int y)
+{
+    if (p.blocks_w == 0)
+        return p.strength;
+    vec2 c = clamp((vec2(x, y) + 0.5) / 16.0 - 0.5, vec2(0.0), vec2(p.blocks_w - 1, p.blocks_h - 1));
+    ivec2 a = ivec2(c), b = min(a + 1, ivec2(p.blocks_w - 1, p.blocks_h - 1));
+    vec2 f = c - vec2(a);
+    return mix(mix(force[a.y * p.blocks_w + a.x], force[a.y * p.blocks_w + b.x], f.x),
+               mix(force[b.y * p.blocks_w + a.x], force[b.y * p.blocks_w + b.x], f.x), f.y);
 }
 
 uint sharpened(int idx)
@@ -164,20 +149,11 @@ uint sharpened(int idx)
         return uint(q0);
     int y = idx / p.w;
     int x = idx - y * p.w;
-    if (!contrasted(x, y))
-        return uint(q0);
-    float d = float(q0) - g_data[(y - p.g_row0) * p.w + x];
-    vec3 j = K[0] * tensor(x, y);
-    for (int i = 1; i <= 8; i++)
-        j += K[i] * (tensor(x, mirror(y - i, p.h)) + tensor(x, mirror(y + i, p.h)));
-    float tr = j.x + j.y;
-    float half_diff = (j.x - j.y) * 0.5;
-    float dl = sqrt(half_diff * half_diff + j.z * j.z);
-    float coherence = 2.0 * dl / (tr + 1e-6 * p.s * p.s);
-    float contrast = sqrt(max(tr * 0.5 + dl, 0.0)) / sigma[0];
-    float weight = smoothstep(0.20, 0.55, coherence) * smoothstep(2.5, 6.0, contrast);
+    float weight = weight_at(x, y);
     if (weight <= 0.0)
         return uint(q0);
+    uint gw = g_data[y * p.stride + (x >> 1)];
+    float d = float(q0) - float((x & 1) == 0 ? (gw & 0xffffu) : (gw >> 16)) * p.g_unit;
     int lo = q0;
     int hi = q0;
     for (int b = max(y - 1, 0); b <= min(y + 1, p.h - 1); b++)
@@ -187,7 +163,7 @@ uint sharpened(int idx)
             lo = min(lo, v);
             hi = max(hi, v);
         }
-    float ys = clamp(float(q0) + p.strength * (weight * d), float(lo), float(hi));
+    float ys = clamp(float(q0) + force_at(x, y) * (weight * d), float(lo), float(hi));
     int qc = int(clamp(floor(ys + 0.5), 0.0, p.maxcode));
     return uint(qc > q0 ? guard(x, y, q0, qc) : qc);
 }

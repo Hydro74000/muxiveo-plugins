@@ -93,7 +93,7 @@ set(MUXIVEO_RIFE_SHADERS
     nv_flow nv_splat nv_warp sel_stats sel_pairs sel_net sel_weights sel_firm sel_blend zone_cells zone_index zone_blend
     net_input residual_add warp_blend unit_clamp
     restore_yuv_to_rgb restore_luma_area restore_resize restore_assemble restore_tile restore_rgb_to_yuv_aa restore_copy restore_fixed16 restore_median_luma restore_flow_compose
-    sharpen_blur sharpen_tensor sharpen_hist sharpen_sigma sharpen_maxrgb sharpen_apply
+    sharpen_blur sharpen_tensor sharpen_weight sharpen_force sharpen_hist sharpen_sigma sharpen_maxrgb sharpen_apply
 )
 set(SHADER_HEADERS)
 foreach(shader ${MUXIVEO_RIFE_SHADERS})

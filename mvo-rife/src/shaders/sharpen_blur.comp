@@ -1,10 +1,10 @@
-// Muxiveo — Netteté : G(y, σ 1,0) séparable, rayon 4, bords en miroir sans répétition.
+// Muxiveo — Netteté : G(y, σ 1,0) séparable, rayon 4, bords en miroir sans répétition ; deux valeurs de 16 bits par mot.
 // Chaque groupe 8 × 8 lit une fois ses 16 × 16 échantillons, puis lisse les lignes et les colonnes en mémoire partagée.
 
 #version 450
 
 layout (binding = 0) readonly buffer raw_blob { uint raw_data[]; };
-layout (binding = 1) writeonly buffer dst_blob { float dst_data[]; };
+layout (binding = 1) writeonly buffer dst_blob { uint dst_data[]; };
 
 layout (push_constant) uniform parameter
 {
@@ -13,6 +13,8 @@ layout (push_constant) uniform parameter
     int bytes_per_sample;
     int dst_row0;   // première ligne écrite
     int dst_rows;
+    float g_scale;    // codes → 16 bits
+    int stride;       // mots de 32 bits par ligne
 } p;
 
 shared float s_y[16 * 16];
@@ -66,11 +68,16 @@ void main()
     barrier();
     int x = int(gl_GlobalInvocationID.x);
     int r = int(gl_GlobalInvocationID.y);
-    if (x >= p.w || r >= p.dst_rows)
+    if (x >= p.w || r >= p.dst_rows || (x & 1) != 0)
         return;
-    int c = (r - r0 + 4) * 8 + x - x0;
-    float s = K[0] * s_h[c];
-    for (int i = 1; i <= 4; i++)
-        s += K[i] * (s_h[c - 8 * i] + s_h[c + 8 * i]);
-    dst_data[r * p.w + x] = s;
+    uint word = 0u;
+    for (int e = 0; e < 2; e++)
+    {
+        int c = (r - r0 + 4) * 8 + x - x0 + e;
+        float s = K[0] * s_h[c];
+        for (int i = 1; i <= 4; i++)
+            s += K[i] * (s_h[c - 8 * i] + s_h[c + 8 * i]);
+        word |= uint(clamp(s * p.g_scale + 0.5, 0.0, 65535.0)) << (16 * e);
+    }
+    dst_data[(p.dst_row0 + r) * p.stride + (x >> 1)] = word;
 }

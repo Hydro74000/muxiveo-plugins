@@ -93,6 +93,7 @@ def _pattern(w: int, h: int, depth: int, full: bool, seed: int = 0, shift: float
     (322, 1102, 10, True, "center", 2.0),   # trois bandes, largeur non multiple de 4
     (322, 1102, 8, False, "left", 2.0),
     (640, 360, 8, True, "topleft", 1.5),
+    (1282, 270, 10, False, "topleft", 1.0),   # histogramme d'un pixel sur quatre, hauteur non multiple de 4
 ])
 def test_matches_the_oracle(w, h, depth, full, siting, k):
     y, u, v = _pattern(w, h, depth, full)
@@ -154,6 +155,44 @@ def test_every_emitted_frame_is_sharpened_and_nothing_else_changes():
         delta = np.abs(q.astype(np.int64) - oracle.apply(oracle.prepare(fmt, y, u, v), 2.0))
         assert np.percentile(delta, 99.9) <= 1 and delta.max() <= 2
     assert _run(clip, 10, *common, "--sharpen", "2").stdout == sharp
+
+
+def _blurred(w: int, h: int, i: int, still: bool = False) -> Planes:
+    """Texture fine en mouvement d'un pixel et demi par image, sur la moitié droite seulement si `still`."""
+    y, x = np.mgrid[0:h, 0:w].astype(np.float64)
+    moved = x + np.where((x > w / 2) | (not still), 1.5 * i, 0.0)
+    luma = np.rint(500 + 180 * np.sin(moved / 2.1 + y / 9) + 90 * np.sin(moved / 11)).astype(np.int64)
+    c = np.full((h // 2, w // 2), 512)
+    return luma, c, c
+
+
+@needs_oracle
+@pytest.mark.parametrize("w,h,factor,still", [(640, 368, "2", False), (322, 214, "5/2", False), (640, 368, "2", True)])
+def test_adaptive_strength_matches_the_oracle(w, h, factor, still):
+    """Images d'origine à la force de base ; images interpolées à la force qui rend leur détail, fond fixe à la base."""
+    base, top, n = 0.25, 2.0, 4
+    clip = [_blurred(w, h, i, still) for i in range(n)]
+    common = ("--factor", factor, "--range", "limited", "--chroma-loc", "topleft", "--scene-threshold", "0")
+    _, plain = _frames(_run(clip, 10, *common).stdout, w, h, 10)
+    sharp = _run(clip, 10, *common, "--sharpen", str(base), "--sharpen-max", str(top)).stdout
+    assert _run(clip, 10, *common, "--sharpen", str(base), "--sharpen-max", str(top)).stdout == sharp
+    _, out = _frames(sharp, w, h, 10)
+    _, fixed = _frames(_run(clip, 10, *common, "--sharpen", str(base)).stdout, w, h, 10)
+    fmt, step, raised = oracle.Fmt(w, h), {"2": 0.5, "5/2": 0.4}[factor], 0.0
+    for j, ((y, u, v), (q, qu, qv)) in enumerate(zip(plain, out)):
+        i, t = divmod(round(j * step, 6), 1)
+        i = int(i)
+        assert (qu == u).all() and (qv == v).all()
+        if t == 0 or i + 1 >= n:
+            assert (q == fixed[j][0]).all()
+            continue
+        k = oracle.force_map(fmt, clip[i][0], clip[i + 1][0], y, t, base, top)
+        raised = max(raised, float(k.max()))
+        delta = np.abs(q.astype(np.int64) - oracle.apply(oracle.prepare(fmt, y, u, v), k))
+        assert np.percentile(delta, 99.9) <= 1 and delta.max() <= 2, (j, delta.max(), (delta > 0).mean())
+        if still:
+            assert (q[:, :w // 2 - 32] == fixed[j][0][:, :w // 2 - 32]).all()
+    assert raised > (1.2 if still else 2) * base     # le mouvement a bien ramolli l'image interpolée
 
 
 def _grid(depth10: np.ndarray, full_luma: bool) -> np.ndarray:
@@ -263,6 +302,8 @@ def test_refused_combinations():
     assert b"10 bits 4:2:0" in _run([frame], 8, "--factor", "1", "--output-depth", "8", code=1).stderr
     assert _run([frame], 8, "--factor", "1", "--output-depth", "10", code=1).stderr
     assert _run([frame], 8, "--factor", "1", "--sharpen", "5", code=1).stderr
+    for wrong in (("--sharpen-max", "1"), ("--sharpen", "1", "--sharpen-max", "0.5"), ("--sharpen", "1", "--sharpen-max", "5")):
+        assert b"--sharpen" in _run([frame], 8, "--factor", "1", *wrong, code=1).stderr
     assert b"10 bits 4:2:0" in _run([frame], 8, "--factor", "1", "--work-depth", "16", code=1).stderr
     assert _run([frame], 8, "--factor", "1", "--work-depth", "12", code=1).stderr
     ten = _pattern(64, 64, 10, False)

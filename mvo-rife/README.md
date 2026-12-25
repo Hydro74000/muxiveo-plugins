@@ -16,6 +16,9 @@ Muxiveo : l'application retient la version la plus récente dont le contrat (`--
   le débruitage et l'interpolation. Elle agit sur les contours et les textures orientées, reconnus par un tenseur de
   structure, et épargne le grain isolé et les aplats ; elle ne dépasse jamais les valeurs extrêmes du voisinage 3 × 3
   (pas de halo) ni, en HDR, le pic de ce voisinage. U et V inchangés. Utilisable seule (`--factor 1`), sans réseau.
+- **Netteté adaptative** (`--sharpen-max <k>`, avec `--sharpen`) : une image interpolée est plus molle que le film, plus ou
+  moins selon le mouvement. La force y monte par zone de 16 px, de `--sharpen` jusqu'à `k`, pour rendre le détail moyen de
+  ses deux images d'origine accentuées ; un fond fixe et les images d'origine restent à la force de base.
 - **Sortie 8 bits unique** (`--output-depth 8`, entrée 10 bits 4:2:0) : tous les traitements restent en 10 bits, la
   réduction tramée est faite une seule fois, à l'écriture. Les codes venant d'une source 8 bits montée en 10 bits sont
   rendus exactement. Les statistiques de lumière portent sur les trames écrites.

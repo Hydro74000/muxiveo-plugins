@@ -391,6 +391,7 @@ struct Options
     std::string restore_model;            // dossier des graphes (défaut : <exe>/restore-models/r2 ou r2q)
     double restore_sharpen = 0.0;          // contre-accentuage temporel après le dosage (0 : aucun)
     double sharpen = 0.0;                  // netteté de toutes les trames produites (0 : aucune)
+    double sharpen_max = 0.0;              // plafond de la force adaptée des images interpolées (0 : force constante)
     int output_depth = 0;                  // 8 : réduction unique à l'écriture (0 : profondeur d'entrée)
     int work_depth = 0;                    // 16 : traitements en 16 bits (0 : profondeur d'entrée)
     std::string restore_dither = "auto";  // auto (±1 code) | off | 8 (±1 pas 8 bits : sortie 10 bits vers un encodeur 8 bits)
@@ -455,6 +456,8 @@ static void print_usage(FILE* fp)
             "  --sharpen <k>           netteté de la luma de toutes les trames produites, après l'interpolation (]0 ; 4], défaut :\n"
             "                          aucune) : contours accentués, grain épargné, pic HDR jamais dépassé ; possible seule avec\n"
             "                          --factor 1\n"
+            "  --sharpen-max <k>       netteté adaptative des images interpolées : la force monte par zone, de --sharpen à <k> (≤ 4),\n"
+            "                          pour rendre le détail de leurs deux images d'origine (défaut : force constante)\n"
             "  --output-depth <n>      8 : trames 10 bits 4:2:0 réduites à 8 bits une seule fois, à l'écriture, avec tramage\n"
             "  --work-depth <n>        16 : trames 10 bits 4:2:0 traitées en 16 bits d'un bout à l'autre (aucun arrondi entre\n"
             "                          Restauration, interpolation et netteté), réduites une seule fois, à l'écriture\n"
@@ -614,6 +617,10 @@ static bool parse_args(const std::vector<std::string>& args, Options& o, std::st
                 return false;
             }
             o.restore_dither = v;
+        }
+        else if (a == "--sharpen-max")
+        {
+            if (!value(v) || !parse_double_option(a, v, 0.0, 4.0, o.sharpen_max, error)) return false;
         }
         else if (a == "--sharpen")
         {
@@ -821,7 +828,7 @@ static int print_capabilities(const Options& o, const fs::path& exe_dir)
         "fp32", "feature-cache", "feature-cache-reserve", "tta", "engine", "trt-plugin", "trt-cache", "backend", "nvof", "large-motion", "selector",
         "selector-weights", "ultra", "padding", "threads", "allow-interlaced", "progress-interval", "quiet", "verbose",
         "list-gpus", "capabilities", "version", "restore", "restore-animation", "restore-fast", "restore-model",
-        "restore-dither", "transfer", "restore-tile", "frame-statistics", "source-statistics", "watchdog", "scene-marks", "restore-sharpen", "sharpen", "output-depth", "work-depth"};
+        "restore-dither", "transfer", "restore-tile", "frame-statistics", "source-statistics", "watchdog", "scene-marks", "restore-sharpen", "sharpen", "sharpen-max", "output-depth", "work-depth"};
     std::vector<std::string> models;
     std::error_code ec;
     for (fs::directory_iterator it(exe_dir / "rife-models", ec), end; !ec && it != end; it.increment(ec))
@@ -1309,6 +1316,11 @@ static int run(const Options& o, const fs::path& exe_dir)
 
     // Netteté : dernier traitement de l'image, dans un fil dédié entre l'interpolation et l'écriture
     const bool sharpening = o.sharpen > 0.0;
+    if (o.sharpen_max > 0.0 && (!sharpening || o.sharpen_max < o.sharpen))
+    {
+        fprintf(stderr, "error: --sharpen-max exige --sharpen, d'une force au plus égale\n");
+        return EXIT_USAGE;
+    }
     SharpenStage sharpen_stage;
     if (sharpening)
     {
@@ -1329,13 +1341,18 @@ static int run(const Options& o, const fs::path& exe_dir)
             fprintf(stderr, "error: %s\n", why.c_str());
             return EXIT_GPU;
         }
-        if (!sharpen_stage.init(ncnn::get_gpu_device(gpu_index), fmt, color, o.sharpen, error))
+        if (!sharpen_stage.init(ncnn::get_gpu_device(gpu_index), fmt, color, o.sharpen, o.sharpen_max, error))
         {
             fprintf(stderr, "error: %s\n", error.c_str());
             return EXIT_GPU;
         }
         if (!o.quiet)
-            fprintf(stderr, "info: netteté : force %g | GPU %s\n", o.sharpen, ncnn::get_gpu_info(gpu_index).device_name());
+        {
+            char range[48] = "";
+            if (o.sharpen_max > o.sharpen)
+                snprintf(range, sizeof range, " à %g sur les images interpolées", o.sharpen_max);
+            fprintf(stderr, "info: netteté : force %g%s | GPU %s\n", o.sharpen, range, ncnn::get_gpu_info(gpu_index).device_name());
+        }
     }
 
     FrameFormat out_fmt = fmt;
@@ -1437,6 +1454,8 @@ static int run(const Options& o, const fs::path& exe_dir)
         async_out = !o.roundtrip && engine.enable_output_ring(OUT_SLOTS, ring_error);
         if (sharpening && async_out)
             engine.set_sharpen(&sharpen_stage);
+        else if (sharpen_stage.adaptive())
+            fprintf(stderr, "warning: netteté adaptative indisponible (%s), force constante %g\n", ring_error.c_str(), o.sharpen);
         async_in = !o.roundtrip && engine.enable_input_ring(IN_SLOTS, ring_error);
         // mode rapide avec sélecteur et TTA : images réduites partout, la moyenne des variantes les suppose
         if (large_motion || (engine.halved() && o.engine == "hybrid" && o.large_motion == "auto" && !(use_selector && o.tta > 1)))
