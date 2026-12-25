@@ -143,7 +143,9 @@ CutVerdict SceneCutDetector::push(Thumbnail t, double mafd)
             match = pair_match(prev_, t);
         if (match >= 0.0 && match <= 1.0 - LIKELY_DROP)
         {
-            const double before = before_.y.empty() ? -1.0 : pair_match(before_, prev_);
+            // première paire du flux : aucun plan connu avant elle, la suivante décide (départ en pleine action)
+            const bool first = before_.y.empty();
+            const double before = first ? match : pair_match(before_, prev_);
             const double drop = (before < 0.0 ? 1.0 : before) - match;
             v.cut = drop >= SURE_DROP || (drop >= LIKELY_DROP && jump >= LIKELY_JUMP);
             if (!v.cut && match <= 1.0 - SURE_DROP)

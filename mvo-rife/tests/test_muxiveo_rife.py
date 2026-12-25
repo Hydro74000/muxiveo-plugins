@@ -264,6 +264,15 @@ def test_scene_cut_after_an_unsteady_shot() -> None:
     assert cuts == [(True, True), (False, False)]
 
 
+def test_first_pair_is_judged_with_the_next_one() -> None:
+    """Flux qui commence en pleine action : aucune coupe à la première paire ; vraie coupe dès la deuxième image : vue."""
+    still = _dark_pan(1, frames=1)[0]
+    unsteady = [still, *(_blend(still, _dark_pan(10 + i, frames=1)[0]) for i in range(4))]
+    for images, marks in ((unsteady, []), (unsteady[:2], []), ([still, *_dark_pan(2, frames=4)], [2])):
+        proc = _run_verbose(_y4m_of(images), "--matrix", "bt709", "--scene-marks")
+        assert _marked_frames(proc.stdout)[1] == marks, proc.stderr.decode()
+
+
 def _marked_frames(data: bytes) -> tuple[list[bytes], list[int]]:
     """Trames 480 × 272 4:2:0 8 bits et rangs de celles que le moteur marque comme début de plan."""
     size, at, frames, marks = 480 * 272 * 3 // 2, data.index(b"\n") + 1, [], []
