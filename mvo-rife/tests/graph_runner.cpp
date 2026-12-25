@@ -34,11 +34,19 @@ int run(int argc, char** argv)
     const int repeats = atoi(argv[6]);
     if (const char* text = getenv("MUXIVEO_BLEND_TIME"))
     {
-        float t = -1.f;
-        int visible[4], used = 0;
-        const int read = sscanf(text, "%f%n,%d,%d,%d,%d%n", &t, &used, visible, visible + 1, visible + 2, visible + 3, &used);
-        if ((read != 1 && read != 5) || text[used] || !(t >= 0.f && t <= 1.f)) return 2;
-        set_warp_blend_time(t, read == 5 ? visible : nullptr);
+        int visible[4], count = 0;
+        char* end = nullptr;
+        const double t = strtod(text, &end);
+        if (end == text || !(t >= 0. && t <= 1.)) return 2;
+        for (; count < 4 && *end == ','; count++)
+        {
+            const char* from = end + 1;
+            const long long value = strtoll(from, &end, 10);
+            if (end == from || value < 0 || value > 65535) return 2;
+            visible[count] = (int)value;
+        }
+        if (*end || (count != 0 && count != 4)) return 2;
+        set_warp_blend_time((float)t, count ? visible : nullptr);
     }
     ncnn::Net net;
     net.opt.num_threads = 4;

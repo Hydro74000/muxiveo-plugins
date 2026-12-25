@@ -1171,7 +1171,9 @@ mvo.WarpBlend blend 4 1 a0 in1 flow mask out0 0=1
                     "--factor", "4", *extra)
     assert proc.returncode == 0, proc.stderr.decode()
     near = 1 / (1 + math.exp(-1.5))
-    for frame, share in zip(parse_y4m(proc.stdout).frames[1:4], (near, .5, 1 - near)):
+    frames = parse_y4m(proc.stdout).frames
+    assert len(frames) == 8
+    for frame, share in zip(frames[1:4], (near, .5, 1 - near)):
         luma = np.frombuffer(frame, "<u2", width * height).astype(int)
         assert np.abs(luma - (share * high + (1 - share) * low)).max() <= 2
 

@@ -73,9 +73,9 @@ def contradiction(tensors, sides, mask, visible=None):
     flow, (h, w) = tensors['flow'].astype(np.float64), mask.shape
     left, right, top, bottom = visible or (0, w - 1, 0, h - 1)
     yy, xx = np.mgrid[:h, :w]
-    around = [(s * a, t * b) for a, b in ((2, 2), (5, 2), (2, 5), (6, 6)) for s in (1, -1) for t in (1, -1)]
+    around = [(0, 0)] + [(s * a, t * b) for a, b in ((2, 2), (5, 2), (2, 5), (6, 6)) for s in (1, -1) for t in (1, -1)]
     around += [(d * r, 0) for d in (1, -1) for r in (3, 8)] + [(0, d * r) for d in (1, -1) for r in (3, 8)]
-    taps = [[side] for side in sides]
+    taps = [[], []]
     for dx, dy in around:
         for s, name in enumerate(('in0', 'in1')):
             image = tensors[name].astype(np.float64)
@@ -89,7 +89,8 @@ def contradiction(tensors, sides, mask, visible=None):
     ramp = lambda x, low, high: (lambda t: t * t * (3 - 2 * t))(np.clip((x - low) / (high - low), 0, 1))  # noqa: E731
     m = 1 / (1 + np.exp(-mask))
     relief = (a.var(0) + b.var(0)).sum(0) / 2
-    return (ramp(np.abs(sides[0] - sides[1]).max(0), .08, .2) * 4 * m * (1 - m)
+    gap = np.minimum(np.abs(sides[0] - sides[1]).max(0), np.abs(a[0] - b[0]).max(0))
+    return (ramp(gap, .08, .2) * 4 * m * (1 - m)
             * ramp(((a - b) ** 2).mean(0).sum(0) / (relief + 1e-5), .96, 2.24))
 
 
@@ -329,6 +330,17 @@ def test_padding_does_not_weaken_the_lean(tmp_path):
     assert run(tmp_path, BICUBIC, tensors, 'vulkan', 'fp32', time=.4)[0, 20, 49] < .75   # sans les bornes
 
 
-@pytest.mark.parametrize('time', ['nan', 'inf', '-0.1', '1.5', '0.4x', '0.4,0,49', ''])
+def test_padding_is_not_a_contradiction(tmp_path):
+    """Même aplat dans les deux images, flux d'un demi-pixel vers le remplissage : aucun penchant."""
+    tensors = {'flow': np.zeros((4, 48, 64), '<f4'), 'mask': np.zeros((1, 48, 64), '<f4')}
+    tensors['flow'][0] = .5
+    for name in ('in0', 'in1'):
+        tensors[name] = np.zeros((3, 48, 64), '<f4')
+        tensors[name][:, :, :50] = .8
+    lean, middle = (run(tmp_path, BICUBIC, tensors, 'vulkan', 'fp32', time=f'{t},0,49,0,47') for t in (.4, .5))
+    assert middle[0, 20, 49] < .7 and np.array_equal(lean[:, :, :50], middle[:, :, :50])
+
+
+@pytest.mark.parametrize('time', ['nan', 'inf', '-0.1', '1.5', '1.00000001', '0.4x', '0.4,0,49', '0.4,4294967296,49,0,31', ''])
 def test_invalid_time_is_refused_by_the_runner(tmp_path, time):
     assert run(tmp_path, BICUBIC, scene('nul', 32, 32), 'vulkan', 'fp32', time=time, refused=True) is None
