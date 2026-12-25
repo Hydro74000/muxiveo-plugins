@@ -209,7 +209,7 @@ public:
     bool interpolate(const GpuFrame& a, const GpuFrame& b, float t, uint8_t* dst, std::string& error,
                      const std::function<void()>& before_mc = {});
 
-    // Sortie différée : anneau de tampons visibles du CPU où le shader d'empaquetage écrit directement l'image ; la
+    // Sortie différée : anneau de tampons visibles du CPU où l'image empaquetée est copiée ; la
     // copie vers la trame de sortie se fait ensuite dans un autre fil, pendant le calcul de l'image suivante.
     // set_output_slot(s) avant interpolate (dst ignoré) ; output_slot(s) lisible dès le retour d'interpolate.
     bool enable_output_ring(int slots, std::string& error);

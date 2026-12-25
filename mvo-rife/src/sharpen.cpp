@@ -20,6 +20,7 @@ namespace
 {
 const int BAND_ROWS = 512;   // image traitée par bandes : mémoire de travail indépendante de la hauteur ; multiple de 4
                              // (bande alignée sur un mot de 32 bits, quelle que soit la largeur)
+const int CELL_ROWS = BAND_ROWS / 2;   // lignes de cellules par bande : multiple de 8 (groupes entiers)
 const int CELL_RADIUS = 4;   // lissage vertical du tenseur, en cellules de 2 px
 const float GAIN = 0.33f;    // hausse relative du détail par unité de force (mesurée : 0,29–0,40)
 
@@ -121,7 +122,7 @@ bool SharpenStage::init(ncnn::VulkanDevice* device, const FrameFormat& f, const 
     out_host.create(words, (size_t)4u, 1, host);
     const int hw = (w + 1) / 2, hh = (h + 1) / 2;
     g1.create((w + 1) / 2 * h, (size_t)4u, 1, blobs);
-    tensor.create(hw * std::min(hh, band / 2 + 2 * CELL_RADIUS) * 3, (size_t)4u, 1, blobs);
+    tensor.create(hw * std::min(hh, CELL_ROWS + 2 * CELL_RADIUS) * 3, (size_t)4u, 1, blobs);
     weights.create(hw * hh, (size_t)4u, 1, blobs);
     force_tmp.create(blocks() * 2, (size_t)4u, 1, blobs);
     force.create(blocks(), (size_t)4u, 1, blobs);
@@ -197,9 +198,9 @@ void SharpenStage::record(ncnn::VkCompute& cmd, const ncnn::VkMat& raw, const nc
         k[6].i = stride;
         cmd.record_pipeline(p_blur, {raw, g1}, k, extent(w, h));
     }
-    for (int y = 0; y < hh; y += band / 2)
+    for (int y = 0; y < hh; y += CELL_ROWS)
     {
-        const Rows out{y, std::min(band / 2, hh - y)}, rt = widen(out, CELL_RADIUS, hh);
+        const Rows out{y, std::min(CELL_ROWS, hh - y)}, rt = widen(out, CELL_RADIUS, hh);
         {
             Constants k(7);
             k[0].i = w;

@@ -45,7 +45,7 @@ void main()
     float move = 0.0;
     for (int i = 0; i < 16; i++)
         move += abs(da[1 + n + o * 16 + i] - db[1 + n + o * 16 + i]);
-    move /= 16.0 * da[0];
+    move /= 8.0 * (da[0] + db[0]);
     float eps = 1e-4 * p.s * p.s;
     float k = (sqrt((e.x + eps) / (e.y + eps)) * (1.0 + p.gain * p.base) - 1.0) / p.gain;
     force[o] = p.base + smoothstep(0.8, 2.0, move) * (clamp(k, p.base, p.top) - p.base);

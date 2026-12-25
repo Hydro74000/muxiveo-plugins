@@ -94,6 +94,8 @@ def noise_sigma(q: np.ndarray, s: float) -> float:
     bins = np.minimum((a / np.float32(width)).astype(np.int64), 511)
     hist = np.bincount(bins.ravel(), minlength=512)
     n = a.size
+    if n == 0:
+        return 0.5 * s
     k = -(-n // 2)
     cum = np.cumsum(hist)
     b = int(np.searchsorted(cum, k))
@@ -106,7 +108,8 @@ def weight(y: np.ndarray, s: float, sn: float, top: int) -> tuple[np.ndarray, np
     """Poids w par cellule de 2 × 2 px et G(y, 1,0), arrondi à 16 bits (réutilisé pour la bande)."""
     g1 = (np.floor(np.clip(gauss(y, SIGMA_A) * (65535 / top) + 0.5, 0, 65535)) * (top / 65535)).astype(np.float32)
     k, r = _kernel(SIGMA_T), len(_kernel(SIGMA_T)) // 2
-    p = np.pad(g1, ((1, 1), (2 * r + 1, 2 * r + 1)), mode="edge")   # à gauche et à droite : cellules sur G prolongé
+    even = np.pad(g1, ((0, g1.shape[0] % 2), (0, g1.shape[1] % 2)), mode="edge")   # dimension impaire : bord prolongé
+    p = np.pad(even, ((1, 1), (2 * r + 1, 2 * r + 1)), mode="edge")   # sur les côtés : cellules sur G prolongé
     gx = (p[1:-1, 2:] - p[1:-1, :-2]) / np.float32(2)
     gy = (p[2:, 1:-1] - p[:-2, 1:-1]) / np.float32(2)
 
@@ -167,7 +170,7 @@ def force_map(fmt: Fmt, before: np.ndarray, after: np.ndarray, y: np.ndarray, t:
     ratio = np.sqrt((smooth(a.energy + (b.energy - a.energy) * t) + eps) / (smooth(o.energy) + eps))
     wanted = np.clip((ratio * (1 + GAIN * base) - 1) / GAIN, base, top)
     bh, bw = o.energy.shape
-    move = np.abs(a.luma - b.luma).reshape(bh, 4, bw, 4).mean((1, 3)) / a.sn
+    move = np.abs(a.luma - b.luma).reshape(bh, 4, bw, 4).mean((1, 3)) / ((a.sn + b.sn) / 2)
     return upsample((base + smoothstep(0.8, 2.0, move) * (wanted - base)).astype(np.float32), 16, *y.shape)
 
 
@@ -199,7 +202,7 @@ class MaxRGB:
             c_off, c_scale = np.float32(128) * sc, np.float32(1) / (np.float32(224) * sc)
         h, w = fmt.height, fmt.width
         ch, cw = u.shape
-        sub_y, sub_x = h // ch, w // cw
+        sub_y, sub_x = -(-h // ch), -(-w // cw)
         tya, tyb, tyw = _taps(h, ch, sub_y, fmt.siting == "topleft")
         txa, txb, txw = _taps(w, cw, sub_x, fmt.siting != "center")
 

@@ -51,13 +51,14 @@ def _y4m(frames: list[Planes], depth: int) -> bytes:
 def _frames(data: bytes, w: int, h: int, depth: int) -> tuple[bytes, list[Planes]]:
     head, _, rest = data.partition(b"\n")
     dtype, size = ("<u2", 2) if depth > 8 else ("u1", 1)
-    n, c = w * h, w * h // 4
+    cw, ch = (w + 1) // 2, (h + 1) // 2
+    n, c = w * h, cw * ch
     step = 6 + (n + 2 * c) * size
     assert len(rest) % step == 0
     out = []
     for i in range(0, len(rest), step):
         a = np.frombuffer(rest[i + 6:i + step], dtype)
-        out.append((a[:n].reshape(h, w), a[n:n + c].reshape(h // 2, w // 2), a[n + c:].reshape(h // 2, w // 2)))
+        out.append((a[:n].reshape(h, w), a[n:n + c].reshape(ch, cw), a[n + c:].reshape(ch, cw)))
     return head, out
 
 
@@ -79,7 +80,7 @@ def _pattern(w: int, h: int, depth: int, full: bool, seed: int = 0, shift: float
     v += np.where((x // 96 + y // 96) % 3 == 0, 0.25, 0.0) - np.where((x // 96 + y // 96) % 3 == 1, 0.2, 0.0)
     v += rng.normal(0, 0.004, v.shape)
     luma = np.clip(np.rint(lo + np.clip(v, 0, 1) * (hi - lo)), lo, hi).astype(np.int64)
-    cy, cx = np.mgrid[0:h // 2, 0:w // 2]
+    cy, cx = np.mgrid[0:(h + 1) // 2, 0:(w + 1) // 2]
     mid, amp = (top + 1) // 2, (top + 1) * 3 // 8
     u = np.clip(np.rint(mid + amp * np.sin(cx / 17) * np.cos(cy / 23)), 0, top).astype(np.int64)
     c = np.clip(np.rint(mid + amp * np.cos(cx / 29 + cy / 19)), 0, top).astype(np.int64)
@@ -93,6 +94,8 @@ def _pattern(w: int, h: int, depth: int, full: bool, seed: int = 0, shift: float
     (322, 1102, 10, True, "center", 2.0),   # trois bandes, largeur non multiple de 4
     (322, 1102, 8, False, "left", 2.0),
     (640, 360, 8, True, "topleft", 1.5),
+    (322, 514, 10, False, "left", 2.0),       # dernière bande d'une seule ligne de cellules
+    (321, 215, 10, False, "left", 2.0),       # dimensions impaires
     (1282, 270, 10, False, "topleft", 1.0),   # histogramme d'un pixel sur quatre, hauteur non multiple de 4
 ])
 def test_matches_the_oracle(w, h, depth, full, siting, k):
@@ -121,8 +124,9 @@ def test_first_frame_is_deterministic():
 
 
 def test_flat_and_tiny_frames_are_unchanged():
-    for w, h in ((64, 64), (2, 2), (16, 2), (2, 16)):
-        flat = (np.full((h, w), 500), np.full((h // 2, w // 2), 512), np.full((h // 2, w // 2), 600))
+    for w, h in ((64, 64), (2, 2), (16, 2), (2, 16), (64, 1), (1, 64), (1280, 3)):
+        flat = (np.full((h, w), 500), np.full(((h + 1) // 2, (w + 1) // 2), 512),
+                np.full(((h + 1) // 2, (w + 1) // 2), 600))
         r = _run([flat], 10, "--factor", "1", "--sharpen", "4")
         _, [out] = _frames(r.stdout, w, h, 10)
         assert all((a == b).all() for a, b in zip(out, flat))
@@ -162,12 +166,13 @@ def _blurred(w: int, h: int, i: int, still: bool = False) -> Planes:
     y, x = np.mgrid[0:h, 0:w].astype(np.float64)
     moved = x + np.where((x > w / 2) | (not still), 1.5 * i, 0.0)
     luma = np.rint(500 + 180 * np.sin(moved / 2.1 + y / 9) + 90 * np.sin(moved / 11)).astype(np.int64)
-    c = np.full((h // 2, w // 2), 512)
+    c = np.full(((h + 1) // 2, (w + 1) // 2), 512)
     return luma, c, c
 
 
 @needs_oracle
-@pytest.mark.parametrize("w,h,factor,still", [(640, 368, "2", False), (322, 214, "5/2", False), (640, 368, "2", True)])
+@pytest.mark.parametrize("w,h,factor,still", [
+    (640, 368, "2", False), (322, 214, "5/2", False), (640, 368, "2", True), (322, 514, "2", False), (321, 215, "2", False)])
 def test_adaptive_strength_matches_the_oracle(w, h, factor, still):
     """Images d'origine à la force de base ; images interpolées à la force qui rend leur détail, fond fixe à la base."""
     base, top, n = 0.25, 2.0, 4
@@ -178,6 +183,7 @@ def test_adaptive_strength_matches_the_oracle(w, h, factor, still):
     assert _run(clip, 10, *common, "--sharpen", str(base), "--sharpen-max", str(top)).stdout == sharp
     _, out = _frames(sharp, w, h, 10)
     _, fixed = _frames(_run(clip, 10, *common, "--sharpen", str(base)).stdout, w, h, 10)
+    assert len(plain) == len(out) == len(fixed) == {"2": 8, "5/2": 10}[factor]
     fmt, step, raised = oracle.Fmt(w, h), {"2": 0.5, "5/2": 0.4}[factor], 0.0
     for j, ((y, u, v), (q, qu, qv)) in enumerate(zip(plain, out)):
         i, t = divmod(round(j * step, 6), 1)

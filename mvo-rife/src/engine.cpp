@@ -2788,7 +2788,8 @@ bool RifeEngine::convert_and_download(ncnn::VkCompute& cmd, const ncnn::VkMat& o
     packed.create(words, (size_t)4u, 1, blob_vkallocator);
     if (sharpening)
         sharp.create(words, (size_t)4u, 1, blob_vkallocator);
-    if (yuvf.empty() || packed.empty() || (sharpening && sharp.empty()))
+    const bool direct = packed.empty() && !sharpening && out_slot >= 0;   // mémoire GPU juste : écrit dans l'anneau
+    if (yuvf.empty() || (packed.empty() && !direct) || (sharpening && sharp.empty()))
     {
         error = "allocation mémoire GPU impossible (download)";
         return false;
@@ -2823,7 +2824,7 @@ bool RifeEngine::convert_and_download(ncnn::VkCompute& cmd, const ncnn::VkMat& o
         cmd.record_pipeline(pipeline_rgb_to_yuv, bindings, constants, dispatcher);
     }
 
-    // sortie différée : empaquetage écrit directement dans le tampon de l'anneau (mémoire visible du CPU)
+    // sortie différée : image empaquetée puis copiée dans le tampon de l'anneau (mémoire visible du CPU)
     const int slot = out_slot;
     out_slot = -1;
     auto pack = [&](const ncnn::VkMat& target, int first_word) {
@@ -2860,8 +2861,8 @@ bool RifeEngine::convert_and_download(ncnn::VkCompute& cmd, const ncnn::VkMat& o
             pack(sharp, luma_words);
     }
     else
-        pack(packed, 0);
-    if (slot >= 0)
+        pack(direct ? out_ring[slot] : packed, 0);
+    if (slot >= 0 && !direct)
         record_output(cmd, sharpening ? sharp : packed, slot);
 
     if (slot >= 0)

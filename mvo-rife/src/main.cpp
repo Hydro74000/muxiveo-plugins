@@ -681,6 +681,11 @@ static bool parse_args(const std::vector<std::string>& args, Options& o, std::st
         error = "--factor et --fps sont exclusifs";
         return false;
     }
+    if (o.sharpen_max > 0.0 && (o.sharpen <= 0.0 || o.sharpen_max < o.sharpen))
+    {
+        error = "--sharpen-max exige --sharpen, d'une force au plus égale";
+        return false;
+    }
     return true;
 }
 
@@ -1316,11 +1321,6 @@ static int run(const Options& o, const fs::path& exe_dir)
 
     // Netteté : dernier traitement de l'image, dans un fil dédié entre l'interpolation et l'écriture
     const bool sharpening = o.sharpen > 0.0;
-    if (o.sharpen_max > 0.0 && (!sharpening || o.sharpen_max < o.sharpen))
-    {
-        fprintf(stderr, "error: --sharpen-max exige --sharpen, d'une force au plus égale\n");
-        return EXIT_USAGE;
-    }
     SharpenStage sharpen_stage;
     if (sharpening)
     {
