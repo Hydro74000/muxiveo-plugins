@@ -79,7 +79,8 @@ bool RestoreStage::init(RestoreNet* n, const FrameFormat& f, const ColorParams& 
         return false;
     }
     const int shift = fmt.bit_depth - 8;
-    if (color.full_range)
+    full = color.full_range;
+    if (full)
     {
         lo = 0;
         hi = (uint16_t)((1 << fmt.bit_depth) - 1);
@@ -421,6 +422,8 @@ bool RestoreStage::emit()
         sp.width = fmt.width;
         sp.height = fmt.height;
         sp.bit_depth = fmt.bit_depth;
+        sp.black = full ? 0.f : (float)std::ldexp(16.0, fmt.bit_depth - 8);
+        sp.white = full ? (float)hi : (float)std::ldexp(235.0, fmt.bit_depth - 8);
     }
     dose_frame(src.at(t).data(), fmt.bytes_per_sample, (const uint16_t*)out.at(t).data, 1.f / fx_scale, (size_t)fmt.total_samples(), kk, lo, hi,
                frame.data(), o.dither_step > 0 ? t : -1, std::max(1, o.dither_step), o.sharpen > 0.0 ? &sp : nullptr);

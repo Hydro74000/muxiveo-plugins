@@ -350,3 +350,16 @@ def test_letterbox_bars_and_bounds_follow_the_source():
         assert (y[:28] == 64).all() and (y[-28:] == 64).all()
         assert y[36:-36].max() <= frames[t].max() + 1 and y[36:-36].min() >= frames[t][32:-32].min() - 1
         assert abs(y[32:36].mean() - frames[t][32:36].mean()) < 2.0
+
+
+def test_compensation_never_leaves_the_nominal_range():
+    """Traits noirs et blancs purs sous le grain : la compensation ne descend pas sous 64 et ne dépasse pas 940."""
+    rng = np.random.default_rng(6)
+    yy, xx = np.mgrid[0:H, 0:W]
+    src = [b"YUV4MPEG2 W%d H%d F24:1 Ip A1:1 C420p10 XYSCSS=420P10\n" % (W, H)]
+    for _ in range(N):
+        y = np.where(xx % 24 < 3, 64, np.where(yy % 24 < 3, 940, 420)) + rng.normal(0, 14, xx.shape)
+        src.append(b"FRAME\n" + np.rint(y).clip(64, 940).astype("<u2").tobytes() + np.full(2 * (H // 2) * (W // 2), 512, "<u2").tobytes())
+    out, _ = _run(b"".join(src), "--factor", "1", "--restore", "total", "--restore-dither", "off", "--restore-sharpen", "2")
+    luma = np.stack([f[: W * H] for f in out])
+    assert luma.min() >= 63 and luma.max() <= 941

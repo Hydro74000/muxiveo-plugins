@@ -117,6 +117,7 @@ private:
     RestoreOptions o;
     restore_auto::RestoreLevel level = restore_auto::MOYEN;  // niveau effectif (contenu animé compris)
     uint16_t lo = 0, hi = 0;
+    bool full = false;  // plage complète
     float fx_scale = 64.f;  // pas de la virgule fixe par code
     int tile = 512;
     size_t max_hold = 80;  // contre-pression : trames sources tenues au plus avant d'attendre le GPU

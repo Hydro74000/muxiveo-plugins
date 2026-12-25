@@ -158,6 +158,7 @@ struct SharpenParams
     float ref_inv = 1.f;
     const GrainCurve* curve = nullptr;  // courbe de grain du plan
     int width = 0, height = 0, bit_depth = 10;
+    float black = 0.f, white = 65535.f;  // plage nominale (codes) : jamais franchie par le contre-accentuage
 };
 
 // dose() sur une trame entière (n échantillons) lue dans les octets de la source et la sortie en virgule fixe, écrite

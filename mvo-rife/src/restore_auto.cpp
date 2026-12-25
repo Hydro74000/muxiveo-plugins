@@ -1004,7 +1004,7 @@ void contrasharpen(float* d, const uint8_t* src, int bytes_per_sample, const Sha
             const float ss = std::fabs(lim) < std::fabs(s[i]) ? lim : s[i];
             const float t = thr[std::min<unsigned>(sample_at(src, bytes_per_sample, i), (unsigned)levels - 1)];
             const float mask = std::clamp((std::sqrt(ref[i]) - t) / t, 0.f, 1.f);
-            d[i] += k * ss * mask;
+            d[i] = std::clamp(d[i] + k * ss * mask, std::min(d[i], sp.black), std::max(d[i], sp.white));
         }
     });
 }
