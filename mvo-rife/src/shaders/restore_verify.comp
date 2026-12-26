@@ -20,13 +20,16 @@ layout (binding = 7) buffer edge_blob { vec4 edge_data[]; };   // c4 au bord d'u
 // entier toucherait celles des cellules voisines.
 layout (push_constant) uniform parameter { int pass; int W; int cstep; int w; int h; int edge; float kr; float kb; float y_off; float y_rng; float code; } p;
 
+// « precise » : arrondi imposé. Sans lui, le pilote est libre de fusionner ou non multiplications et additions : le
+// dernier bit de la covariance variait d'une image à l'autre, et la sortie d'un passage à l'autre.
 int w4, h4, w2, h2, wg, hg;
 
 float source(int x, int y)
 {
     int i = (y + p.edge) * p.W + x + p.edge;
     vec3 c = vec3(float(rgb_data[i]), float(rgb_data[p.cstep + i]), float(rgb_data[2 * p.cstep + i]));
-    return p.y_off + p.y_rng * (p.kr * c.r + (1.0 - p.kr - p.kb) * c.g + p.kb * c.b);
+    precise float v = p.y_off + p.y_rng * (p.kr * c.r + (1.0 - p.kr - p.kb) * c.g + p.kb * c.b);
+    return v;
 }
 vec2 pair(int x, int y)
 {
@@ -53,8 +56,9 @@ vec2 low(int x, int y)
 {
     vec2 f;
     ivec2 b = base(x, y, 4.0, f);
-    return mix(mix(mean_data[at4(b.x, b.y)].zw, mean_data[at4(b.x + 1, b.y)].zw, f.x),
-               mix(mean_data[at4(b.x, b.y + 1)].zw, mean_data[at4(b.x + 1, b.y + 1)].zw, f.x), f.y);
+    precise vec2 v = mix(mix(mean_data[at4(b.x, b.y)].zw, mean_data[at4(b.x + 1, b.y)].zw, f.x),
+                         mix(mean_data[at4(b.x, b.y + 1)].zw, mean_data[at4(b.x + 1, b.y + 1)].zw, f.x), f.y);
+    return v;
 }
 float wide(int x, int y)
 {
@@ -109,12 +113,12 @@ void main()
     else if (p.pass == 2)  // variance et covariance des bandes fines
     {
         if (x >= w4 || y >= h4) return;
-        vec2 s = vec2(0.0);
+        precise vec2 s = vec2(0.0);
         for (int j = 0; j < 4; j++)
             for (int i = 0; i < 4; i++)
             {
                 int px = min(4 * x + i, p.w - 1), py = min(4 * y + j, p.h - 1);
-                vec2 d = (pair(px, py) - low(px, py)) / p.code;
+                precise vec2 d = (pair(px, py) - low(px, py)) / p.code;
                 s += vec2(d.y * d.y, d.x * d.y);
             }
         stat_data[y * w4 + x] = vec4(s / 16.0, 0.0, 0.0);
