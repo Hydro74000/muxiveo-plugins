@@ -1,5 +1,6 @@
 // Restauration (R2) : réseau de restauration sur GPU (voir restore_net.h).
 #include "restore_net.h"
+#include "big_blocks.h"
 #include "model_fingerprint.h"
 
 #include "restore_auto.h"
@@ -158,6 +159,7 @@ bool RestoreNet::init(ncnn::VulkanDevice* dev, const ncnn::Option& base, const s
     opt.blob_vkallocator = blob_alloc;
     opt.workspace_vkallocator = blob_alloc;
     opt.staging_vkallocator = staging_alloc;
+    opt.blob_allocator = big_block_allocator();  // images rapatriées, tenues plusieurs dizaines de trames
     elemsize = opt.use_fp16_storage ? 2u : 4u;
     if (!load_net(flow_net, opt, vkdev, dir, "r2_flow", error) || !load_net(body_net, opt, vkdev, dir, "r2_body", error))
         return false;

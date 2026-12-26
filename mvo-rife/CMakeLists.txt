@@ -133,6 +133,7 @@ add_executable(muxiveo-rife
     src/sharpen.cpp
     src/frame_stats.cpp
     src/gpu_watchdog.cpp
+    src/big_blocks.cpp
     ${SHADER_HEADERS}
 )
 target_include_directories(muxiveo-rife PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)
