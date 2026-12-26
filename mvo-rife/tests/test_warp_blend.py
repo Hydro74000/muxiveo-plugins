@@ -73,9 +73,10 @@ def contradiction(tensors, sides, mask, visible=None):
     flow, (h, w) = tensors['flow'].astype(np.float64), mask.shape
     left, right, top, bottom = visible or (0, w - 1, 0, h - 1)
     yy, xx = np.mgrid[:h, :w]
-    around = [(0, 0)] + [(s * a, t * b) for a, b in ((2, 2), (5, 2), (2, 5), (6, 6)) for s in (1, -1) for t in (1, -1)]
+    around = [(s * a, t * b) for a, b in ((2, 2), (5, 2), (2, 5), (6, 6)) for s in (1, -1) for t in (1, -1)]
     around += [(d * r, 0) for d in (1, -1) for r in (3, 8)] + [(0, d * r) for d in (1, -1) for r in (3, 8)]
-    taps = [[], []]
+    # pixel lui-même : noyau de la déformation, prises bornées à l'image visible
+    taps = [[side] for side in (sides if visible is None else warped(tensors, True, visible)[0])]
     for dx, dy in around:
         for s, name in enumerate(('in0', 'in1')):
             image = tensors[name].astype(np.float64)
@@ -89,15 +90,15 @@ def contradiction(tensors, sides, mask, visible=None):
     ramp = lambda x, low, high: (lambda t: t * t * (3 - 2 * t))(np.clip((x - low) / (high - low), 0, 1))  # noqa: E731
     m = 1 / (1 + np.exp(-mask))
     relief = (a.var(0) + b.var(0)).sum(0) / 2
-    gap = np.minimum(np.abs(sides[0] - sides[1]).max(0), np.abs(a[0] - b[0]).max(0))
-    return (ramp(gap, .08, .2) * 4 * m * (1 - m)
+    return (ramp(np.abs(a[0] - b[0]).max(0), .08, .2) * 4 * m * (1 - m)
             * ramp(((a - b) ** 2).mean(0).sum(0) / (relief + 1e-5), .96, 2.24))
 
 
-def expected(tensors, bicubic=True, time=.5):
-    """Référence indépendante en double précision : formule publiée de PyTorch, prises bornées une à une."""
-    flow, mask = tensors['flow'].astype(np.float64), tensors['mask'][0].astype(np.float64)
-    h, w = mask.shape
+def warped(tensors, bicubic=True, visible=None):
+    """Images déformées et bornes de la sortie. Double précision : formule publiée de PyTorch, prises bornées une à une."""
+    flow = tensors['flow'].astype(np.float64)
+    h, w = flow.shape[1:]
+    left, right, top, bottom = visible or (0, w - 1, 0, h - 1)
     yy, xx = np.mgrid[:h, :w]
     sides, low, high = [], np.zeros_like(tensors['in0']), np.ones_like(tensors['in0'])
     for s, name in enumerate(('in0', 'in1')):
@@ -111,14 +112,21 @@ def expected(tensors, bicubic=True, time=.5):
         total = np.zeros_like(image)
         for j in range(len(wy)):
             for i in range(len(wx)):
-                cx = np.clip(x0 + first + i, 0, w - 1).astype(int)
-                cy = np.clip(y0 + first + j, 0, h - 1).astype(int)
+                cx = np.clip(x0 + first + i, left, right).astype(int)
+                cy = np.clip(y0 + first + j, top, bottom).astype(int)
                 total += wy[j] * wx[i] * image[:, cy, cx]
                 if first + i in (0, 1) and first + j in (0, 1):
                     low, high = np.minimum(low, image[:, cy, cx]), np.maximum(high, image[:, cy, cx])
         sides.append(total)
+    return sides, low, high
+
+
+def expected(tensors, bicubic=True, time=.5, visible=None):
+    """Référence indépendante de la couche."""
+    mask = tensors['mask'][0].astype(np.float64)
+    sides, low, high = warped(tensors, bicubic)
     if time != .5:
-        mask = mask + 1.5 * np.clip((.5 - time) * 10, -1, 1) * contradiction(tensors, sides, mask)
+        mask = mask + 1.5 * np.clip((.5 - time) * 10, -1, 1) * contradiction(tensors, sides, mask, visible)
     m = 1 / (1 + np.exp(-mask))
     return np.clip(sides[0] * m + sides[1] * (1 - m), low, high)
 
@@ -328,6 +336,20 @@ def test_padding_does_not_weaken_the_lean(tmp_path):
     out = run(tmp_path, BICUBIC, tensors, 'vulkan', 'fp32', time='0.4,0,49,8,47')[:, 8:, :50]
     assert np.ptp(out) < 1e-5 and out.min() > .76
     assert run(tmp_path, BICUBIC, tensors, 'vulkan', 'fp32', time=.4)[0, 20, 49] < .75   # sans les bornes
+
+
+@pytest.mark.parametrize('visible', [(0, 49, 0, 36), (11, 60, 6, 42)])
+def test_padded_images_match_the_reference(tmp_path, visible):
+    """Images texturées et remplissage noir, à droite et en bas, ou en miroir : seuls les pixels visibles décident."""
+    tensors = scene('fin', 61, 43)
+    left, right, top, bottom = visible
+    for name in ('in0', 'in1'):
+        inside = np.zeros((43, 61), dtype=bool)
+        inside[top:bottom + 1, left:right + 1] = True
+        tensors[name] = np.where(inside, tensors[name], 0).astype('<f4')
+    out = run(tmp_path, BICUBIC, tensors, 'vulkan', 'fp32', time=','.join(map(str, (.4, *visible))))
+    assert np.abs(out - expected(tensors, time=.4, visible=visible)).max() < 1e-4
+    assert np.abs(expected(tensors, time=.4) - expected(tensors, time=.4, visible=visible)).max() > 1e-2
 
 
 def test_padding_is_not_a_contradiction(tmp_path):

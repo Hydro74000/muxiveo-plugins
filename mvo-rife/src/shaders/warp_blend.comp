@@ -97,6 +97,28 @@ vec3 around(int which, vec2 pos)
     return mix(mix(image1(at[0]), image1(at[1]), t.x), mix(image1(at[2]), image1(at[3]), t.x), t.y);
 }
 
+// Image déformée en ce pixel sans son remplissage : `side`, recalculée si l'une de ses prises y tombait.
+vec3 without_padding(int which, vec2 pos, vec3 side)
+{
+    pos = clamp(pos, vec2(-3.f), vec2(float(p.w) + 2.f, float(p.h) + 2.f));
+    const vec2 base = floor(pos), t = pos - base;
+    const ivec4 taps = interpolation == 1 ? ivec4(-1, 0, 1, 2) : ivec4(0, 1, 1, 1);
+    const ivec4 x = ivec4(int(base.x)) + taps, y = ivec4(int(base.y)) + taps;
+    const ivec4 xs = clamp(x, p.left, p.right), ys = clamp(y, p.top, p.bottom);
+    if (xs == clamp(x, 0, p.w - 1) && ys == clamp(y, 0, p.h - 1))
+        return side;
+    const vec4 wx = interpolation == 1 ? cubic(t.x) : vec4(1.f - t.x, t.x, 0.f, 0.f);
+    const vec4 wy = interpolation == 1 ? cubic(t.y) : vec4(1.f - t.y, t.y, 0.f, 0.f);
+    vec3 sum = vec3(0.f);
+    for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 4; i++)
+        {
+            const int at = ys[j] * p.w + xs[i];
+            sum += wy[j] * wx[i] * (which == 0 ? image0(at) : image1(at));
+        }
+    return sum;
+}
+
 float largest(vec3 v)
 {
     return max(v.r, max(v.g, v.b));
@@ -107,11 +129,9 @@ float largest(vec3 v)
 // images : une texture à peine décalée n'est pas une contradiction. Plus le masque est sûr de lui, moins elle compte.
 float contradiction(vec3 side0, vec3 side1, vec2 pos0, vec2 pos1, float logit)
 {
-    if (largest(abs(side0 - side1)) <= 0.08f)
-        return 0.f;
-    // Écart des pixels visibles : au bord, les images déformées contiennent du remplissage.
-    const vec3 centre0 = around(0, pos0), centre1 = around(1, pos1), gap = centre0 - centre1;
-    const float here = smoothstep(0.08f, 0.2f, min(largest(abs(side0 - side1)), largest(abs(gap))));
+    const vec3 centre0 = without_padding(0, pos0, side0), centre1 = without_padding(1, pos1, side1);
+    const vec3 gap = centre0 - centre1;
+    const float here = smoothstep(0.08f, 0.2f, largest(abs(gap)));
     if (here == 0.f)
         return 0.f;
     vec3 sum0 = centre0, sum1 = centre1, square0 = centre0 * centre0, square1 = centre1 * centre1, gaps = gap * gap;
