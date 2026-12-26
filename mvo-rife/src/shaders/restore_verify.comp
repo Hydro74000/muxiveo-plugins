@@ -21,9 +21,12 @@ layout (binding = 7) buffer edge_blob { vec4 edge_data[]; };   // c4 au bord d'u
 layout (push_constant) uniform parameter { int pass; int W; int cstep; int w; int h; int edge; float kr; float kb; float y_off; float y_rng; float code; } p;
 
 // « precise » : arrondi imposé. Sans lui, le pilote est libre de fusionner ou non multiplications et additions : le
-// dernier bit de la covariance variait d'une image à l'autre, et la sortie d'un passage à l'autre.
+// dernier bit de la covariance variait d'une image à l'autre, et la sortie d'un passage à l'autre. mix() et la division
+// échappent à « precise » : interpolation écrite en toutes lettres (lerp), division par 9 en produit.
 int w4, h4, w2, h2, wg, hg;
 
+float lerp(float a, float b, float t) { precise float v = a * (1.0 - t) + b * t; return v; }
+vec2 lerp(vec2 a, vec2 b, float t) { precise vec2 v = a * (1.0 - t) + b * t; return v; }
 float source(int x, int y)
 {
     int i = (y + p.edge) * p.W + x + p.edge;
@@ -56,9 +59,8 @@ vec2 low(int x, int y)
 {
     vec2 f;
     ivec2 b = base(x, y, 4.0, f);
-    precise vec2 v = mix(mix(mean_data[at4(b.x, b.y)].zw, mean_data[at4(b.x + 1, b.y)].zw, f.x),
-                         mix(mean_data[at4(b.x, b.y + 1)].zw, mean_data[at4(b.x + 1, b.y + 1)].zw, f.x), f.y);
-    return v;
+    return lerp(lerp(mean_data[at4(b.x, b.y)].zw, mean_data[at4(b.x + 1, b.y)].zw, f.x),
+                lerp(mean_data[at4(b.x, b.y + 1)].zw, mean_data[at4(b.x + 1, b.y + 1)].zw, f.x), f.y);
 }
 float wide(int x, int y)
 {
@@ -104,7 +106,7 @@ void main()
                 s += vec2(mean_data[c].x, mean_data[c].y);
                 r = vec2(min(r.x, range_data[c].x), max(r.y, range_data[c].y));
             }
-        s /= 9.0;
+        s *= 1.0 / 9.0;
         mean_data[y * w4 + x].z = s.x;
         mean_data[y * w4 + x].w = s.y;
         range_data[y * w4 + x].z = r.x;
@@ -133,7 +135,7 @@ void main()
                 int c = at4(x + i, y + j);
                 s += vec2(stat_data[c].x, stat_data[c].y);
             }
-        s /= 9.0;
+        s *= 1.0 / 9.0;
         stat_data[y * w4 + x].z = s.x < 0.05 ? 1.0 : clamp((s.y / (s.x + 0.02) - 0.5) / 0.35, 0.0, 1.0);
         // 1 : bande ; 2 : bord horizontal à moins de deux cellules ; 3 : bord vertical
         bool rows = bar(x, y - 1) || bar(x, y - 2) || bar(x, y + 1) || bar(x, y + 2);
@@ -160,7 +162,7 @@ void main()
                 ivec2 o = ivec2(roundEven(dir[k] * float(i)));
                 s += half_data[at2(x + o.x, y + o.y)].x + half_data[at2(x - o.x, y - o.y)].x;
             }
-            s /= 9.0;
+            s *= 1.0 / 9.0;
             sum += abs(s);
             if (abs(s) > abs(best)) best = s;
         }
@@ -196,15 +198,15 @@ void main()
         int i = y * p.w + x;
         vec2 f;
         ivec2 b = base(x, y, 4.0, f);
-        float g = mix(mix(stat_data[at4(b.x, b.y)].z, stat_data[at4(b.x + 1, b.y)].z, f.x),
-                      mix(stat_data[at4(b.x, b.y + 1)].z, stat_data[at4(b.x + 1, b.y + 1)].z, f.x), f.y);
+        float g = lerp(lerp(stat_data[at4(b.x, b.y)].z, stat_data[at4(b.x + 1, b.y)].z, f.x),
+                       lerp(stat_data[at4(b.x, b.y + 1)].z, stat_data[at4(b.x + 1, b.y + 1)].z, f.x), f.y);
         float r = out_data[i];
-        float v = r - (1.0 - g) * (r - low(x, y).y);
+        precise float v = r - (1.0 - g) * (r - low(x, y).y);
         b = base(x, y, 16.0, f);
-        float sigma = mix(mix(wide(b.x, b.y), wide(b.x + 1, b.y), f.x), mix(wide(b.x, b.y + 1), wide(b.x + 1, b.y + 1), f.x), f.y);
+        float sigma = lerp(lerp(wide(b.x, b.y), wide(b.x + 1, b.y), f.x), lerp(wide(b.x, b.y + 1), wide(b.x + 1, b.y + 1), f.x), f.y);
         b = base(x, y, 2.0, f);
-        v += mix(mix(line(b.x, b.y, sigma), line(b.x + 1, b.y, sigma), f.x),
-                 mix(line(b.x, b.y + 1, sigma), line(b.x + 1, b.y + 1, sigma), f.x), f.y);
+        v += lerp(lerp(line(b.x, b.y, sigma), line(b.x + 1, b.y, sigma), f.x),
+                  lerp(line(b.x, b.y + 1, sigma), line(b.x + 1, b.y + 1, sigma), f.x), f.y);
         float edge = stat_data[(y / 4) * w4 + x / 4].w;
         if (edge > 1.5)
             v = r + edge_data[(y / 4) * w4 + x / 4][edge < 2.5 ? y % 4 : x % 4];

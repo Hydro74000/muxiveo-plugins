@@ -757,6 +757,8 @@ bool RestoreNet::process(int64_t t, const int64_t nb[4], const uint8_t* grain_ma
         return fail_oom();
     ncnn::Mat host_out;
     cmd.record_clone(packed, host_out, opt);
+    if (host_out.empty())
+        return fail("mémoire vive insuffisante");
     if (crop && flows)  // flux lus par la mesure seulement, recadrés (≤ 1920 × 1080) sur le GPU avant le rapatriement
         for (int j = 0; j < 4; j++)
         {
@@ -767,6 +769,8 @@ bool RestoreNet::process(int64_t t, const int64_t nb[4], const uint8_t* grain_ma
             if (!copy_region(cmd, full[j], 2, EDGE + crop->x0, EDGE + crop->y0, crop->w, crop->h, region))
                 return fail_oom();
             cmd.record_clone(region, flows[j], opt);
+            if (flows[j].empty())
+                return fail("mémoire vive insuffisante");
         }
     if (cmd.submit_and_wait() != 0)
         return fail("exécution GPU en échec");
@@ -1026,6 +1030,8 @@ bool RestoreNet::process_trt(int64_t t, const int64_t nb[4], const uint8_t* grai
         return fail_oom();
     ncnn::Mat host_out;
     cmd->record_clone(packed, host_out, opt);
+    if (host_out.empty())
+        return fail("mémoire vive insuffisante");
     if (crop && flows)  // flux lus par la mesure seulement, recadrés sur le GPU avant le rapatriement
         for (int j = 0; j < 4; j++)
         {
@@ -1036,6 +1042,8 @@ bool RestoreNet::process_trt(int64_t t, const int64_t nb[4], const uint8_t* grai
             if (!copy_region(*cmd, full[j], 2, EDGE + crop->x0, EDGE + crop->y0, crop->w, crop->h, region))
                 return fail_oom();
             cmd->record_clone(region, flows[j], opt);
+            if (flows[j].empty())
+                return fail("mémoire vive insuffisante");
         }
     if (cmd->submit_and_wait() != 0)
         return fail("exécution GPU en échec");
