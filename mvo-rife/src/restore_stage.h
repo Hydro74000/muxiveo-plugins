@@ -17,6 +17,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <map>
 #include <mutex>
@@ -51,6 +52,9 @@ public:
     bool finish();
     // Prochaine trame restaurée (format d'entrée, tampon padded_frame_bytes), si disponible.
     bool pop(std::vector<uint8_t>& frame);
+    // Livraison au fil du travail : appelée dans push et finish pour chaque trame rendue, dans l'ordre ; faux = refusée,
+    // gardée pour l'appel suivant ou pop.
+    void set_sink(std::function<bool(const std::vector<uint8_t>&)> f) { sink = std::move(f); }
     const std::string& error() const { return err; }
     // Diagnostic : trames tenues (sources + sorties du réseau) au plus ; tuiles après repli éventuel.
     size_t max_held() const { return held_max; }
@@ -91,6 +95,7 @@ private:
         int tile = 0;
     };
     bool pump(bool block);
+    void recycle_front();  // tampon de la première trame prête, rendue : réutilisé par une prochaine sortie
     bool prepare();
     bool curve_ahead();
     std::vector<int> ratio_centers(int s, std::optional<int> e) const;
@@ -153,6 +158,7 @@ private:
     std::map<int, std::optional<double>> ratios;
     std::optional<double> last_ratio;
     std::deque<std::vector<uint8_t>> ready;
+    std::function<bool(const std::vector<uint8_t>&)> sink;
     std::vector<std::vector<uint8_t>> spare_src, spare_out;  // tampons de trame recyclés
     std::map<int64_t, Log> logs;
     size_t held_max = 0;

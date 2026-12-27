@@ -163,10 +163,15 @@ bool RestoreStage::pop(std::vector<uint8_t>& frame)
         return false;
     // échange : le tampon rendu par l'appelant (trame précédente, déjà recopiée) sert à une prochaine sortie
     frame.swap(ready.front());
+    recycle_front();
+    return true;
+}
+
+void RestoreStage::recycle_front()
+{
     if (ready.front().size() == fmt.padded_frame_bytes())
         spare_out.push_back(std::move(ready.front()));
     ready.pop_front();
-    return true;
 }
 
 std::optional<int> RestoreStage::shot_end(int s) const
@@ -482,8 +487,12 @@ bool RestoreStage::pump(bool block)
             pending_sig = -1;
             progressed = true;
         }
-        while (emit())
+        // une trame rendue par tour : les dizaines de trames libérées par la fin d'un plan laissaient le GPU sans travail et
+        // l'interpolation sans image jusqu'à la dernière
+        if (emit())
             progressed = true;
+        while (sink && !ready.empty() && sink(ready.front()))
+            recycle_front();
         held_max = std::max(held_max, src.size() + out.size());
         if (!err.empty())
             return false;

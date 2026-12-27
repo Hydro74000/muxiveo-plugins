@@ -294,6 +294,13 @@ public:
         return true;
     }
 
+    // Place libre (ou file fermée) : le prochain ajout de l'unique producteur n'attendra pas.
+    bool has_room()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return closed || items.size() < capacity;
+    }
+
     void close()
     {
         std::lock_guard<std::mutex> lock(mutex);
@@ -1808,6 +1815,20 @@ static int run(const Options& o, const fs::path& exe_dir)
             std::vector<uint8_t> raw(fmt.padded_frame_bytes()), restored;
             int restored_index = 0;
             std::deque<bool> marks;   // des trames lues, pas encore rendues ; transmises, obéies si le seuil n'est pas nul
+            bool closed = false;
+            auto send = [&](const std::vector<uint8_t>& frame) {
+                FrameBuffer buf = pool.acquire();
+                memcpy(buf->data(), frame.data(), fmt.padded_frame_bytes());
+                closed = !restored_queue.push(Restored{buf, restore_stage.shot_starts_at(restored_index++), marks.front()});
+                marks.pop_front();
+            };
+            // trames livrées pendant que l'étage travaille, tant que la file a de la place ; le reste après chaque lecture
+            restore_stage.set_sink([&](const std::vector<uint8_t>& frame) {
+                if (closed || !restored_queue.has_room())
+                    return false;
+                send(frame);
+                return true;
+            });
             for (;;)
             {
                 std::string err;
@@ -1834,17 +1855,12 @@ static int run(const Options& o, const fs::path& exe_dir)
                     watchdog::fatal(EXIT_GPU, nullptr);
                     break;
                 }
-                bool closed = false;
                 while (!closed && restore_stage.pop(restored))
-                {
-                    FrameBuffer buf = pool.acquire();
-                    memcpy(buf->data(), restored.data(), fmt.padded_frame_bytes());
-                    closed = !restored_queue.push(Restored{buf, restore_stage.shot_starts_at(restored_index++), marks.front()});
-                    marks.pop_front();
-                }
+                    send(restored);
                 if (r == 0 || closed)
                     break;
             }
+            restore_stage.set_sink(nullptr);
             restored_queue.close();
             delivery_thread.join();
             return;
