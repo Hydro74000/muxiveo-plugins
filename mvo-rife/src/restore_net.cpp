@@ -578,22 +578,18 @@ bool RestoreNet::to_yuv(ncnn::VkCompute& cmd, const ncnn::VkMat& acc, const ncnn
     return true;
 }
 
-std::unique_ptr<float[]> RestoreNet::unpack_flows(const ncnn::Mat flows[4], unsigned mask, int w, int h)
+void RestoreNet::unpack_flow(const ncnn::Mat& m, int w, int h, float* out)
 {
-    const std::size_t n = (std::size_t)w * h;
-    std::unique_ptr<float[]> out(new float[4 * n * 2]);
-    restore_auto::detail::for_rows(4 * h, [&](int r0, int r1) {
-        for (int r = r0; r < r1; r++)
+    restore_auto::detail::for_rows(h, [&](int r0, int r1) {
+        for (int y = r0; y < r1; y++)
         {
-            const int j = r / h, y = r % h;
-            float* dst = out.get() + ((std::size_t)j * h + y) * w * 2;
-            if (!(mask >> j & 1))
+            float* dst = out + (std::size_t)y * w * 2;
+            if (m.empty())
             {
                 std::fill(dst, dst + (std::size_t)w * 2, 0.f);
                 continue;
             }
-            const ncnn::Mat& m = flows[j];  // déjà recadré (w × h, 2 canaux)
-            for (int c = 0; c < 2; c++)
+            for (int c = 0; c < 2; c++)  // déjà recadré (w × h, 2 canaux)
             {
                 const ncnn::Mat ch = m.channel(c);
                 if (m.elemsize == 2)
@@ -611,7 +607,6 @@ std::unique_ptr<float[]> RestoreNet::unpack_flows(const ncnn::Mat flows[4], unsi
             }
         }
     });
-    return out;
 }
 
 bool RestoreNet::process(int64_t t, const int64_t nb[4], const uint8_t* grain_map, ncnn::Mat& yuv, const Crop* crop, ncnn::Mat* flows,

@@ -1,4 +1,5 @@
 // Interface C de restore_auto pour les tests (chargée par ctypes) : tableaux contigus, valeurs absentes = NaN.
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <string_view>
@@ -64,7 +65,9 @@ void ra_sigma_bins(const float* lumas, const float* flows, int nframes, int firs
     std::map<int, AnalysisFrame> frames;
     const std::size_t n = (std::size_t)w * h;
     for (int i = 0; i < nframes; i++)
-        frames[first + i] = AnalysisFrame{lumas + i * n, flows + i * n * 8};
+        frames[first + i] = AnalysisFrame{lumas + i * n, [=](int j, float* dst) {
+                                              std::copy_n(flows + ((std::size_t)i * 4 + j) * n * 2, n * 2, dst);
+                                          }};
     const auto s = sigma_bins(frames, std::vector<int>(centers, centers + ncenters), w, h, ar);
     for (int b = 0; b < GRAIN_BINS; b++)
     {

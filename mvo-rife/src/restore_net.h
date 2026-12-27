@@ -56,12 +56,11 @@ public:
     // [Y (w × h) | Cb (cw × ch) | Cr (cw × ch)] en virgule fixe 16 bits (code × fixed_scale(), arrondi pair, converti sur
     // le GPU), deux valeurs par mot de 32 bits, dans le tampon rapatrié lui-même. `crop` et `flows` non nuls : image
     // d'analyse (flux directs) ; flows[j] reçoit, pour chaque bit j de `flow_mask`, le flux vers la voisine j recadré
-    // tel que rapatrié (unpack_flows le convertit, hors du fil GPU).
+    // tel que rapatrié (unpack_flow le convertit, hors du fil GPU).
     bool process(int64_t t, const int64_t nb[4], const uint8_t* grain_map, ncnn::Mat& yuv, const Crop* crop, ncnn::Mat* flows,
                  unsigned flow_mask, std::string& error, ncnn::Mat* ref = nullptr);
-    // Flux rapatriés par process (plans du masque) → disposition de restore_auto::AnalysisFrame (4 plans h × w, x / y
-    // entrelacés, en pixels ; plans hors du masque à zéro), conversion en parallèle.
-    static std::unique_ptr<float[]> unpack_flows(const ncnn::Mat flows[4], unsigned mask, int w, int h);
+    // Flux rapatrié par process → h × w × 2 (x / y entrelacés, en pixels ; nul si le flux n'a pas été rapatrié), en parallèle.
+    static void unpack_flow(const ncnn::Mat& flow, int w, int h, float* out);
 
     // Inférence par le plugin TensorRT (interface 2) : graphes <onnx_dir>/r2_flow.onnx et r2_body.onnx, moteurs en cache
     // sous le nom « <tag>-r2_* » ; corps calculé sur l'image entière. Faux = Vulkan conservé (reason).

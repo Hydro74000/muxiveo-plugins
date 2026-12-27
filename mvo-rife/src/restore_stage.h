@@ -149,7 +149,7 @@ private:
     std::map<int64_t, float> sig;
     std::map<int, restore_auto::GrainCurve> curves;
     std::map<int64_t, std::vector<float>> ana_luma;
-    std::map<int64_t, std::unique_ptr<float[]>> ana_flows;
+    std::map<int64_t, std::array<ncnn::Mat, 4>> ana_flows;  // flux de mesure recadrés, tels que rapatriés
     std::map<int, std::optional<double>> ratios;
     std::optional<double> last_ratio;
     std::deque<std::vector<uint8_t>> ready;

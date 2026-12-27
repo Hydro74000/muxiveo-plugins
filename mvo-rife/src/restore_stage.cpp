@@ -314,8 +314,9 @@ int RestoreStage::collect(bool block)
     if (o.sharpen > 0.0)
         refs[r.u] = r.ref;
     pending_sig = r.u;
-    if (r.want && r.flow_mask)  // conversion des flux de mesure ici, hors du fil GPU
-        ana_flows[r.u] = RestoreNet::unpack_flows(r.flows, r.flow_mask, crop.w, crop.h);
+    if (r.want && r.flow_mask)  // gardés tels que rapatriés, convertis par la mesure
+        for (int j = 0; j < 4; j++)
+            ana_flows[r.u][j] = r.flow_mask >> j & 1 ? r.flows[j] : ncnn::Mat();
     return 1;
 }
 
@@ -373,8 +374,10 @@ bool RestoreStage::shot_ratio(int s)
     {
         std::map<int, AnalysisFrame> frames;
         for (const auto& [t, l] : ana_luma)
-            if (ana_flows.count(t))
-                frames[(int)t] = AnalysisFrame{l.data(), ana_flows.at(t).get()};
+            if (const auto it = ana_flows.find(t); it != ana_flows.end())
+                frames[(int)t] = AnalysisFrame{l.data(), [&flows = it->second, this](int j, float* dst) {
+                                                   RestoreNet::unpack_flow(flows[j], crop.w, crop.h, dst);
+                                               }};
         r = ratio_from_sigma(sigma_bins(frames, centers, crop.w, crop.h, 1.0), fmt.width);
     }
     if (!r)

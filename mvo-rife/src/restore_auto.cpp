@@ -734,6 +734,9 @@ GrainBins sigma_bins(const std::map<int, AnalysisFrame>& frames, const std::vect
     GrainBins out;
     std::vector<float> med(n), res(n), gx(n), gy(n), mag(n), grad(n);
     std::vector<uint8_t> mask(n);
+    std::vector<float> flows[8];
+    for (std::vector<float>& f : flows)
+        f.resize(n * 2);
     for (int c : centers)
     {
         const AnalysisFrame& fc = frames.at(c);
@@ -744,10 +747,13 @@ GrainBins sigma_bins(const std::map<int, AnalysisFrame>& frames, const std::vect
         {
             const AnalysisFrame& fn = frames.at(c + order[j]);
             nb[j] = fn.luma;
-            fwd[j] = fc.flows + (std::size_t)j * n * 2;
-            bwd[j] = fn.flows + (std::size_t)(3 - j) * n * 2;  // flux de la voisine vers c (ordre −2, −1, +1, +2)
+            fc.flow(j, flows[j].data());
+            fn.flow(3 - j, flows[4 + j].data());  // flux de la voisine vers c (ordre −2, −1, +1, +2)
+            fwd[j] = flows[j].data();
+            bwd[j] = flows[4 + j].data();
         }
-        for (int r = 0; r < h; r++)
+        parallel_for(h, [&](int ya, int yb) {
+        for (int r = ya; r < yb; r++)
             for (int x = 0; x < w; x++)
             {
                 const std::size_t i = (std::size_t)r * w + x;
@@ -766,6 +772,7 @@ GrainBins sigma_bins(const std::map<int, AnalysisFrame>& frames, const std::vect
                 mask[i] = keep;
                 res[i] = fc.luma[i] - v[2];
             }
+        });
         sobel(med.data(), w, h, true, gx.data());
         sobel(med.data(), w, h, false, gy.data());
         for (std::size_t i = 0; i < n; i++)

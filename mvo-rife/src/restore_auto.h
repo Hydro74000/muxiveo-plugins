@@ -87,7 +87,9 @@ private:
 struct AnalysisFrame
 {
     const float* luma = nullptr;
-    const float* flows = nullptr;
+    // écrit le flux vers la voisine j (ordre −2, −1, +1, +2) dans un tampon h × w × 2 (x puis y) : converti à la demande,
+    // les quatre flux flottants de chaque image de mesure prendraient 0,7 Gio en 4K
+    std::function<void(int j, float* dst)> flow;
 };
 
 struct GrainBins

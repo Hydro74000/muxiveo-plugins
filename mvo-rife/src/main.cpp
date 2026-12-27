@@ -38,6 +38,9 @@
 #else
 #include <unistd.h>
 #endif
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 #include "engine.h"
 #include "gpu_watchdog.h"
@@ -2464,6 +2467,16 @@ static std::vector<std::string> utf8_args(int argc, char** argv)
 
 int main(int argc, char** argv)
 {
+#ifdef __GLIBC__
+    // une arène par fil (plus de cent) gardait près d'un gigaoctet déjà libéré en 4K ; seuil de projection fixé, sinon
+    // la glibc le relève à la taille des tampons rendus. Réglages de l'environnement prioritaires
+    const char* tunables = getenv("GLIBC_TUNABLES");
+    const auto tuned = [&](const char* name) { return tunables && strstr(tunables, name); };
+    if (!getenv("MALLOC_ARENA_MAX") && !tuned("glibc.malloc.arena_max"))
+        mallopt(M_ARENA_MAX, 8);
+    if (!getenv("MALLOC_MMAP_THRESHOLD_") && !tuned("glibc.malloc.mmap_threshold"))
+        mallopt(M_MMAP_THRESHOLD, 4 << 20);
+#endif
 #if _WIN32
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
