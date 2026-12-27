@@ -21,12 +21,12 @@ pytestmark = pytest.mark.skipif(not RIFE_BIN or not Path(RIFE_BIN).is_file(), re
 
 
 def _capabilities(*args: str) -> dict:
-    out = subprocess.run([RIFE_BIN, "--capabilities", *args], capture_output=True, text=True, timeout=60, check=True)
+    out = subprocess.run([RIFE_BIN, "--capabilities", *args], capture_output=True, encoding="utf-8", timeout=60, check=True)
     return json.loads(out.stdout)
 
 
 def _version() -> str:
-    out = subprocess.run([RIFE_BIN, "--version"], capture_output=True, text=True, timeout=60, check=True)
+    out = subprocess.run([RIFE_BIN, "--version"], capture_output=True, encoding="utf-8", timeout=60, check=True)
     return out.stdout.split()[1]
 
 
@@ -115,13 +115,13 @@ def test_capabilities_describe_restore():
     (["--restore", "auto", "--restore-tile", "16"], "--restore-tile"),
 ])
 def test_restore_options_rejected(args, message):
-    out = subprocess.run([RIFE_BIN, *args], capture_output=True, text=True, timeout=60, input="")
+    out = subprocess.run([RIFE_BIN, *args], capture_output=True, encoding="utf-8", timeout=60, input="")
     assert out.returncode == 1 and message in out.stderr
 
 
 @pytest.mark.skipif(not RIFE_BIN or not Path(RIFE_BIN).is_file() or not _has_restore(), reason="Restauration absente du binaire")
 def test_restore_without_graphs_fails_cleanly(tmp_path):
-    gpus = subprocess.run([RIFE_BIN, "--list-gpus"], capture_output=True, text=True, timeout=60)
+    gpus = subprocess.run([RIFE_BIN, "--list-gpus"], capture_output=True, encoding="utf-8", timeout=60)
     if gpus.returncode != 0 or not json.loads(gpus.stdout or "{}").get("gpus"):
         pytest.skip("aucun périphérique Vulkan")
     header = b"YUV4MPEG2 W64 H64 F24:1 Ip A1:1 C420p10\n"
