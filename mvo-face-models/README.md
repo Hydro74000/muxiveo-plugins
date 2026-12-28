@@ -15,6 +15,11 @@ les visages : `mvo-rife/scripts/package.py … --without-faces`.
 | `face-encoder.ncnn.*`, `face-decoder.ncnn.*`, `codebook.bin` | reconstruction, version rapide | dérivée de [RestoreFormer](https://github.com/wzhouxiff/RestoreFormer) : cœur et dictionnaire conservés, entrée et sortie allégées et réapprises par Muxiveo |
 | `face-graph.bin` | recette du graphe TensorRT, recomposé des poids ci-dessus | Muxiveo |
 
+## Configuration requise
+
+Celle du [moteur vidéo MVO](../mvo-rife/README.md#configuration-requise) avec tous les traitements : 4 Go de mémoire vidéo en
+1080p, 8 Go en 4K.
+
 ## Organisation
 
 - `catalog.json` : source de vérité (version, fichiers, tailles, SHA-256, noms d'asset).

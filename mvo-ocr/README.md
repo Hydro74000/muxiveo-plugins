@@ -13,6 +13,11 @@ piste image avec une piste texte dans le Synchro Studio, et pour la synchro auto
 - Licences : MIT pour le code de l'extension, Apache-2.0 pour les modèles et Tesseract, BSD pour ncnn et
   Leptonica. Détail dans `NOTICES.md` et `LICENSES/`. Aucune ne demande d'acceptation.
 
+## Configuration requise
+
+Processeur seul, aucun GPU ; environ 0,3 Go de RAM pendant la lecture. Linux x86-64 (glibc 2.28 ou plus récente), Windows 10/11
+x64, macOS 12 ou plus récent sur Apple Silicon. Tout ordinateur qui fait tourner Muxiveo convient (8 Go de RAM).
+
 ## Construction
 
 ```bash
