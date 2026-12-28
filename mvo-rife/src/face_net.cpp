@@ -472,6 +472,8 @@ bool Restorer::run(const float* rgb, Plane& luma, std::string& error)
     if (z.w != 16 || z.h != 16 || z.c != DEPTH)
         return false;
     ncnn::Mat q(16, 16, DEPTH);
+    if (q.empty())
+        return false;
     bool finite = true;
     std::vector<int> choice(CELLS);
     restore_auto::detail::for_tasks(8, [&](int t) {

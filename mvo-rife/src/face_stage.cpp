@@ -341,7 +341,7 @@ void FaceStage::network()
         lock.lock();
         queue.pop_front();
         job->done = true;
-        total.networks += !left;
+        total.networks += !left && why.empty();
         total.drawn += left;
         if (net.loaded())
             total.backend = net.backend();
