@@ -550,7 +550,7 @@ bool FaceStage::compose(Track& t, const Frame& f, int64_t k, face::Light::Patch&
     });
     constexpr int HW = ZONE_W / 2, HH = ZONE_H / 2, HALF = HW * HH;
     struct Near { Seen* s; Plane fx, fy; };
-    std::vector<Near> near;
+    std::vector<Near> around;
     for (int way : {-1, 1})
     {
         Plane fx((size_t)HALF, 0.f), fy(fx), gx(fx), gy(fx), sx(fx), sy(fx);
@@ -573,16 +573,16 @@ bool FaceStage::compose(Track& t, const Frame& f, int64_t k, face::Light::Patch&
                 fx[i] += sx[i], fy[i] += sy[i];
             // une image sur deux, les mêmes pour toutes celles du plan : sinon le détail changerait d'une image à l'autre
             if ((n <= 2 || to->k % 2 == 0) && to->work && !to->work->detail.empty() && to->fit > 0)
-                near.push_back({to, fx, fy});
+                around.push_back({to, fx, fy});
             from = to;
         }
     }
     const Plane mine = unpack(self->film);
-    std::vector<Plane> sums(near.size()), weights(near.size());
-    restore_auto::detail::for_tasks((int)near.size(), [&](int i) {
-        Seen& s = *near[i].s;
+    std::vector<Plane> sums(around.size()), weights(around.size());
+    restore_auto::detail::for_tasks((int)around.size(), [&](int i) {
+        Seen& s = *around[i].s;
         const float q = 1.f / 32767, fit = (float)s.fit;
-        Plane gx = spread(near[i].fx), gy = spread(near[i].fy), seen((size_t)ZONE), d((size_t)ZONE), &out = sums[i], &w = weights[i];
+        Plane gx = spread(around[i].fx), gy = spread(around[i].fy), seen((size_t)ZONE), d((size_t)ZONE), &out = sums[i], &w = weights[i];
         for (int y = 0; y < ZONE_H; y++)
             for (int x = 0; x < ZONE_W; x++)
                 gx[(size_t)y * ZONE_W + x] += x, gy[(size_t)y * ZONE_W + x] += y;
@@ -605,7 +605,7 @@ bool FaceStage::compose(Track& t, const Frame& f, int64_t k, face::Light::Patch&
             const float v = self->work->detail[p] * (1.f / 32767), w = (float)self->fit;
             e[p] = v * w, ee[p] = v * v * w, n[p] = w;
         }
-    for (size_t i = 0; i < near.size(); i++)
+    for (size_t i = 0; i < around.size(); i++)
         for (int p = 0; p < ZONE; p++)
         {
             const float v = sums[i][p], w = weights[i][p];
