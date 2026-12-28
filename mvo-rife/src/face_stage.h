@@ -34,7 +34,7 @@ public:
     using Sink = std::function<bool(Frame&&)>;
 
     bool init(ncnn::VulkanDevice* dev, bool fp16, const std::filesystem::path& dir, const FrameFormat& fmt, const ColorParams& color,
-              const std::string& transfer, int step, Sink sink, std::string& error);
+              const std::string& transfer, int step, const face::Restorer::Accelerator& trt, Sink sink, std::string& error);
     bool push(Frame&& frame);
     bool finish();
 
@@ -43,8 +43,9 @@ public:
     {
         int64_t tracks = 0, frames = 0, networks = 0;
         size_t held_bytes = 0;  // au plus
+        std::string backend;
     };
-    const Stats& stats() const { return total; }
+    const Stats& stats() const { return total; }  // après finish
     const std::string& failure() const { return failed; }  // non vide : visages abandonnés en cours de film
 
 private:
@@ -108,6 +109,7 @@ private:
     face::Light light;
     ncnn::VulkanDevice* dev = nullptr;
     bool fp16 = true;
+    face::Restorer::Accelerator accelerator;
     std::filesystem::path dir;
     FrameFormat fmt;
     int step = 1, reduce = 2;

@@ -10,6 +10,14 @@ Extension de Muxiveo : installée, mise à jour et supprimée par l'application 
 utilisateur. Le moteur, ses modèles, les poids de son sélecteur et ses préréglages évoluent sans release de
 Muxiveo : l'application retient la version la plus récente dont le contrat (`--capabilities`) lui est connu.
 
+## À venir
+
+- **Visages reconstruits** (`--faces`, avec `--restore`) : un visage flou retrouve le détail que le film n'a plus, dosé selon son
+  flou ; un visage net, un profil marqué ou un visage trop petit restent tels quels. Luma seule, couleurs du film gardées. Chaque
+  visage est suivi dans son plan et stabilisé sur ses images voisines. Une image sans visage retouché sort de l'étage identique à
+  l'octet. Modèles dans `<exe>/face-models/` (`--capabilities` : `faces.models`), chargés au premier visage ; absents ou en échec :
+  avertissement, film traité sans eux.
+
 ## Nouveautés 1.16.0
 
 - **Netteté** (`--sharpen <k>`, k ∈ ]0 ; 4], absente par défaut) : accentue la luma de toutes les trames produites, après

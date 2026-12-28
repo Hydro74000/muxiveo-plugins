@@ -1819,8 +1819,15 @@ static int run(const Options& o, const fs::path& exe_dir)
                 const auto pass_on = [&](FaceStage::Frame&& f) {
                     return restored_queue.push(Restored{std::static_pointer_cast<Words>(f.owner), f.cut, f.marked});
                 };
+                face::Restorer::Accelerator accelerator;
+                accelerator.quiet = o.quiet;
+                if (o.backend != "vulkan" && !o.trt_plugin.empty())
+                {
+                    accelerator.plugin = path_from_utf8(o.trt_plugin);
+                    accelerator.cache = o.trt_cache.empty() ? default_trt_cache() : path_from_utf8(o.trt_cache);
+                }
                 with_faces = face_stage.init(ncnn::get_gpu_device(o.gpu >= 0 ? o.gpu : ncnn::get_default_gpu_index()), !o.fp32,
-                                             exe_dir / "face-models", fmt, color, o.transfer, o.restore_dither == "8" ? 4 : 1, pass_on, why);
+                                             exe_dir / "face-models", fmt, color, o.transfer, o.restore_dither == "8" ? 4 : 1, accelerator, pass_on, why);
                 if (!with_faces)
                     fprintf(stderr, "warning: visages non reconstruits : %s\n", why.c_str());
             }
@@ -1930,9 +1937,9 @@ static int run(const Options& o, const fs::path& exe_dir)
             if (with_faces && !face_stage.failure().empty())
                 fprintf(stderr, "warning: visages abandonnés en cours de film : %s\n", face_stage.failure().c_str());
             if (with_faces && !o.quiet)
-                fprintf(stderr, "info: visages : %lld suivi(s), %lld image(s) retouchée(s), %lld passage(s) du réseau, %zu Mo tenus au plus\n",
+                fprintf(stderr, "info: visages : %lld suivi(s), %lld image(s) retouchée(s), %lld passage(s) du réseau, %zu Mo tenus au plus, %s\n",
                         (long long)face_stage.stats().tracks, (long long)face_stage.stats().frames, (long long)face_stage.stats().networks,
-                        face_stage.stats().held_bytes >> 20);
+                        face_stage.stats().held_bytes >> 20, face_stage.stats().networks ? face_stage.stats().backend.c_str() : "réseau non chargé");
             return;
         }
         for (;;)

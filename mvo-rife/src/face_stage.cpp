@@ -49,13 +49,15 @@ Plane unpack(const std::vector<uint16_t>& v)
 }  // namespace
 
 bool FaceStage::init(ncnn::VulkanDevice* device, bool half, const std::filesystem::path& folder, const FrameFormat& format,
-                     const ColorParams& color, const std::string& transfer, int codes, Sink out, std::string& error)
+                     const ColorParams& color, const std::string& transfer, int codes, const Restorer::Accelerator& trt, Sink out,
+                     std::string& error)
 {
     dev = device;
     fp16 = half;
     dir = folder;
     fmt = format;
     step = codes;
+    accelerator = trt;
     sink = std::move(out);
     reduce = std::max(1, (int)std::lround(fmt.width / 960.));
     light.init(fmt, color, transfer);
@@ -280,7 +282,7 @@ void FaceStage::network()
         lock.unlock();
         std::string why;
         Plane out, add;
-        if ((net.loaded() || net.load(dev, dir, fp16, why)) && net.run(job->rgb.data(), out, why))
+        if ((net.loaded() || net.load(dev, dir, fp16, accelerator, why)) && net.run(job->rgb.data(), out, why))
         {
             add.resize((size_t)AREA);
             detail(out.data(), job->film.data(), add.data(), job->softness);
@@ -297,6 +299,8 @@ void FaceStage::network()
         lock.lock();
         queue.pop_front();
         job->done = true;
+        if (net.loaded())
+            total.backend = net.backend();
         if (!why.empty())
         {
             trouble = why;

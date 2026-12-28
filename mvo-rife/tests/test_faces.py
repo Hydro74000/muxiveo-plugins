@@ -1,0 +1,265 @@
+"""Visages reconstruits (--faces) de bout en bout : rien ne change sans visage, luma seule, coupes, arrêt, repli.
+
+Exige le binaire (``MUXIVEO_RIFE_BIN``) avec ses dossiers ``restore-models`` et ``face-models``, et un GPU Vulkan.
+Les visages sont dessinés puis rendus flous ; ``MUXIVEO_RIFE_TRT_PLUGIN`` ajoute les contrôles du plugin TensorRT.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+RIFE_BIN = os.environ.get("MUXIVEO_RIFE_BIN") or shutil.which("muxiveo-rife") or ""
+TRT_PLUGIN = os.environ.get("MUXIVEO_RIFE_TRT_PLUGIN", "")
+W, H, N = 640, 480, 24
+
+
+def _ready() -> bool:
+    if not RIFE_BIN or not Path(RIFE_BIN).is_file():
+        return False
+    caps = json.loads(subprocess.run([RIFE_BIN, "--capabilities"], capture_output=True, text=True, timeout=60).stdout or "{}")
+    if not caps.get("faces", {}).get("models") or not caps.get("restore", {}).get("models"):
+        return False
+    gpus = subprocess.run([RIFE_BIN, "--list-gpus"], capture_output=True, text=True, timeout=60)
+    return gpus.returncode == 0 and bool(json.loads(gpus.stdout or "{}").get("gpus"))
+
+
+pytestmark = pytest.mark.skipif(not _ready(), reason="binaire, GPU Vulkan, graphes de restauration et des visages requis")
+
+
+def _blur(a: np.ndarray, sigma: float) -> np.ndarray:
+    r = int(3 * sigma + 1)
+    k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2)
+    k /= k.sum()
+    for axis in (0, 1):
+        a = np.apply_along_axis(lambda v: np.convolve(np.pad(v, r, mode="edge"), k, "valid"), axis, a)
+    return a
+
+
+@lru_cache(None)
+def _face(size: int = 220, sigma: float = 2.2) -> tuple[np.ndarray, np.ndarray]:
+    """Visage de face dessiné (luma 0–1 et masque), flou."""
+    v, u = np.mgrid[-1:1:size * 1j, -1:1:size * 1j]
+    inside = (u / 0.68) ** 2 + (v / 0.92) ** 2 < 1
+    y = 0.62 - 0.22 * u ** 2 - 0.10 * v ** 2
+    ell = lambda cu, cv, a, b: ((u - cu) / a) ** 2 + ((v - cv) / b) ** 2 < 1  # noqa: E731
+    y[ell(0, -0.95, 0.85, 0.42)] = 0.12
+    for s in (-1, 1):
+        y[ell(s * 0.29, -0.13, 0.17, 0.11)] -= 0.10
+        y[ell(s * 0.29, -0.31, 0.17, 0.035)] = 0.18
+        y[ell(s * 0.29, -0.13, 0.125, 0.06)] = 0.80
+        y[ell(s * 0.29, -0.13, 0.055, 0.06)] = 0.08
+        y[ell(s * 0.075, 0.22, 0.045, 0.028)] = 0.24
+    y[ell(0.02, 0.05, 0.05, 0.20)] += 0.06
+    y[ell(0, 0.47, 0.25, 0.075)] = 0.36
+    y[ell(0, 0.465, 0.21, 0.012)] = 0.15
+    return _blur(np.where(inside, y, 0.35), sigma), _blur(inside.astype(float), sigma)
+
+
+def _clip(faces: bool = True, n: int = N, cut: int = -1, depth: int = 10, full: bool = False) -> bytes:
+    """Fond en dégradé, visage qui glisse d'un pixel par image ; cut : première image d'un plan sans visage."""
+    rng = np.random.default_rng(7)
+    yy, xx = np.mgrid[0:H, 0:W]
+    tag = {8: b"C420mpeg2", 10: b"C420p10 XYSCSS=420P10"}[depth]
+    out = [b"YUV4MPEG2 W%d H%d F24:1 Ip A1:1 %s\n" % (W, H, tag)]
+    y0, span = (0, 1023) if full else (64, 876)
+    face, mask = _face()
+    for t in range(n):
+        y = 0.30 + 0.12 * xx / W + 0.05 * yy / H
+        if 0 <= cut <= t:
+            y = 0.75 - y
+        elif faces:
+            box = (slice(120, 340), slice(180 + t, 400 + t))
+            y[box] = y[box] * (1 - mask) + face * mask
+        code = y0 + span * y + rng.normal(0, 3, y.shape)
+        kind = "<u2" if depth > 8 else "u1"
+        scale = 1 if depth > 8 else 4
+        c = np.full((H // 2, W // 2), 512 // scale, kind)
+        out.append(b"FRAME\n" + np.clip(np.rint(code / scale), 0, 1023 // scale).astype(kind).tobytes() + 2 * c.tobytes())
+    return b"".join(out)
+
+
+def _run(src: bytes, *args: str, binary: str = RIFE_BIN, matrix: str = "bt709", env: dict[str, str] | None = None,
+         backend: tuple[str, ...] = ("--backend", "vulkan")) -> tuple[bytes, str]:
+    r = subprocess.run([binary, "--matrix", matrix, "--chroma-loc", "left", "--restore", "total", *args, *backend], input=src,
+                       capture_output=True, timeout=600, env={**os.environ, **(env or {})}, check=False)
+    log = r.stderr.decode("utf-8", "replace")
+    assert r.returncode == 0, log[-800:]
+    return r.stdout, log
+
+
+def _frames(data: bytes) -> list[np.ndarray]:
+    head = data[:data.index(b"\n")]
+    kind = "<u2" if b"p10" in head or b"p16" in head else "u1"
+    size, i, out = W * H * 3 // 2 * np.dtype(kind).itemsize, len(head) + 1, []
+    while i < len(data):
+        i = data.index(b"\n", i) + 1
+        out.append(np.frombuffer(data[i:i + size], kind).astype(np.int32))
+        i += size
+    return out
+
+
+def _count(log: str) -> tuple[int, int]:
+    found = re.search(r"visages : (\d+) suivi\(s\), (\d+) image\(s\)", log)
+    assert found, log[-800:]
+    return int(found[1]), int(found[2])
+
+
+def test_faces_need_the_denoiser():
+    r = subprocess.run([RIFE_BIN, "--factor", "2", "--faces"], input=b"", capture_output=True, timeout=60, check=False)
+    assert r.returncode != 0 and "--restore" in r.stderr.decode()
+
+
+@pytest.mark.parametrize("extra", [("--factor", "1"), ("--factor", "2"),
+                                   ("--factor", "1", "--sharpen", "1", "--relief", "0.6", "--work-depth", "16")])
+def test_without_face_the_output_is_identical(extra):
+    src = _clip(faces=False)
+    plain, _ = _run(src, *extra)
+    asked, log = _run(src, *extra, "--faces")
+    assert asked == plain and _count(log) == (0, 0)
+
+
+def test_blurred_face_is_rebuilt_in_luma_only_and_repeatably():
+    src = _clip()
+    plain, _ = _run(src, "--factor", "1")
+    asked, log = _run(src, "--factor", "1", "--faces")
+    again, _ = _run(src, "--factor", "1", "--faces")
+    tracks, touched = _count(log)
+    assert tracks == 1 and touched >= N - 2 and asked == again
+    for t, (a, b) in enumerate(zip(_frames(plain), _frames(asked), strict=True)):
+        assert np.array_equal(a[W * H:], b[W * H:])
+        far = np.ones((H, W), bool)
+        far[80:380, 140 + t:440 + t] = False
+        assert np.array_equal(a[:W * H].reshape(H, W)[far], b[:W * H].reshape(H, W)[far])
+
+
+def test_nothing_crosses_a_cut():
+    src = _clip(cut=11)
+    plain, asked = (_frames(_run(src, "--factor", "1", *f)[0]) for f in ((), ("--faces",)))
+    changed = [not np.array_equal(a, b) for a, b in zip(plain, asked, strict=True)]
+    assert any(changed[:11]) and not any(changed[11:])
+
+
+@pytest.mark.parametrize("n", [1, 2, 4, 6, 15, 17])
+def test_short_streams_keep_every_image(n):
+    out, _ = _run(_clip(n=n), "--factor", "1", "--faces")
+    assert len(_frames(out)) == n
+
+
+@pytest.mark.parametrize(("depth", "full", "transfer", "matrix"), [
+    (8, False, "sdr", "bt709"), (10, True, "sdr", "bt709"), (10, False, "pq", "bt2020nc"), (10, False, "hlg", "bt2020nc")])
+def test_formats(depth, full, transfer, matrix):
+    args = ("--factor", "1", "--transfer", transfer, "--range", "full" if full else "limited")
+    src = _clip(depth=depth, full=full)
+    plain, asked = (_frames(_run(src, *args, *f, matrix=matrix)[0]) for f in ((), ("--faces",)))
+    assert len(asked) == N
+    for a, b in zip(plain, asked, strict=True):
+        assert np.array_equal(a[W * H:], b[W * H:])
+        assert np.abs(b - a)[:W * H].max() < (1 << depth) * 0.4
+
+
+def test_interpolation_keeps_the_rebuilt_images():
+    src = _clip()
+    alone = _frames(_run(src, "--factor", "1", "--faces")[0])
+    both = _frames(_run(src, "--factor", "2", "--faces")[0])
+    assert len(both) == 2 * N and all(np.array_equal(both[2 * i], alone[i]) for i in range(N))
+
+
+def test_closed_output_stops_the_engine():
+    p = subprocess.Popen([RIFE_BIN, "--matrix", "bt709", "--restore", "total", "--factor", "1", "--faces", "--backend", "vulkan"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    assert p.stdin and p.stdout
+    p.stdout.close()
+    try:
+        p.stdin.write(_clip(n=60))
+        p.stdin.close()
+    except BrokenPipeError:
+        pass
+    p.wait(timeout=120)
+
+
+def _installation(folder: Path, *without: str) -> str:
+    """Copie du moteur, modèles en liens, fichiers nommés absents de face-models."""
+    source = Path(RIFE_BIN).resolve().parent
+    shutil.copy2(Path(RIFE_BIN).resolve(), folder / "muxiveo-rife")
+    for name in ("restore-models", "rife-models", "models.json", "presets.json"):
+        if (source / name).exists():
+            (folder / name).symlink_to(source / name)
+    (folder / "face-models").mkdir()
+    for file in (source / "face-models").iterdir():
+        if file.name not in without:
+            (folder / "face-models" / file.name).symlink_to(file)
+    return str(folder / "muxiveo-rife")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="liens symboliques")
+@pytest.mark.parametrize("missing", ["yunet.ncnn.bin", "face-decoder.ncnn.bin", "codebook.bin"])
+def test_missing_network_leaves_the_film_untouched(tmp_path, missing):
+    src = _clip()
+    out, log = _run(src, "--factor", "1", "--faces", binary=_installation(tmp_path, missing))
+    assert "warning: visages" in log and out == _run(src, "--factor", "1")[0]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="liens symboliques")
+def test_damaged_network_leaves_the_film_untouched(tmp_path):
+    binary = _installation(tmp_path, "codebook.bin")
+    (tmp_path / "face-models" / "codebook.bin").write_bytes(b"abc")
+    src = _clip()
+    out, log = _run(src, "--factor", "1", "--faces", binary=binary)
+    assert "warning: visages" in log and out == _run(src, "--factor", "1")[0]
+
+
+needs_trt = pytest.mark.skipif(not TRT_PLUGIN or os.name == "nt", reason="plugin TensorRT (MUXIVEO_RIFE_TRT_PLUGIN) requis")
+
+
+def _trt(cache: Path, plugin: str | Path = TRT_PLUGIN) -> tuple[str, ...]:
+    return ("--trt-plugin", str(plugin), "--trt-cache", str(cache), "--backend", "auto")
+
+
+@pytest.fixture(scope="module")
+def trt_cache(tmp_path_factory) -> Path:
+    given = os.environ.get("MUXIVEO_RIFE_TRT_CACHE")
+    return Path(given) if given else tmp_path_factory.mktemp("trt")
+
+
+@needs_trt
+def test_tensorrt_matches_vulkan(trt_cache):
+    src = _clip()
+    plain, vulkan = (_frames(_run(src, "--factor", "1", *f)[0]) for f in ((), ("--faces",)))
+    base = _frames(_run(src, "--factor", "1", backend=_trt(trt_cache))[0])
+    out, log = _run(src, "--factor", "1", "--faces", backend=_trt(trt_cache))
+    assert re.search(r"info: visages .*TensorRT", log), log[-800:]
+    added = [np.stack(a).astype(float) - np.stack(b) for a, b in ((vulkan, plain), (_frames(out), base))]
+    assert np.sqrt(np.mean((added[0] - added[1]) ** 2)) < 0.25 * np.sqrt(np.mean(added[0] ** 2))
+
+
+@needs_trt
+def test_damaged_recipe_falls_back_to_vulkan(tmp_path):
+    binary = _installation(tmp_path, "face-graph.bin")
+    recipe = bytearray((Path(RIFE_BIN).resolve().parent / "face-models" / "face-graph.bin").read_bytes())
+    recipe[len(recipe) // 2] ^= 0xFF
+    (tmp_path / "face-models" / "face-graph.bin").write_bytes(recipe)
+    out, log = _run(_clip(), "--factor", "1", "--faces", binary=binary, backend=_trt(tmp_path / "cache"))
+    assert "TensorRT indisponible" in log and _count(log)[1] > 0 and len(_frames(out)) == N
+    assert not list((tmp_path / "cache").glob("face-*"))
+
+
+@needs_trt
+def test_tensorrt_failure_midway_goes_on_in_vulkan(tmp_path, trt_cache):
+    compiler = shutil.which("c++") or shutil.which("g++")
+    if not compiler:
+        pytest.skip("compilateur C++ requis")
+    subprocess.run([compiler, "-std=c++17", "-shared", "-fPIC", str(Path(__file__).with_name("trt_failing_plugin.cpp")),
+                    "-o", str(tmp_path / "libmvo_rife_trt.so"), "-ldl"], check=True)
+    env = {"MVO_TEST_FAIL_GRAPH_AT": "3", "MVO_TEST_PLUGIN": str(Path(TRT_PLUGIN) / "libmvo_rife_trt.so")}
+    out, log = _run(_clip(), "--factor", "1", "--faces", backend=_trt(trt_cache, tmp_path), env=env)
+    assert "visages : échec de TensorRT (panne simulée), suite du film en Vulkan" in log, log[-800:]
+    assert len(_frames(out)) == N and _count(log)[1] >= N - 2
