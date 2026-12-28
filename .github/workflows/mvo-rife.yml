@@ -117,6 +117,12 @@ jobs:
               || curl -fsSL https://raw.githubusercontent.com/KhronosGroup/MoltenVK/main/LICENSE -o "$LIC"
             EXTRA=(--moltenvk "$MVK/lib/libMoltenVK.dylib" "$LIC")
           fi
+          # Branche dont les réseaux des visages ne sont pas encore publiés : archive d'essai sans eux. Un tag les exige.
+          URL=$(python -c 'import json; print(json.load(open("mvo-rife/face_models.json"))["models"]["face-models"]["files"]["codebook.bin"]["url"])')
+          if [ "$GITHUB_REF_TYPE" != "tag" ] && ! curl -fsSIL "$URL" >/dev/null 2>&1; then
+            echo "::warning::réseaux des visages non publiés : archive sans visages"
+            EXTRA+=(--without-faces)
+          fi
           python mvo-rife/scripts/package.py ${{ matrix.platform }} "$BIN" build/dist "${EXTRA[@]}"
           DIR="build/dist/mvo-rife-${{ steps.version.outputs.version }}-${{ matrix.platform }}"
           python -c 'import pathlib,sys; print("bin=" + str(pathlib.Path(sys.argv[1]).resolve()))' \
