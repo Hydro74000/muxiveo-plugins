@@ -52,7 +52,8 @@ lui-même (page Extensions). Sans lui, ou au moindre problème, le traitement co
 | 4K, amélioration, visages et interpolation | 12 Go | 16 Go |
 
 Encodage sur la même carte compris. RAM de l'ordinateur : 16 Go en 1080p, 32 Go en 4K. En 4K avec tous les traitements, une
-carte de 8 Go manque de mémoire : désactiver l'accélération dans Muxiveo (page Extensions), le calcul Vulkan en occupe moins.
+carte de 8 Go manque de mémoire : Muxiveo garde alors de lui-même le calcul Vulkan, qui en occupe moins, et le signale (moteur
+1.17.0 ou plus récent ; sinon, désactiver l'accélération dans la page Extensions).
 
 Au premier usage d'un modèle, le moteur TensorRT est préparé pour votre carte puis mis en cache (quelques
 secondes) ; les utilisations suivantes démarrent immédiatement.

@@ -953,6 +953,19 @@ static bool gpu_unsupported(int i, std::string* why = nullptr)
     return true;
 }
 
+// Mémoire propre à la carte (Mio) : le plus grand tas local au périphérique ; 0 pour un GPU intégré, qui partage la RAM.
+static unsigned long long gpu_memory_mb(const ncnn::GpuInfo& info)
+{
+    if (info.type() != 0)
+        return 0;
+    const VkPhysicalDeviceMemoryProperties& memory = info.physicalDeviceMemoryProperties();
+    VkDeviceSize largest = 0;
+    for (uint32_t i = 0; i < memory.memoryHeapCount; i++)
+        if (memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+            largest = std::max(largest, memory.memoryHeaps[i].size);
+    return static_cast<unsigned long long>(largest >> 20);
+}
+
 static int list_gpus(const Options& o)
 {
     const int count = ncnn::get_gpu_count();
@@ -1028,8 +1041,8 @@ static int list_gpus(const Options& o)
         trt_fields += ", \"trt_status\": \"" + json_escape(trt_reason) + "\"";
         if (info.vendor_id() == NVIDIA_VENDOR_ID && cuda_version > 0)
             trt_fields += ", \"cuda_driver\": \"" + std::to_string(cuda_version / 1000) + "." + std::to_string((cuda_version % 1000) / 10) + "\"";
-        printf("%s{\"index\": %d, \"name\": \"%s\", \"type\": \"%s\", \"fp16\": %s, \"nvof\": %s, \"nvof_status\": \"%s\"%s}",
-               first ? "" : ", ", i, json_escape(info.device_name()).c_str(), type,
+        printf("%s{\"index\": %d, \"name\": \"%s\", \"type\": \"%s\", \"memory_mb\": %llu, \"fp16\": %s, \"nvof\": %s, \"nvof_status\": \"%s\"%s}",
+               first ? "" : ", ", i, json_escape(info.device_name()).c_str(), type, gpu_memory_mb(info),
                info.support_fp16_storage() ? "true" : "false", nvof_ok ? "true" : "false",
                json_escape(nvof_status).c_str(), trt_fields.c_str());
         first = false;

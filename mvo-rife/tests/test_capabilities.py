@@ -129,3 +129,11 @@ def test_restore_without_graphs_fails_cleanly(tmp_path):
     out = subprocess.run([RIFE_BIN, "--factor", "1", "--matrix", "bt709", "--restore", "auto", "--restore-model",
                           str(tmp_path / "absent")], capture_output=True, input=header + frame, timeout=120)
     assert out.returncode == 3 and "graphe de restauration introuvable" in out.stderr.decode()
+
+
+@pytest.mark.skipif(not RIFE_BIN or not Path(RIFE_BIN).is_file(), reason="MUXIVEO_RIFE_BIN absent")
+def test_list_gpus_gives_the_memory_of_each_card():
+    """Mémoire propre à la carte, lue par Muxiveo avant de choisir TensorRT ; 0 si elle est partagée avec la RAM."""
+    out = subprocess.run([RIFE_BIN, "--list-gpus"], capture_output=True, encoding="utf-8", timeout=60)
+    for gpu in json.loads(out.stdout or "{}").get("gpus", []):
+        assert (gpu["memory_mb"] >= 512) if gpu["type"] == "discrete" else gpu["memory_mb"] == 0

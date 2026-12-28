@@ -38,7 +38,7 @@ Avec 8 Go et tout activé en 4K, la carte est pleine : fermer les autres logicie
 d'encodage courants. Relevé sur RTX 3070 : NVEncC P4 et P7 aboutissent ; P7 avec UHQ, anticipation de 32 images et deux passes
 échoue, le pilote graphique étant réinitialisé faute de mémoire.
 
-## À venir
+## Nouveautés 1.17.0
 
 - **Visages reconstruits** (`--faces`, avec `--restore`) : un visage flou retrouve du détail, sans devenir bien plus net que
   les cheveux et le cou. Un visage net, un profil marqué, un visage trop petit, dessiné ou animé restent tels quels. Luma
@@ -48,6 +48,8 @@ d'encodage courants. Relevé sur RTX 3070 : NVEncC P4 et P7 aboutissent ; P7 ave
   - Une image sans visage retouché sort de l'étage identique à l'octet.
   - Composant séparé ([`mvo-face-models`](../mvo-face-models/README.md)), livré dans `<exe>/face-models/` et chargé au premier
     visage ; absent ou en échec : avertissement, film traité sans lui.
+- **Mémoire de la carte** : `--list-gpus` l'indique (`memory_mb`, 0 pour un GPU intégré). Muxiveo s'en sert pour garder le calcul
+  Vulkan quand TensorRT ne tiendrait pas sur la carte.
 
 ## Nouveautés 1.16.0
 
@@ -518,7 +520,7 @@ done in=240 out=480 interpolated=238 scenes=1 static=0 seconds=16.89 exit=0
 
 Codes de sortie : `0` OK, `1` usage, `2` entrée invalide, `3` GPU/modèle, `4` E/S (pipe fermé),
 `5` mémoire GPU (VRAM) insuffisante.
-`--list-gpus` affiche les GPU en JSON (avec la disponibilité du flux optique NVIDIA).
+`--list-gpus` affiche les GPU en JSON (avec la mémoire de la carte et la disponibilité du flux optique NVIDIA).
 
 En-têtes y4m et options numériques sont lus strictement (1.2.3) : jetons
 entièrement numériques, dimensions de 1 à 32768 et au plus 2²⁸ échantillons de
