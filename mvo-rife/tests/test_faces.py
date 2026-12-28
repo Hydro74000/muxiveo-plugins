@@ -68,26 +68,27 @@ def _face(size: int = 220, sigma: float = 2.2) -> tuple[np.ndarray, np.ndarray]:
     return _blur(np.where(inside, y, 0.35), sigma), _blur(inside.astype(float), sigma)
 
 
-def _clip(faces: bool = True, n: int = N, cut: int = -1, depth: int = 10, full: bool = False) -> bytes:
+def _clip(faces: bool = True, n: int = N, cut: int = -1, depth: int = 10, full: bool = False,
+          chroma: tuple[int, int] = (512, 512), size: int = 220) -> bytes:
     """Fond en dégradé, visage qui glisse d'un pixel par image ; cut : première image d'un plan sans visage."""
     rng = np.random.default_rng(7)
     yy, xx = np.mgrid[0:H, 0:W]
     tag = {8: b"C420mpeg2", 10: b"C420p10 XYSCSS=420P10"}[depth]
     out = [b"YUV4MPEG2 W%d H%d F24:1 Ip A1:1 %s\n" % (W, H, tag)]
     y0, span = (0, 1023) if full else (64, 876)
-    face, mask = _face()
+    face, mask = _face(size, 2.2 if size == 220 else 1.6)
     for t in range(n):
         y = 0.30 + 0.12 * xx / W + 0.05 * yy / H
         if 0 <= cut <= t:
             y = 0.75 - y
         elif faces:
-            box = (slice(120, 340), slice(180 + t, 400 + t))
+            box = (slice(120, 120 + size), slice(180 + t, 180 + size + t))
             y[box] = y[box] * (1 - mask) + face * mask
         code = y0 + span * y + rng.normal(0, 3, y.shape)
         kind = "<u2" if depth > 8 else "u1"
         scale = 1 if depth > 8 else 4
-        c = np.full((H // 2, W // 2), 512 // scale, kind)
-        out.append(b"FRAME\n" + np.clip(np.rint(code / scale), 0, 1023 // scale).astype(kind).tobytes() + 2 * c.tobytes())
+        u, v = (np.full((H // 2, W // 2), c // scale, kind).tobytes() for c in chroma)
+        out.append(b"FRAME\n" + np.clip(np.rint(code / scale), 0, 1023 // scale).astype(kind).tobytes() + u + v)
     return b"".join(out)
 
 
@@ -208,14 +209,20 @@ def test_short_streams_keep_every_image(n):
     (8, False, "sdr", "bt709"), (10, True, "sdr", "bt709"), (10, False, "pq", "bt2020nc"), (10, False, "hlg", "bt2020nc")])
 def test_formats(depth, full, transfer, matrix):
     args = ("--factor", "1", "--transfer", transfer, "--range", "full" if full else "limited")
-    src = _clip(depth=depth, full=full)
+    src = _clip(depth=depth, full=full, chroma=(470, 560))
     plain, asked = (_frames(_run(src, *args, *f, matrix=matrix)[0]) for f in ((), ("--faces",)))
-    assert len(asked) == N
+    assert len(asked) == N and any(not np.array_equal(a, b) for a, b in zip(plain, asked, strict=True))
     for a, b in zip(plain, asked, strict=True):
         assert np.array_equal(a[W * H:], b[W * H:])
         assert np.abs(b - a)[:W * H].max() < (1 << depth) * 0.4
-        # pic borné en R'G'B' : un code 8 bits de luma au plus, selon la chroma
-        assert b[:W * H].max() <= a[:W * H].max() + (1 << depth) // 256
+        # pic borné en R'G'B' : deux codes 8 bits de luma au plus, la chroma bruitée variant d'un code
+        assert b[:W * H].max() <= a[:W * H].max() + 2 * (1 << depth) // 256
+
+
+def test_small_face_is_rebuilt():
+    src = _clip(size=130)
+    _, log = _run(src, "--factor", "1", "--faces")
+    assert _count(log)[0] == 1 and _count(log)[1] >= N - 2
 
 
 def test_interpolation_keeps_the_rebuilt_images():

@@ -70,6 +70,9 @@ private:
 
 // Détail à ajouter (sortie du réseau, luma de l'image débruitée) et flou du visage : rapport des finesses.
 void detail(const float* net, const float* film, float* out, double& softness);
+// Détail de la zone, avant sa pose : ramené à la finesse d'une image plus petite que le carré (sinon contours en escalier) et
+// retiré du contour contre un fond éblouissant (un reflet de l'œil est trop petit pour compter). film : zone de l'image visée.
+void temper(Plane& detail, const float* film, const Affine& a);
 
 // Zone du carré couverte par l'ovale : seule recalée et posée.
 constexpr int ZONE_X = 80, ZONE_Y = 72, ZONE_W = 352, ZONE_H = 416, ZONE = ZONE_W * ZONE_H;

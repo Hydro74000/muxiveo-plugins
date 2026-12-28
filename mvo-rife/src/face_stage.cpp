@@ -19,6 +19,8 @@ constexpr int MAX_FACES = 8;
 constexpr int IDLE = 24;         // images sans visage avant de rendre la mémoire de travail
 constexpr double SCALE = .83;    // mesure du flou du réseau allégé, face à celle de l'original
 constexpr double SHARP = 1.3;    // flou à partir duquel un visage est retouché
+constexpr double FINE = .36, FINEST = .33, MORE = .7;  // visage bien plus grand que l'entrée du réseau : flou de plus exigé
+constexpr double WIDE = 3.3, WIDEST = 4.6;  // même flou, en pixels d'une image HD (de l'image si elle est plus petite)
 constexpr int SPARSE = 3;        // visage nettement assez net depuis 13 images : mesuré une image sur trois
 
 double median(std::vector<double> v)
@@ -75,7 +77,7 @@ const FaceStage::Frame* FaceStage::held(int64_t k) const
     return window.empty() || k < window.front().k || k > window.back().k ? nullptr : &window[(size_t)(k - window.front().k)].frame;
 }
 
-FaceStage::~FaceStage()
+void FaceStage::close()
 {
     if (sight.valid())
         sight.wait();
@@ -316,7 +318,7 @@ void FaceStage::network()
         try
         {
             if (drawn(*job))
-                left = true;
+                left = job->drawn = true;
             else if ((net.loaded() || net.load(dev, dir, fp16, accelerator, why)) && net.run(job->rgb.data(), out, why))
             {
                 add.resize((size_t)AREA);
@@ -401,6 +403,12 @@ void FaceStage::extract(Track& t, Seen& s)
             p[i] += t.at(k)->points[i] / (2 * r + 1);
     double residual = 0;
     s.to_square = align(p, residual);
+    if (s.seen)  // profil bref, effacé par la moyenne des repères
+    {
+        double alone = 0;
+        align(s.points, alone);
+        residual = std::max(residual, alone - 2);
+    }
     s.fit = std::clamp((16 - residual) / 6, 0., 1.);
     s.ready = true;
     const Frame* f = held(s.k);
@@ -449,8 +457,16 @@ double FaceStage::strength(const Track& t, int64_t k) const
         for (int64_t i = std::max(a, c - MEDIAN); i <= std::min(b, c + MEDIAN); i++)
             if (const Seen* s = t.at(i); s && s->work)
                 v.push_back(s->work->softness);
-        double x = std::clamp((median(std::move(v)) / SCALE - SHARP) / .5, 0., 1.);
-        sum += x * x * (3 - 2 * x);
+        const double soft = median(std::move(v)) / SCALE;
+        const Affine& a = t.at(c)->to_square;
+        const double scale = std::hypot(a.m[0], a.m[1]);
+        // très gros plan : l'image porte des détails que le réseau ne voit pas, il faut un flou franc pour y toucher
+        const double sharp = SHARP + MORE * std::clamp((FINE - scale) / (FINE - FINEST), 0., 1.);
+        const double x = std::clamp((soft - sharp) / .5, 0., 1.);
+        // flou très large dans l'image (très gros plan bougé ou hors mise au point) : voulu par le film, laissé
+        const double wide = soft / std::max(scale * std::max(fmt.width, 1920) / 1920, 1e-3);
+        const double u = std::clamp((WIDEST - wide) / (WIDEST - WIDE), 0., 1.);
+        sum += x * x * (3 - 2 * x) * u * u * (3 - 2 * u);
     }
     double ramp = 1;
     if (!t.from_cut)
@@ -460,7 +476,8 @@ double FaceStage::strength(const Track& t, int64_t k) const
     return sum / (2 * MEAN + 1) * ramp;
 }
 
-// Part laissée par l'angle du visage dans l'image k : jamais plus que celle de cette image (profil : rien), sans à-coup.
+// Part laissée par l'angle du visage dans l'image k : jamais plus que celle de cette image (profil ou visage dessiné : rien),
+// sans à-coup.
 double FaceStage::frontal(const Track& t, int64_t k) const
 {
     const int64_t a = std::max(t.list.front().k, t.first), b = t.last;
@@ -470,7 +487,8 @@ double FaceStage::frontal(const Track& t, int64_t k) const
         const int64_t c = std::clamp(j, a, b);
         double least = 1;
         for (int64_t i = std::max(a, c - MEAN); i <= std::min(b, c + MEAN); i++)
-            least = std::min(least, t.at(i)->fit);
+            if (const Seen* s = t.at(i))
+                least = std::min(least, s->work && s->work->drawn ? 0. : s->fit);
         sum += least;
     }
     return sum / (2 * MEAN + 1);
@@ -550,6 +568,7 @@ bool FaceStage::compose(Track& t, const Frame& f, int64_t k, face::Light::Patch&
         }
     for (int p = 0; p < ZONE; p++)
         e[p] /= std::max(n[p], 1.f);
+    temper(e, mine.data(), self->to_square);
     patch = light.patch(f.data, e.data(), self->to_square, t.exposure);
     return patch.w > 0;
 }
@@ -569,15 +588,25 @@ bool FaceStage::advance()
         }
     // refusé : oublié ; s'il est mieux vu ensuite, un nouveau suivi commence
     tracks.erase(std::remove_if(tracks.begin(), tracks.end(), [](const Track& t) { return t.state == Track::Rejected; }), tracks.end());
+    std::string why;
     for (Track& t : tracks)
     {
         if (t.state != Track::Accepted)
             continue;
-        for (Seen& s : t.list)
-            if (!s.ready && (t.ended || s.k + SETTLE <= now))
-                extract(t, s);
+        try
+        {
+            for (Seen& s : t.list)
+                if (!s.ready && (t.ended || s.k + SETTLE <= now))
+                    extract(t, s);
+        }
+        catch (const std::exception& e)
+        {
+            why = e.what();
+        }
         last_face = now;
     }
+    if (!why.empty())
+        abandon(why);
     // sources rendues dès que plus aucun visage n'en a besoin
     size_t bytes = 0;
     for (Held& h : window)
@@ -607,12 +636,20 @@ bool FaceStage::advance()
         if (wait)
             break;
         if (failed.empty())
-            if (const std::string why = wait_for(h.k + FUSE + MEAN + MEDIAN); !why.empty())
+            if (why = wait_for(h.k + FUSE + MEAN + MEDIAN); !why.empty())
                 abandon(why);
         std::vector<face::Light::Patch> patches;
-        for (Track& t : tracks)
-            if (face::Light::Patch p; t.state == Track::Accepted && compose(t, h.frame, h.k, p))
-                patches.push_back(std::move(p));
+        try
+        {
+            for (Track& t : tracks)
+                if (face::Light::Patch p; t.state == Track::Accepted && compose(t, h.frame, h.k, p))
+                    patches.push_back(std::move(p));
+        }
+        catch (const std::exception& e)  // rien n'est encore écrit dans l'image
+        {
+            patches.clear();
+            abandon(e.what());
+        }
         bool changed_frame = false;
         for (const face::Light::Patch& p : patches)
             changed_frame |= light.apply(h.frame.data, p, step, dither, h.k);

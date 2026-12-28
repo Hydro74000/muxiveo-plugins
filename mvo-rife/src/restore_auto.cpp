@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <mutex>
 #include <thread>
 
@@ -72,13 +73,17 @@ public:
                 if (job.next >= n)
                     drop(&job);
             }
-            fn(i);
+            const std::exception_ptr failure = attempt(fn, i);
             std::lock_guard<std::mutex> lk(m);
+            if (failure)
+                job.failure = failure;
             if (++job.done == n)
                 break;
         }
         std::unique_lock<std::mutex> lk(m);
         done_cv.wait(lk, [&] { return job.done == n; });
+        if (job.failure)
+            std::rethrow_exception(job.failure);
     }
 
 private:
@@ -87,7 +92,21 @@ private:
         const std::function<void(int)>* fn;
         int n;
         int next = 0, done = 0;
+        std::exception_ptr failure = nullptr;  // d'une tâche : rendue à l'appelant quand toutes sont finies
     };
+
+    static std::exception_ptr attempt(const std::function<void(int)>& fn, int i)
+    {
+        try
+        {
+            fn(i);
+        }
+        catch (...)
+        {
+            return std::current_exception();
+        }
+        return nullptr;
+    }
 
     Pool()
     {
@@ -128,8 +147,10 @@ private:
             if (job->next >= job->n)
                 drop(job);
             lk.unlock();
-            (*job->fn)(i);
+            const std::exception_ptr failure = attempt(*job->fn, i);
             lk.lock();
+            if (failure)
+                job->failure = failure;
             if (++job->done == job->n)
                 done_cv.notify_all();
         }

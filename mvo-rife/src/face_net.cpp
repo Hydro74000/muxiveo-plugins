@@ -110,7 +110,8 @@ bool Judge::drawn(const float* rgb) const
                 x.channel(c).row(y)[i] = (s / (CELL * CELL) - MEAN[c]) / DEV[c];
             }
     ncnn::Extractor ex = net.create_extractor();
-    return !ex.input("in0", x) && !ex.extract("out0", out) && out.total() >= 1 && out[0] > DRAWN;
+    // sans réponse : laissé tel quel
+    return ex.input("in0", x) || ex.extract("out0", out) || out.total() < 1 || !(out[0] <= DRAWN);
 }
 
 std::vector<Found> Detector::run(const float* bgr, int w, int h, float min_width) const

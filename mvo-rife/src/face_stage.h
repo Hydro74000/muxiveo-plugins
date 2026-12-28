@@ -29,7 +29,8 @@ public:
         uint8_t* data = nullptr;
         bool cut = false, marked = false;
     };
-    ~FaceStage();
+    ~FaceStage() { close(); }
+    void close();  // fil du réseau arrêté : `stats` définitif
     // sink : image rendue, dans l'ordre ; faux = plus personne n'écoute.
     using Sink = std::function<bool(Frame&&)>;
 
@@ -45,7 +46,7 @@ public:
         size_t held_bytes = 0;  // au plus
         std::string backend;
     };
-    const Stats& stats() const { return total; }  // après finish
+    const Stats& stats() const { return total; }  // après close
     const std::string& failure() const { return failed; }  // non vide : visages abandonnés en cours de film
 
 private:
@@ -59,7 +60,8 @@ private:
         face::Plane rgb, film;        // source et luma débruitée ; rendus après le calcul
         std::shared_ptr<Kind> kind;   // celui de son suivi
         std::vector<int16_t> detail;  // à ajouter dans la zone de l'ovale
-        double softness = 0;          // flou mesuré ; visage dessiné : 0, laissé tel quel
+        double softness = 0;          // flou mesuré
+        bool drawn = false;           // visage dessiné : laissé tel quel
         bool done = false;            // sous `mutex`
     };
     struct Seen  // un visage dans une image

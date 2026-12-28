@@ -533,6 +533,23 @@ bool Light::square(const uint8_t* frame, const Affine& a, double n, bool luma, P
     return true;
 }
 
+void temper(Plane& detail, const float* film, const Affine& a)
+{
+    Plane t((size_t)ZONE);
+    const double sc = std::hypot(a.m[0], a.m[1]);
+    if (sc > 1.05)
+    {
+        blur(detail.data(), ZONE_W, ZONE_H, .45 * std::sqrt(sc * sc - 1), t.data());
+        detail.swap(t);
+    }
+    Plane glare((size_t)ZONE);
+    for (int i = 0; i < ZONE; i++)
+        glare[i] = film[i] > .95f ? 1.f : 0.f;
+    blur(glare.data(), ZONE_W, ZONE_H, 8, t.data());
+    for (int i = 0; i < ZONE; i++)
+        detail[i] *= 1 - smooth((t[i] - .1f) / .25f);
+}
+
 Light::Patch Light::patch(const uint8_t* frame, const float* detail, const Affine& a, double n) const
 {
     Patch out;
@@ -562,15 +579,6 @@ Light::Patch Light::patch(const uint8_t* frame, const float* detail, const Affin
     out.delta.assign(area, 0.f);
     out.high.assign(area, 0.f);
     Plane top(area), &delta = out.delta;
-    // visage plus petit que le carré : détail ramené à la finesse de l'image, sinon contours en escalier
-    const double sc = std::hypot(a.m[0], a.m[1]);
-    Plane fine;
-    if (sc > 1.05)
-    {
-        fine.resize((size_t)ZONE);
-        blur(detail, ZONE_W, ZONE_H, .45 * std::sqrt(sc * sc - 1), fine.data());
-        detail = fine.data();
-    }
     const float in = (float)(1 / std::max(n, 1e-6)), back = (float)n;
     const float kr = color.kr, kb = color.kb, kg = 1 - kr - kb;
     rgb_rows(frame, fmt, color, y_off, y_range, c_off, c_range, r, [&](int y, const float* e) {
@@ -675,7 +683,7 @@ void detail(const float* net, const float* film, float* out, double& softness)
     });
     softness = f_film > 1e-9 && std::isfinite(f_net) ? f_net / f_film : 0.0;
     // où ajouter : seulement si le réseau a plus de détail que le film
-    Plane add((size_t)AREA), hh((size_t)AREA), ee((size_t)AREA), eh((size_t)AREA), g_hh, g_ee, g_eh, glare((size_t)AREA);
+    Plane add((size_t)AREA), hh((size_t)AREA), ee((size_t)AREA), eh((size_t)AREA), g_hh, g_ee, g_eh;
     for (int i = 0; i < AREA; i++)
     {
         add[i] = smooth((en_net[i] / en_film[i] - 1.05f) / .35f);
@@ -684,14 +692,12 @@ void detail(const float* net, const float* film, float* out, double& softness)
         hh[i] = h * h;
         ee[i] = e[i] * e[i];
         eh[i] = e[i] * h;
-        glare[i] = film[i] > .95f ? 1.f : 0.f;
     }
-    for_tasks(5, [&](int t) {
+    for_tasks(4, [&](int t) {
         if (t == 0) add = blurred(add.data(), 3);
         else if (t == 1) g_hh = blurred(hh.data(), 2.5);
         else if (t == 2) g_ee = blurred(ee.data(), 2.5);
-        else if (t == 3) g_eh = blurred(eh.data(), 2.5);
-        else glare = blurred(glare.data(), 8);  // fond éblouissant contre le visage
+        else g_eh = blurred(eh.data(), 2.5);
     });
     // trait du film que le réseau efface : retrait atténué
     Plane keep((size_t)AREA);
@@ -701,11 +707,10 @@ void detail(const float* net, const float* film, float* out, double& softness)
         keep[i] = std::clamp((-co - .05f) / .45f, 0.f, 1.f) * std::clamp(std::sqrt(std::max(g_hh[i], 0.f)) / .010f, 0.f, 1.f);
     }
     keep = blurred(keep.data(), 2);
-    // contour contre un fond éblouissant laissé tel quel (un reflet de l'œil est trop petit pour compter)
     const Plane& m = mask();
     for (int i = 0; i < AREA; i++)
     {
-        const float v = e[i] * (1 - .9f * keep[i]) * (1 - smooth((glare[i] - .1f) / .25f)) * add[i] * m[i];
+        const float v = e[i] * (1 - .9f * keep[i]) * add[i] * m[i];
         out[i] = std::isfinite(v) ? v : 0.f;
     }
 }

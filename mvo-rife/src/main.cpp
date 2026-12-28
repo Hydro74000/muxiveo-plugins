@@ -1931,6 +1931,7 @@ static int run(const Options& o, const fs::path& exe_dir)
             {
                 faces_queue.close();
                 faces_thread.join();
+                face_stage.close();
             }
             restored_queue.close();
             delivery_thread.join();
