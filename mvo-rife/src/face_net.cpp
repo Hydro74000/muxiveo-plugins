@@ -24,7 +24,7 @@ namespace
 {
 
 constexpr int WORDS = 1024, DEPTH = 256, CELLS = 16 * 16;
-constexpr const char* NETWORKS[] = {"yunet", "face-encoder", "face-decoder"};
+constexpr const char* NETWORKS[] = {"yunet", "face-encoder", "face-decoder", "face-kind"};
 
 bool read_file(const fs::path& path, std::vector<unsigned char>& bytes)
 {
@@ -85,6 +85,32 @@ bool Detector::load(const fs::path& dir, std::string& error)
     net.opt.num_threads = 1;
     net.opt.use_vulkan_compute = false;
     return load_net(net, dir, NETWORKS[0], error);
+}
+
+bool Judge::load(const fs::path& dir, std::string& error)
+{
+    net.opt.num_threads = 1;
+    net.opt.use_vulkan_compute = false;
+    return load_net(net, dir, NETWORKS[3], error);
+}
+
+bool Judge::drawn(const float* rgb) const
+{
+    constexpr int CELL = 4, W = SIDE / CELL;
+    constexpr float MEAN[3] = {.485f, .456f, .406f}, DEV[3] = {.229f, .224f, .225f};
+    ncnn::Mat x(W, W, 3), out;
+    for (int c = 0; c < 3; c++)
+        for (int y = 0; y < W; y++)
+            for (int i = 0; i < W; i++)
+            {
+                float s = 0;
+                for (int v = 0; v < CELL; v++)
+                    for (int u = 0; u < CELL; u++)
+                        s += rgb[(size_t)c * AREA + (size_t)(y * CELL + v) * SIDE + i * CELL + u];
+                x.channel(c).row(y)[i] = (s / (CELL * CELL) - MEAN[c]) / DEV[c];
+            }
+    ncnn::Extractor ex = net.create_extractor();
+    return !ex.input("in0", x) && !ex.extract("out0", out) && out.total() >= 1 && out[0] > DRAWN;
 }
 
 std::vector<Found> Detector::run(const float* bgr, int w, int h, float min_width) const
@@ -169,8 +195,14 @@ void Restorer::release()
     dev = nullptr;
 }
 
+static std::string file_sha256(const fs::path& path)
+{
+    std::vector<unsigned char> bytes;
+    return read_file(path, bytes) ? sha256_hex(bytes.data(), bytes.size()) : std::string();
+}
+
 // Graphe ONNX du réseau entier, écrit une fois dans le dossier de cache : suite de morceaux, propres à la recette ou pris
-// dans les fichiers de poids ; empreinte contrôlée avant de paraître sous son nom.
+// dans les fichiers de poids ; empreinte contrôlée à l'écriture et à chaque reprise.
 static bool compose_graph(const fs::path& dir, const fs::path& cache, fs::path& graph, std::string& name, std::string& reason)
 {
     std::vector<unsigned char> recipe;
@@ -184,10 +216,18 @@ static bool compose_graph(const fs::path& dir, const fs::path& cache, fs::path& 
     name = "face-" + sha.substr(0, 12);
     graph = cache / (name + ".onnx");
     std::error_code ec;
-    if (fs::is_regular_file(graph, ec))
+    if (fs::is_regular_file(graph, ec) && file_sha256(graph) == sha)
         return true;
     std::vector<unsigned char> source[3];
     const char* files[3] = {"face-encoder.ncnn.bin", "face-decoder.ncnn.bin", "codebook.bin"};
+    uint64_t most = recipe.size();  // chaque octet servi une fois au plus : taille bornée, même recette endommagée
+    for (const char* f : files)
+        most += fs::file_size(dir / f, ec);
+    if (ec)
+    {
+        reason = "poids des visages illisibles";
+        return false;
+    }
     std::vector<unsigned char> out;
     for (size_t p = HEAD; p < recipe.size();)
     {
@@ -213,7 +253,7 @@ static bool compose_graph(const fs::path& dir, const fs::path& cache, fs::path& 
         }
         else
             break;
-        if (offset > from->size() || size > from->size() - offset)
+        if (offset > from->size() || size > from->size() - offset || size > most - out.size())
             break;
         out.insert(out.end(), from->begin() + (std::ptrdiff_t)offset, from->begin() + (std::ptrdiff_t)(offset + size));
     }
@@ -234,7 +274,7 @@ static bool compose_graph(const fs::path& dir, const fs::path& cache, fs::path& 
         ok = fclose(fp) == 0 && ok;
     if (ok)
         fs::rename(partial, graph, ec);
-    if (!ok || (ec && !fs::is_regular_file(graph, ec)))
+    if (!ok || ec)
     {
         fs::remove(partial, ec);
         reason = "graphe TensorRT des visages non écrit dans " + cache.u8string();

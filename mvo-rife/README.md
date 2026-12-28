@@ -13,7 +13,7 @@ Muxiveo : l'application retient la version la plus récente dont le contrat (`--
 ## À venir
 
 - **Visages reconstruits** (`--faces`, avec `--restore`) : un visage flou retrouve le détail que le film n'a plus, dosé selon son
-  flou ; un visage net, un profil marqué ou un visage trop petit restent tels quels. Luma seule, couleurs du film gardées. Chaque
+  flou ; un visage net, un profil marqué, un visage trop petit, dessiné ou animé restent tels quels. Luma seule, couleurs du film gardées. Chaque
   visage est suivi dans son plan et stabilisé sur ses images voisines. Une image sans visage retouché sort de l'étage identique à
   l'octet. Modèles dans `<exe>/face-models/` (`--capabilities` : `faces.models`), chargés au premier visage ; absents ou en échec :
   avertissement, film traité sans eux.

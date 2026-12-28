@@ -1,16 +1,20 @@
 """Visages reconstruits (--faces) de bout en bout : rien ne change sans visage, luma seule, coupes, arrêt, repli.
 
 Exige le binaire (``MUXIVEO_RIFE_BIN``) avec ses dossiers ``restore-models`` et ``face-models``, et un GPU Vulkan.
-Les visages sont dessinés puis rendus flous ; ``MUXIVEO_RIFE_TRT_PLUGIN`` ajoute les contrôles du plugin TensorRT.
+Les visages sont dessinés puis rendus flous : le moteur, qui laisse intacts les visages dessinés, est copié avec un
+classeur qui répond toujours « filmé » (sauf dans les tests de ce classeur). ``MUXIVEO_RIFE_TRT_PLUGIN`` ajoute les
+contrôles du plugin TensorRT.
 """
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 from functools import lru_cache
 from pathlib import Path
 
@@ -87,9 +91,47 @@ def _clip(faces: bool = True, n: int = N, cut: int = -1, depth: int = 10, full: 
     return b"".join(out)
 
 
-def _run(src: bytes, *args: str, binary: str = RIFE_BIN, matrix: str = "bt709", env: dict[str, str] | None = None,
+# réseau sans poids : l'entrée × 0 − 5, donc « filmé »
+FILMED = """7767517
+3 3
+Input in 0 1 in0
+BinaryOp zero 1 1 in0 z 0=2 1=1 2=0.0
+BinaryOp less 1 1 z out0 0=0 1=1 2=-5.0
+"""
+
+
+def _installation(folder: Path, *without: str, filmed: bool = True) -> str:
+    """Copie du moteur, modèles en liens, fichiers nommés absents de face-models."""
+    source = Path(RIFE_BIN).resolve().parent
+    binary = Path(shutil.copy2(Path(RIFE_BIN).resolve(), folder))
+    link = shutil.copytree if os.name == "nt" else (lambda a, b: b.symlink_to(a))
+    for name in ("restore-models", "rife-models", "models.json", "presets.json"):
+        if (source / name).exists():
+            (shutil.copy2 if os.name == "nt" and (source / name).is_file() else link)(source / name, folder / name)
+    models = folder / "face-models"
+    models.mkdir()
+    for file in (source / "face-models").iterdir():
+        if file.name in without:
+            continue
+        if filmed and file.name.startswith("face-kind."):
+            (models / file.name).write_text(FILMED if file.suffix == ".param" else "", encoding="ascii")
+        elif os.name == "nt":
+            shutil.copy2(file, models / file.name)
+        else:
+            (models / file.name).symlink_to(file)
+    return str(binary)
+
+
+@lru_cache(None)
+def _engine() -> str:
+    folder = tempfile.TemporaryDirectory(prefix="mvo-visages-")
+    atexit.register(folder.cleanup)
+    return _installation(Path(folder.name))
+
+
+def _run(src: bytes, *args: str, binary: str = "", matrix: str = "bt709", env: dict[str, str] | None = None,
          backend: tuple[str, ...] = ("--backend", "vulkan")) -> tuple[bytes, str]:
-    r = subprocess.run([binary, "--matrix", matrix, "--chroma-loc", "left", "--restore", "total", *args, *backend], input=src,
+    r = subprocess.run([binary or _engine(), "--matrix", matrix, "--chroma-loc", "left", "--restore", "total", *args, *backend], input=src,
                        capture_output=True, timeout=600, env={**os.environ, **(env or {})}, check=False)
     log = r.stderr.decode("utf-8", "replace")
     assert r.returncode == 0, log[-800:]
@@ -141,6 +183,14 @@ def test_blurred_face_is_rebuilt_in_luma_only_and_repeatably():
         assert np.array_equal(a[:W * H].reshape(H, W)[far], b[:W * H].reshape(H, W)[far])
 
 
+def test_drawn_face_is_left_alone():
+    """Classeur livré : un visage dessiné n'est pas reconstruit, le film ressort identique."""
+    src = _clip()
+    plain, _ = _run(src, "--factor", "1", binary=RIFE_BIN)
+    asked, log = _run(src, "--factor", "1", "--faces", binary=RIFE_BIN)
+    assert asked == plain and _count(log) == (1, 0) and "dessiné" in log and "réseau non chargé" in log
+
+
 def test_nothing_crosses_a_cut():
     src = _clip(cut=11)
     plain, asked = (_frames(_run(src, "--factor", "1", *f)[0]) for f in ((), ("--faces",)))
@@ -164,6 +214,8 @@ def test_formats(depth, full, transfer, matrix):
     for a, b in zip(plain, asked, strict=True):
         assert np.array_equal(a[W * H:], b[W * H:])
         assert np.abs(b - a)[:W * H].max() < (1 << depth) * 0.4
+        # pic borné en R'G'B' : un code 8 bits de luma au plus, selon la chroma
+        assert b[:W * H].max() <= a[:W * H].max() + (1 << depth) // 256
 
 
 def test_interpolation_keeps_the_rebuilt_images():
@@ -174,7 +226,7 @@ def test_interpolation_keeps_the_rebuilt_images():
 
 
 def test_closed_output_stops_the_engine():
-    p = subprocess.Popen([RIFE_BIN, "--matrix", "bt709", "--restore", "total", "--factor", "1", "--faces", "--backend", "vulkan"],
+    p = subprocess.Popen([_engine(), "--matrix", "bt709", "--restore", "total", "--factor", "1", "--faces", "--backend", "vulkan"],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     assert p.stdin and p.stdout
     p.stdout.close()
@@ -186,29 +238,13 @@ def test_closed_output_stops_the_engine():
     p.wait(timeout=120)
 
 
-def _installation(folder: Path, *without: str) -> str:
-    """Copie du moteur, modèles en liens, fichiers nommés absents de face-models."""
-    source = Path(RIFE_BIN).resolve().parent
-    shutil.copy2(Path(RIFE_BIN).resolve(), folder / "muxiveo-rife")
-    for name in ("restore-models", "rife-models", "models.json", "presets.json"):
-        if (source / name).exists():
-            (folder / name).symlink_to(source / name)
-    (folder / "face-models").mkdir()
-    for file in (source / "face-models").iterdir():
-        if file.name not in without:
-            (folder / "face-models" / file.name).symlink_to(file)
-    return str(folder / "muxiveo-rife")
-
-
-@pytest.mark.skipif(os.name == "nt", reason="liens symboliques")
-@pytest.mark.parametrize("missing", ["yunet.ncnn.bin", "face-decoder.ncnn.bin", "codebook.bin"])
+@pytest.mark.parametrize("missing", ["yunet.ncnn.bin", "face-decoder.ncnn.bin", "face-kind.ncnn.bin", "codebook.bin"])
 def test_missing_network_leaves_the_film_untouched(tmp_path, missing):
     src = _clip()
     out, log = _run(src, "--factor", "1", "--faces", binary=_installation(tmp_path, missing))
     assert "warning: visages" in log and out == _run(src, "--factor", "1")[0]
 
 
-@pytest.mark.skipif(os.name == "nt", reason="liens symboliques")
 def test_damaged_network_leaves_the_film_untouched(tmp_path):
     binary = _installation(tmp_path, "codebook.bin")
     (tmp_path / "face-models" / "codebook.bin").write_bytes(b"abc")
@@ -239,6 +275,21 @@ def test_tensorrt_matches_vulkan(trt_cache):
     assert re.search(r"info: visages .*TensorRT", log), log[-800:]
     added = [np.stack(a).astype(float) - np.stack(b) for a, b in ((vulkan, plain), (_frames(out), base))]
     assert np.sqrt(np.mean((added[0] - added[1]) ** 2)) < 0.25 * np.sqrt(np.mean(added[0] ** 2))
+
+
+@needs_trt
+def test_damaged_graph_in_the_cache_is_rebuilt(trt_cache):
+    def graph() -> Path:
+        return max(trt_cache.rglob("face-*.onnx"), key=lambda f: f.stat().st_atime_ns)
+
+    first, _ = _run(_clip(n=6), "--factor", "1", "--faces", backend=_trt(trt_cache))
+    good = graph().read_bytes()
+    try:
+        graph().write_bytes(good[:1000] + b"\0" * 64 + good[1064:])
+        again, log = _run(_clip(n=6), "--factor", "1", "--faces", backend=_trt(trt_cache))
+        assert graph().read_bytes() == good and again == first and "indisponible" not in log
+    finally:
+        graph().write_bytes(good)
 
 
 @needs_trt

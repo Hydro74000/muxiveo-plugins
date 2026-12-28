@@ -49,7 +49,7 @@ Plane unpack(const std::vector<uint16_t>& v)
 }  // namespace
 
 bool FaceStage::init(ncnn::VulkanDevice* device, bool half, const std::filesystem::path& folder, const FrameFormat& format,
-                     const ColorParams& color, const std::string& transfer, int codes, const Restorer::Accelerator& trt, Sink out,
+                     const ColorParams& color, const std::string& transfer, int codes, bool dithered, const Restorer::Accelerator& trt, Sink out,
                      std::string& error)
 {
     dev = device;
@@ -57,6 +57,7 @@ bool FaceStage::init(ncnn::VulkanDevice* device, bool half, const std::filesyste
     dir = folder;
     fmt = format;
     step = codes;
+    dither = dithered;
     accelerator = trt;
     sink = std::move(out);
     reduce = std::max(1, (int)std::lround(fmt.width / 960.));
@@ -66,7 +67,7 @@ bool FaceStage::init(ncnn::VulkanDevice* device, bool half, const std::filesyste
         error = "réseaux des visages absents : " + dir.u8string();
         return false;
     }
-    return detector.load(dir, error);
+    return detector.load(dir, error) && judge.load(dir, error);
 }
 
 const FaceStage::Frame* FaceStage::held(int64_t k) const
@@ -105,7 +106,15 @@ void FaceStage::settle()
     now = received;
     if (sight.valid())
     {
-        const Sight s = sight.get();
+        Sight s;
+        try
+        {
+            s = sight.get();
+        }
+        catch (const std::exception& e)
+        {
+            abandon(std::string("recherche des visages : ") + e.what());
+        }
         if (failed.empty())
             follow(s);
     }
@@ -127,7 +136,14 @@ bool FaceStage::push(Frame&& frame)
         for (const Track& t : tracks)
             if (!t.ended)
                 known.push_back(t.exposure);
-        sight = std::async(std::launch::async, [this, source = frame.source, n = median(std::move(known))] { return look(source, n); });
+        try
+        {
+            sight = std::async(std::launch::async, [this, source = frame.source, n = median(std::move(known))] { return look(source, n); });
+        }
+        catch (const std::exception& e)
+        {
+            abandon(std::string("recherche des visages : ") + e.what());
+        }
     }
     window.push_back(Held{std::move(frame), received});
     return advance();
@@ -262,6 +278,20 @@ void FaceStage::abandon(const std::string& why)
     tracks.clear();
 }
 
+// Chaque image au début d'un suivi, puis une sur six ; la majorité des cinq derniers avis l'emporte. Les carrés d'un suivi
+// arrivent dans l'ordre : même décision quelle que soit la vitesse de la machine.
+bool FaceStage::drawn(const Work& work) const
+{
+    Kind& kind = *work.kind;
+    if (kind.images++ < 5 || kind.images % 6 == 0)
+    {
+        kind.votes.push_back(judge.drawn(work.rgb.data()));
+        if (kind.votes.size() > 5)
+            kind.votes.pop_front();
+    }
+    return 2 * std::count(kind.votes.begin(), kind.votes.end(), true) > (std::ptrdiff_t)kind.votes.size();
+}
+
 // Fil du réseau : un carré à la fois.
 void FaceStage::network()
 {
@@ -282,23 +312,35 @@ void FaceStage::network()
         lock.unlock();
         std::string why;
         Plane out, add;
-        if ((net.loaded() || net.load(dev, dir, fp16, accelerator, why)) && net.run(job->rgb.data(), out, why))
+        bool left = false;
+        try
         {
-            add.resize((size_t)AREA);
-            detail(out.data(), job->film.data(), add.data(), job->softness);
-            job->detail.resize((size_t)ZONE);
-            for (int y = 0; y < ZONE_H; y++)
-                for (int x = 0; x < ZONE_W; x++)
-                {
-                    const float v = std::clamp(add[(size_t)(y + ZONE_Y) * SIDE + x + ZONE_X], -1.f, 1.f) * 32767;
-                    job->detail[(size_t)y * ZONE_W + x] = (int16_t)(v < 0 ? v - .5f : v + .5f);
-                }
+            if (drawn(*job))
+                left = true;
+            else if ((net.loaded() || net.load(dev, dir, fp16, accelerator, why)) && net.run(job->rgb.data(), out, why))
+            {
+                add.resize((size_t)AREA);
+                detail(out.data(), job->film.data(), add.data(), job->softness);
+                job->detail.resize((size_t)ZONE);
+                for (int y = 0; y < ZONE_H; y++)
+                    for (int x = 0; x < ZONE_W; x++)
+                    {
+                        const float v = std::clamp(add[(size_t)(y + ZONE_Y) * SIDE + x + ZONE_X], -1.f, 1.f) * 32767;
+                        job->detail[(size_t)y * ZONE_W + x] = (int16_t)(v < 0 ? v - .5f : v + .5f);
+                    }
+            }
+        }
+        catch (const std::exception& e)
+        {
+            why = e.what();
         }
         Plane().swap(job->rgb);
         Plane().swap(job->film);
         lock.lock();
         queue.pop_front();
         job->done = true;
+        total.networks += !left;
+        total.drawn += left;
         if (net.loaded())
             total.backend = net.backend();
         if (!why.empty())
@@ -371,15 +413,23 @@ void FaceStage::extract(Track& t, Seen& s)
             s.film[(size_t)y * ZONE_W + x] = (uint16_t)(work->film[(size_t)(y + ZONE_Y) * SIDE + x + ZONE_X] * 65535 + .5f);
     if (!s.seen || !f->source || ((s.k - t.first) % SPARSE && sharp(t, s.k)) || !light.square(f->source->data(), s.to_square, t.exposure, false, work->rgb))
         return;
-    if (!worker.joinable())
-        worker = std::thread([this] { network(); });
+    try
+    {
+        if (!worker.joinable())
+            worker = std::thread([this] { network(); });
+    }
+    catch (const std::exception& e)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        trouble = e.what();
+    }
     std::unique_lock<std::mutex> lock(mutex);
     changed.wait(lock, [&] { return !trouble.empty() || queue.size() < QUEUED; });
     if (!trouble.empty())
         return;
+    work->kind = t.kind;
     s.work = work;
     queue.push_back(std::move(work));
-    total.networks++;
     trimmed = false;
     changed.notify_all();
 }
@@ -400,7 +450,7 @@ double FaceStage::strength(const Track& t, int64_t k) const
             if (const Seen* s = t.at(i); s && s->work)
                 v.push_back(s->work->softness);
         double x = std::clamp((median(std::move(v)) / SCALE - SHARP) / .5, 0., 1.);
-        sum += x * x * (3 - 2 * x) * t.at(c)->fit;
+        sum += x * x * (3 - 2 * x);
     }
     double ramp = 1;
     if (!t.from_cut)
@@ -410,11 +460,28 @@ double FaceStage::strength(const Track& t, int64_t k) const
     return sum / (2 * MEAN + 1) * ramp;
 }
 
-void FaceStage::pose(Track& t, Frame& f, int64_t k)
+// Part laissée par l'angle du visage dans l'image k : jamais plus que celle de cette image (profil : rien), sans à-coup.
+double FaceStage::frontal(const Track& t, int64_t k) const
+{
+    const int64_t a = std::max(t.list.front().k, t.first), b = t.last;
+    double sum = 0;
+    for (int64_t j = k - MEAN; j <= k + MEAN; j++)
+    {
+        const int64_t c = std::clamp(j, a, b);
+        double least = 1;
+        for (int64_t i = std::max(a, c - MEAN); i <= std::min(b, c + MEAN); i++)
+            least = std::min(least, t.at(i)->fit);
+        sum += least;
+    }
+    return sum / (2 * MEAN + 1);
+}
+
+bool FaceStage::compose(Track& t, const Frame& f, int64_t k, face::Light::Patch& patch)
 {
     Seen* self = const_cast<Seen*>(t.at(k));
     if (!self || self->film.empty())
-        return;
+        return false;
+    const double part = frontal(t, k);
     std::vector<Seen*> from;
     std::vector<double> dose;
     double most = 0;
@@ -422,11 +489,11 @@ void FaceStage::pose(Track& t, Frame& f, int64_t k)
         if (Seen* s = const_cast<Seen*>(t.at(j)); s && s->work && !s->work->detail.empty() && !s->film.empty())
         {
             from.push_back(s);
-            dose.push_back(strength(t, j));
+            dose.push_back(strength(t, j) * part);
             most = std::max(most, dose.back());
         }
     if (most < .004)
-        return;
+        return false;
     const Plane mine = unpack(self->film);
     const auto pyramid = [&](Seen& s) {
         if (!s.pyramid)
@@ -483,8 +550,8 @@ void FaceStage::pose(Track& t, Frame& f, int64_t k)
         }
     for (int p = 0; p < ZONE; p++)
         e[p] /= std::max(n[p], 1.f);
-    light.pose(f.data, e.data(), self->to_square, t.exposure, step, k);
-    total.frames++;
+    patch = light.patch(f.data, e.data(), self->to_square, t.exposure);
+    return patch.w > 0;
 }
 
 bool FaceStage::advance()
@@ -542,9 +609,14 @@ bool FaceStage::advance()
         if (failed.empty())
             if (const std::string why = wait_for(h.k + FUSE + MEAN + MEDIAN); !why.empty())
                 abandon(why);
+        std::vector<face::Light::Patch> patches;
         for (Track& t : tracks)
-            if (t.state == Track::Accepted)
-                pose(t, h.frame, h.k);
+            if (face::Light::Patch p; t.state == Track::Accepted && compose(t, h.frame, h.k, p))
+                patches.push_back(std::move(p));
+        bool changed_frame = false;
+        for (const face::Light::Patch& p : patches)
+            changed_frame |= light.apply(h.frame.data, p, step, dither, h.k);
+        total.frames += changed_frame;
         Frame out = std::move(h.frame);
         const int64_t k = h.k;
         window.pop_front();

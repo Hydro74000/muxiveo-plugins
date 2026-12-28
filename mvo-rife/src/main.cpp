@@ -1827,7 +1827,7 @@ static int run(const Options& o, const fs::path& exe_dir)
                     accelerator.cache = o.trt_cache.empty() ? default_trt_cache() : path_from_utf8(o.trt_cache);
                 }
                 with_faces = face_stage.init(ncnn::get_gpu_device(o.gpu >= 0 ? o.gpu : ncnn::get_default_gpu_index()), !o.fp32,
-                                             exe_dir / "face-models", fmt, color, o.transfer, o.restore_dither == "8" ? 4 : 1, accelerator, pass_on, why);
+                                             exe_dir / "face-models", fmt, color, o.transfer, o.restore_dither == "8" ? 4 : 1, o.restore_dither != "off", accelerator, pass_on, why);
                 if (!with_faces)
                     fprintf(stderr, "warning: visages non reconstruits : %s\n", why.c_str());
             }
@@ -1940,6 +1940,8 @@ static int run(const Options& o, const fs::path& exe_dir)
                 fprintf(stderr, "info: visages : %lld suivi(s), %lld image(s) retouchée(s), %lld passage(s) du réseau, %zu Mo tenus au plus, %s\n",
                         (long long)face_stage.stats().tracks, (long long)face_stage.stats().frames, (long long)face_stage.stats().networks,
                         face_stage.stats().held_bytes >> 20, face_stage.stats().networks ? face_stage.stats().backend.c_str() : "réseau non chargé");
+            if (face_stage.stats().drawn && !o.quiet)
+                fprintf(stderr, "info: visages : %lld carré(s) de visage dessiné ou animé laissé(s) tel(s) quel(s)\n", (long long)face_stage.stats().drawn);
             return;
         }
         for (;;)

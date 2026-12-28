@@ -34,14 +34,14 @@ public:
     using Sink = std::function<bool(Frame&&)>;
 
     bool init(ncnn::VulkanDevice* dev, bool fp16, const std::filesystem::path& dir, const FrameFormat& fmt, const ColorParams& color,
-              const std::string& transfer, int step, const face::Restorer::Accelerator& trt, Sink sink, std::string& error);
+              const std::string& transfer, int step, bool dither, const face::Restorer::Accelerator& trt, Sink sink, std::string& error);
     bool push(Frame&& frame);
     bool finish();
 
     // Journal.
     struct Stats
     {
-        int64_t tracks = 0, frames = 0, networks = 0;
+        int64_t tracks = 0, frames = 0, networks = 0, drawn = 0;  // drawn : carrés reconnus comme dessinés
         size_t held_bytes = 0;  // au plus
         std::string backend;
     };
@@ -49,11 +49,17 @@ public:
     const std::string& failure() const { return failed; }  // non vide : visages abandonnés en cours de film
 
 private:
+    struct Kind  // visage filmé ou dessiné : avis des dernières images jugées (fil du réseau seul)
+    {
+        int64_t images = 0;
+        std::deque<bool> votes;
+    };
     struct Work  // carré confié au fil du réseau
     {
         face::Plane rgb, film;        // source et luma débruitée ; rendus après le calcul
+        std::shared_ptr<Kind> kind;   // celui de son suivi
         std::vector<int16_t> detail;  // à ajouter dans la zone de l'ovale
-        double softness = 0;
+        double softness = 0;          // flou mesuré ; visage dessiné : 0, laissé tel quel
         bool done = false;            // sous `mutex`
     };
     struct Seen  // un visage dans une image
@@ -81,6 +87,7 @@ private:
         float width = 0.f;
         std::vector<double> levels;
         double exposure = 0;
+        std::shared_ptr<Kind> kind = std::make_shared<Kind>();
         bool from_cut = false, to_cut = false, ended = false;
         const Seen* at(int64_t k) const { return list.empty() || k < list.front().k || k > list.back().k ? nullptr : &list[(size_t)(k - list.front().k)]; }
     };
@@ -98,14 +105,17 @@ private:
     void extract(Track& t, Seen& s);
     bool sharp(const Track& t, int64_t k);
     void network();
+    bool drawn(const Work& work) const;
     std::string wait_for(int64_t until);
     void abandon(const std::string& why);
     double strength(const Track& t, int64_t k) const;
-    void pose(Track& t, Frame& f, int64_t k);
+    double frontal(const Track& t, int64_t k) const;
+    bool compose(Track& t, const Frame& f, int64_t k, face::Light::Patch& out);
     const Frame* held(int64_t k) const;
     static constexpr size_t QUEUED = 3;  // carrés en attente du réseau au plus
 
     face::Detector detector;
+    face::Judge judge;
     face::Light light;
     ncnn::VulkanDevice* dev = nullptr;
     bool fp16 = true;
@@ -113,6 +123,7 @@ private:
     std::filesystem::path dir;
     FrameFormat fmt;
     int step = 1, reduce = 2;
+    bool dither = true;
     Sink sink;
     std::deque<Held> window;
     std::future<Sight> sight;  // recherche en cours dans la dernière image reçue

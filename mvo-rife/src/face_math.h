@@ -42,17 +42,28 @@ public:
     void view(const Plane& rgb, double n, int w, int h, int pw, int ph, float* bgr) const;
     // carré du visage : trois plans R G B, ou luma seule ; faux si le visage sort de l'image
     bool square(const uint8_t* frame, const Affine& a, double n, bool luma, Plane& out) const;
-    // pose du détail (zone du carré, unités d'affichage) dans la luma ; step : pas des codes écrits ; index : tramage
-    void pose(uint8_t* frame, const float* detail, const Affine& a, double n, int step, int64_t index) const;
+    // Détail d'un visage (zone du carré, unités d'affichage) ramené dans l'image : écart de luma et code à ne pas dépasser.
+    // Calculé pour tous les visages avant la première pose : deux visages voisins gardent chacun la borne de l'image d'origine.
+    struct Patch
+    {
+        int x0 = 0, y0 = 0, w = 0, h = 0;
+        Plane delta, high;
+    };
+    Patch patch(const uint8_t* frame, const float* detail, const Affine& a, double n) const;
+    // Pose dans la luma ; step : pas des codes écrits ; index : tramage. Vrai si un pixel a changé.
+    bool apply(uint8_t* frame, const Patch& patch, int step, bool dither, int64_t index) const;
 
 private:
     float eotf(float e) const;
+    void display(float* rgb) const;
+    void scene(float* rgb) const;
     float oetf(float l) const;
     float down(float x) const;  // luminance relative à l'exposition → affichage
     float up(float d) const;
     FrameFormat fmt;
     ColorParams color;
     bool wide = false;  // primaires BT.2020
+    bool hlg = false;
     float y_off = 0, y_range = 1, c_off = 0, c_range = 1, code_max = 255;
     std::vector<float> t_eotf, t_oetf, t_down, t_up;
 };

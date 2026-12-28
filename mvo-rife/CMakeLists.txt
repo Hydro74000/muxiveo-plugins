@@ -45,7 +45,7 @@ set(MUXIVEO_RIFE_NCNN_LAYERS
     binaryop cast clip concat convolution convolutiondepthwise crop deconvolution
     eltwise expanddims flatten innerproduct input interp layernorm memorydata
     packing padding pixelshuffle pooling prelu relu sigmoid slice split tile unaryop
-    groupnorm permute reshape swish
+    groupnorm hardsigmoid hardswish permute reshape swish
 )
 foreach(layer
         absval argmax batchnorm bias bnll dropout elu embed exp log lrn mvn power

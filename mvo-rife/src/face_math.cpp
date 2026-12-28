@@ -2,6 +2,7 @@
 #include "face_math.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -45,7 +46,19 @@ std::vector<float> kernel(double sigma)
     return k;
 }
 
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(MVO_FACE_PLAIN)
 typedef float Four __attribute__((vector_size(16)));
+#else  // MSVC : mêmes calculs, composante par composante
+struct Four
+{
+    float v[4];
+    float& operator[](int i) { return v[i]; }
+    float operator[](int i) const { return v[i]; }
+};
+inline Four operator+(const Four& a, const Four& b) { return {a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]}; }
+inline Four operator*(const Four& a, const Four& b) { return {a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]}; }
+inline Four operator*(const Four& a, float b) { return {a[0] * b, a[1] * b, a[2] * b, a[3] * b}; }
+#endif
 
 inline Four load(const float* p)
 {
@@ -57,7 +70,7 @@ inline Four load(const float* p)
 // coefficients bicubiques (a = −0,75), comme la référence
 inline Four cubic(float t)
 {
-    constexpr Four c0{0, 1, 0, 0}, c1{-.75f, 0, .75f, 0}, c2{1.5f, -2.25f, 1.5f, -.75f}, c3{-.75f, 1.25f, -1.25f, .75f};
+    const Four c0{0, 1, 0, 0}, c1{-.75f, 0, .75f, 0}, c2{1.5f, -2.25f, 1.5f, -.75f}, c3{-.75f, 1.25f, -1.25f, .75f};
     const Four v{t, t, t, t};
     return c0 + v * (c1 + v * (c2 + v * c3));
 }
@@ -257,6 +270,7 @@ void Light::init(const FrameFormat& f, const ColorParams& c, const std::string& 
     fmt = f;
     color = c;
     wide = std::abs(c.kr - .2627f) < 1e-3f;
+    hlg = transfer == "hlg";
     const float shift = (float)(1 << (f.bit_depth - 8));
     code_max = (float)((1 << f.bit_depth) - 1);
     y_off = c.full_range ? 0.f : 16 * shift;
@@ -281,8 +295,8 @@ void Light::init(const FrameFormat& f, const ColorParams& c, const std::string& 
         }
         else if (transfer == "hlg")
         {
-            const double s = u <= .5 ? u * u / 3 : (std::exp((u - hc) / ha) + hb) / 12, q = std::pow(l / 1000, 1 / 1.2);
-            e = 1000 * std::pow(s, 1.2);
+            const double s = u <= .5 ? u * u / 3 : (std::exp((u - hc) / ha) + hb) / 12, q = l / 1000;
+            e = 1000 * s;  // lumière de la scène : gain commun aux trois composantes dans display()
             o = q <= 1. / 12 ? std::sqrt(3 * q) : ha * std::log(12 * q - hb) + hc;
         }
         else
@@ -301,6 +315,23 @@ void Light::init(const FrameFormat& f, const ColorParams& c, const std::string& 
 
 inline float Light::eotf(float e) const { return lookup(t_eotf, e); }
 inline float Light::oetf(float l) const { return lookup(t_oetf, std::sqrt(std::sqrt(std::max(l, 0.f) / 10000.f))); }
+// HLG : lumière de la scène ↔ de l'écran (1000 nits, gamma 1,2 sur la luminance)
+inline void Light::display(float* c) const
+{
+    if (!hlg)
+        return;
+    const float g = std::pow(std::max(color.kr * c[0] + (1 - color.kr - color.kb) * c[1] + color.kb * c[2], 1e-3f) / 1000, .2f);
+    for (int k = 0; k < 3; k++)
+        c[k] *= g;
+}
+inline void Light::scene(float* c) const
+{
+    if (!hlg)
+        return;
+    const float g = std::pow(std::max(color.kr * c[0] + (1 - color.kr - color.kb) * c[1] + color.kb * c[2], 1e-3f) / 1000, -1.f / 6);
+    for (int k = 0; k < 3; k++)
+        c[k] *= g;
+}
 inline float Light::down(float x) const { return lookup(t_down, std::sqrt(std::max(x, 0.f) / (float)PEAK)); }
 inline float Light::up(float d) const { return lookup(t_up, d); }
 
@@ -397,6 +428,9 @@ void Light::reduced(const uint8_t* frame, int step, int& w, int& h, Plane& rgb) 
         float* o = rgb.data() + (size_t)y * w * 3;
         for (int i = 0; i < w * 3; i++)
             o[i] = eotf(e[i]);
+        if (hlg)
+            for (int x = 0; x < w; x++)
+                display(o + x * 3);
     });
 }
 
@@ -453,6 +487,7 @@ bool Light::square(const uint8_t* frame, const Affine& a, double n, bool luma, P
         for (int x = 0; x < r.w; x++)
         {
             float c[3] = {eotf(e[x * 3]), eotf(e[x * 3 + 1]), eotf(e[x * 3 + 2])};
+            display(c);
             if (wide)
                 to_709(c);
             for (float& k : c)
@@ -498,8 +533,9 @@ bool Light::square(const uint8_t* frame, const Affine& a, double n, bool luma, P
     return true;
 }
 
-void Light::pose(uint8_t* frame, const float* detail, const Affine& a, double n, int step, int64_t index) const
+Light::Patch Light::patch(const uint8_t* frame, const float* detail, const Affine& a, double n) const
 {
+    Patch out;
     const Affine inv = a.inverse();
     double lx = 1e9, ly = 1e9, hx = -1e9, hy = -1e9;
     for (int i = 0; i < 4; i++)  // emprise de l'ovale, bord doux compris
@@ -517,11 +553,25 @@ void Light::pose(uint8_t* frame, const float* detail, const Affine& a, double n,
     r.w = std::min((int)hx + 6, fmt.width) - r.x0;
     r.h = std::min((int)hy + 6, fmt.height) - r.y0;
     if (r.w < 4 || r.h < 4)
-        return;
+        return out;
     const size_t area = (size_t)r.w * r.h;
-    Plane top(area), delta(area, 0.f);
-    std::vector<uint8_t> touched(area, 0);
-    const float in = (float)(1 / std::max(n, 1e-6)), out = (float)n;
+    out.x0 = r.x0;
+    out.y0 = r.y0;
+    out.w = r.w;
+    out.h = r.h;
+    out.delta.assign(area, 0.f);
+    out.high.assign(area, 0.f);
+    Plane top(area), &delta = out.delta;
+    // visage plus petit que le carré : détail ramené à la finesse de l'image, sinon contours en escalier
+    const double sc = std::hypot(a.m[0], a.m[1]);
+    Plane fine;
+    if (sc > 1.05)
+    {
+        fine.resize((size_t)ZONE);
+        blur(detail, ZONE_W, ZONE_H, .45 * std::sqrt(sc * sc - 1), fine.data());
+        detail = fine.data();
+    }
+    const float in = (float)(1 / std::max(n, 1e-6)), back = (float)n;
     const float kr = color.kr, kb = color.kb, kg = 1 - kr - kb;
     rgb_rows(frame, fmt, color, y_off, y_range, c_off, c_range, r, [&](int y, const float* e) {
         std::vector<float> gx(r.w), gy(r.w), l(r.w);
@@ -539,18 +589,21 @@ void Light::pose(uint8_t* frame, const float* detail, const Affine& a, double n,
             top[i] = std::max(c[0], std::max(c[1], c[2]));
             if (std::abs(l[x]) <= 1e-5f)
                 continue;
-            float d[3];
+            float was[3] = {eotf(c[0]), eotf(c[1]), eotf(c[2])}, now[3];
+            display(was);
             for (int k = 0; k < 3; k++)
             {
-                const float b = std::clamp(down(eotf(c[k]) * in), 0.f, .995f);
-                d[k] = oetf(up(std::clamp(b + l[x], 0.f, .995f)) * out) - oetf(up(b) * out);
+                const float b = std::clamp(down(was[k] * in), 0.f, .995f);
+                now[k] = up(std::clamp(b + l[x], 0.f, .995f)) * back;
+                was[k] = up(b) * back;
             }
-            delta[i] = kr * d[0] + kg * d[1] + kb * d[2];
-            touched[i] = 1;
+            scene(was);
+            scene(now);
+            delta[i] = kr * (oetf(now[0]) - oetf(was[0])) + kg * (oetf(now[1]) - oetf(was[1])) + kb * (oetf(now[2]) - oetf(was[2]));
         }
     });
     // plus grand maximum R'G'B' du voisinage 9 × 9 : borne du pixel retouché
-    Plane line(area), around(area);
+    Plane line(area);
     for_rows(r.h, [&](int y0, int y1) {
         for (int y = y0; y < y1; y++)
             for (int x = 0; x < r.w; x++)
@@ -568,28 +621,41 @@ void Light::pose(uint8_t* frame, const float* detail, const Affine& a, double n,
                 float m = 0;
                 for (int i = std::max(y - 4, 0); i <= std::min(y + 4, r.h - 1); i++)
                     m = std::max(m, line[(size_t)i * r.w + x]);
-                around[(size_t)y * r.w + x] = m;
+                const size_t p = ((size_t)(r.y0 + y) * fmt.width + r.x0 + x) * fmt.bytes_per_sample;
+                const float y_in = fmt.bytes_per_sample == 2 ? (float)*(const uint16_t*)(frame + p) : (float)frame[p];
+                out.high[(size_t)y * r.w + x] = y_in + std::max(m - top[(size_t)y * r.w + x], 0.f) * y_range;
             }
     });
+    return out;
+}
+
+bool Light::apply(uint8_t* frame, const Patch& r, int step, bool dither, int64_t index) const
+{
     const bool wide_codes = fmt.bytes_per_sample == 2;
+    std::atomic<bool> changed{false};
     for_rows(r.h, [&](int y0, int y1) {
+        bool any = false;
         for (int y = y0; y < y1; y++)
         {
             uint8_t* row = frame + ((size_t)(r.y0 + y) * fmt.width + r.x0) * fmt.bytes_per_sample;
             for (int x = 0; x < r.w; x++)
             {
                 const size_t i = (size_t)y * r.w + x;
-                if (!touched[i])
+                if (r.delta[i] == 0.f)
                     continue;
                 const float y_in = wide_codes ? (float)((uint16_t*)row)[x] : (float)row[x];
-                const float high = std::floor(y_in / step + std::max(around[i] - top[i], 0.f) * y_range / step) * step;
-                const float noise = (hashed((uint32_t)index * 0x9e3779b9u ^ hashed((uint32_t)((r.y0 + y) * fmt.width + r.x0 + x))) >> 8) * (1.f / (1 << 24));
-                float z = std::floor((y_in + delta[i] * y_range) / step + noise) * step;
+                const float high = std::floor(r.high[i] / step) * step;
+                const float noise = !dither ? .5f : (hashed((uint32_t)index * 0x9e3779b9u ^ hashed((uint32_t)((r.y0 + y) * fmt.width + r.x0 + x))) >> 8) * (1.f / (1 << 24));
+                float z = std::floor((y_in + r.delta[i] * y_range) / step + noise) * step;
                 z = std::clamp(z, std::min(y_off, y_in), std::max(std::min(high, color.full_range ? code_max : y_off + y_range), y_in));
+                any |= z != y_in;
                 wide_codes ? put<uint16_t>(row, x, z) : put<uint8_t>(row, x, z);
             }
         }
+        if (any)
+            changed = true;
     });
+    return changed;
 }
 
 void detail(const float* net, const float* film, float* out, double& softness)
@@ -609,7 +675,7 @@ void detail(const float* net, const float* film, float* out, double& softness)
     });
     softness = f_film > 1e-9 && std::isfinite(f_net) ? f_net / f_film : 0.0;
     // où ajouter : seulement si le réseau a plus de détail que le film
-    Plane add((size_t)AREA), hh((size_t)AREA), ee((size_t)AREA), eh((size_t)AREA), g_hh, g_ee, g_eh;
+    Plane add((size_t)AREA), hh((size_t)AREA), ee((size_t)AREA), eh((size_t)AREA), g_hh, g_ee, g_eh, glare((size_t)AREA);
     for (int i = 0; i < AREA; i++)
     {
         add[i] = smooth((en_net[i] / en_film[i] - 1.05f) / .35f);
@@ -618,12 +684,14 @@ void detail(const float* net, const float* film, float* out, double& softness)
         hh[i] = h * h;
         ee[i] = e[i] * e[i];
         eh[i] = e[i] * h;
+        glare[i] = film[i] > .95f ? 1.f : 0.f;
     }
-    for_tasks(4, [&](int t) {
+    for_tasks(5, [&](int t) {
         if (t == 0) add = blurred(add.data(), 3);
         else if (t == 1) g_hh = blurred(hh.data(), 2.5);
         else if (t == 2) g_ee = blurred(ee.data(), 2.5);
-        else g_eh = blurred(eh.data(), 2.5);
+        else if (t == 3) g_eh = blurred(eh.data(), 2.5);
+        else glare = blurred(glare.data(), 8);  // fond éblouissant contre le visage
     });
     // trait du film que le réseau efface : retrait atténué
     Plane keep((size_t)AREA);
@@ -633,10 +701,11 @@ void detail(const float* net, const float* film, float* out, double& softness)
         keep[i] = std::clamp((-co - .05f) / .45f, 0.f, 1.f) * std::clamp(std::sqrt(std::max(g_hh[i], 0.f)) / .010f, 0.f, 1.f);
     }
     keep = blurred(keep.data(), 2);
+    // contour contre un fond éblouissant laissé tel quel (un reflet de l'œil est trop petit pour compter)
     const Plane& m = mask();
     for (int i = 0; i < AREA; i++)
     {
-        const float v = e[i] * (1 - .9f * keep[i]) * add[i] * m[i];
+        const float v = e[i] * (1 - .9f * keep[i]) * (1 - smooth((glare[i] - .1f) / .25f)) * add[i] * m[i];
         out[i] = std::isfinite(v) ? v : 0.f;
     }
 }

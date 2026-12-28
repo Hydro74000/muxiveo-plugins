@@ -34,6 +34,18 @@ private:
     ncnn::Net net;
 };
 
+// Visage dessiné ou animé, reconnu sur le processeur : le réseau, appris sur de vrais visages, abîmerait ses traits.
+class Judge
+{
+public:
+    bool load(const std::filesystem::path& dir, std::string& error);
+    bool drawn(const float* rgb) const;  // carré 3 × 512 × 512 (0 à 1)
+
+private:
+    static constexpr float DRAWN = -1.f;  // un vrai visage écarté reste simplement tel que le film
+    ncnn::Net net;
+};
+
 class Restorer
 {
 public:
