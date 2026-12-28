@@ -1,0 +1,78 @@
+{
+  "name": "mvo-face-models",
+  "version": "1.0.0",
+  "licenses": [
+    "LICENSES/Apache-2.0-RestoreFormer.txt",
+    "LICENSES/BSD-3-Clause-torchvision.txt",
+    "LICENSES/MIT-YuNet.txt",
+    "LICENSES/MIT-mvo-face-models.txt",
+    "LICENSES/NOTICE-mvo-face-models.txt"
+  ],
+  "models": {
+    "face-models": {
+      "description": "Visages reconstruits (--faces) : détection, classement filmé / dessiné, réseau rapide et son dictionnaire",
+      "files": {
+        "codebook.bin": {
+          "asset": "codebook.bin",
+          "format": "données",
+          "size": 1048576,
+          "sha256": "80118510358350ece3b5ea3d5bab6c669dc3576b69c1c89bdbbbd779d04a3406"
+        },
+        "face-decoder.ncnn.bin": {
+          "asset": "face-decoder.ncnn.bin",
+          "format": "ncnn",
+          "size": 87956348,
+          "sha256": "7cd1125f1001a03f625b645b2ad7ef5f8da13ffe4603e3cc7125a89e7f41d7b3"
+        },
+        "face-decoder.ncnn.param": {
+          "asset": "face-decoder.ncnn.param",
+          "format": "ncnn",
+          "size": 23644,
+          "sha256": "d081d87a2ebb73f32652d311feea103363941fbe75e8d38238c8546c2dc39867"
+        },
+        "face-encoder.ncnn.bin": {
+          "asset": "face-encoder.ncnn.bin",
+          "format": "ncnn",
+          "size": 60811760,
+          "sha256": "aab206087f6637bf4bb438d98c0d098151bdff88d1221fb46b2d3d8420a42a87"
+        },
+        "face-encoder.ncnn.param": {
+          "asset": "face-encoder.ncnn.param",
+          "format": "ncnn",
+          "size": 17651,
+          "sha256": "9163861587d75d7e1cb91449b6f3aa2c4b192580bd0f2909677e2ecedc621823"
+        },
+        "face-graph.bin": {
+          "asset": "face-graph.bin",
+          "format": "données",
+          "size": 1485955,
+          "sha256": "91076eaf9870ade9e883dd794ed0866c2f143b89b23b7fafb0c2a7aa019b8f15"
+        },
+        "face-kind.ncnn.bin": {
+          "asset": "face-kind.ncnn.bin",
+          "format": "ncnn",
+          "size": 1861160,
+          "sha256": "0fc258084cb29da74d6c9915d684b75383f1bed1a698c0cf9b86e965a0213053"
+        },
+        "face-kind.ncnn.param": {
+          "asset": "face-kind.ncnn.param",
+          "format": "ncnn",
+          "size": 11782,
+          "sha256": "556953e89847e2d2778ffce6e9ce5240ed390f82c118460e77cc0b1b2c7a04fd"
+        },
+        "yunet.ncnn.bin": {
+          "asset": "yunet.ncnn.bin",
+          "format": "ncnn",
+          "size": 212628,
+          "sha256": "8faa696d61ad6bf5c13ed5d6c8ae35e376c660968db53d723a329020856ca5c9"
+        },
+        "yunet.ncnn.param": {
+          "asset": "yunet.ncnn.param",
+          "format": "ncnn",
+          "size": 5344,
+          "sha256": "477a016056e634b5d86761ce6718b3e8c443082740ce0a26589d83bd2b322297"
+        }
+      }
+    }
+  }
+}

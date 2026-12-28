@@ -1,0 +1,13 @@
+mvo-face-models — avis de modification / notice of modified files
+
+face-encoder.ncnn.*, face-decoder.ncnn.*, codebook.bin and face-graph.bin derive from RestoreFormer
+(https://github.com/wzhouxiff/RestoreFormer, Apache License 2.0) and HAVE BEEN MODIFIED by Muxiveo: the core network and
+the dictionary are kept, the input and output stages were made lighter and trained again, and the weights were converted
+to ncnn and to a graph recipe.
+
+yunet.ncnn.* : YuNet (https://github.com/opencv/opencv_zoo, MIT License), converted to ncnn.
+
+face-kind.ncnn.* : MobileNetV3 architecture from torchvision (https://github.com/pytorch/vision, BSD 3-Clause License),
+weights fine-tuned by Muxiveo.
+
+Muxiveo's own contributions are under the MIT License (MIT-mvo-face-models.txt).

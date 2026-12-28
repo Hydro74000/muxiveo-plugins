@@ -1,0 +1,60 @@
+{
+  "release": "mvo-face-models-v1.0.0",
+  "license": "Apache-2.0 (RestoreFormer), MIT (YuNet, Muxiveo), BSD-3-Clause (torchvision) — mvo-face-models/LICENSES",
+  "models": {
+    "face-models": {
+      "files": {
+        "codebook.bin": {
+          "sha256": "80118510358350ece3b5ea3d5bab6c669dc3576b69c1c89bdbbbd779d04a3406",
+          "size": 1048576,
+          "url": "https://github.com/Hydro74000/muxiveo-plugins/releases/download/mvo-face-models-v1.0.0/codebook.bin"
+        },
+        "face-decoder.ncnn.bin": {
+          "sha256": "7cd1125f1001a03f625b645b2ad7ef5f8da13ffe4603e3cc7125a89e7f41d7b3",
+          "size": 87956348,
+          "url": "https://github.com/Hydro74000/muxiveo-plugins/releases/download/mvo-face-models-v1.0.0/face-decoder.ncnn.bin"
+        },
+        "face-decoder.ncnn.param": {
+          "sha256": "d081d87a2ebb73f32652d311feea103363941fbe75e8d38238c8546c2dc39867",
+          "size": 23644,
+          "url": "https://github.com/Hydro74000/muxiveo-plugins/releases/download/mvo-face-models-v1.0.0/face-decoder.ncnn.param"
+        },
+        "face-encoder.ncnn.bin": {
+          "sha256": "aab206087f6637bf4bb438d98c0d098151bdff88d1221fb46b2d3d8420a42a87",
+          "size": 60811760,
+          "url": "https://github.com/Hydro74000/muxiveo-plugins/releases/download/mvo-face-models-v1.0.0/face-encoder.ncnn.bin"
+        },
+        "face-encoder.ncnn.param": {
+          "sha256": "9163861587d75d7e1cb91449b6f3aa2c4b192580bd0f2909677e2ecedc621823",
+          "size": 17651,
+          "url": "https://github.com/Hydro74000/muxiveo-plugins/releases/download/mvo-face-models-v1.0.0/face-encoder.ncnn.param"
+        },
+        "face-graph.bin": {
+          "sha256": "91076eaf9870ade9e883dd794ed0866c2f143b89b23b7fafb0c2a7aa019b8f15",
+          "size": 1485955,
+          "url": "https://github.com/Hydro74000/muxiveo-plugins/releases/download/mvo-face-models-v1.0.0/face-graph.bin"
+        },
+        "face-kind.ncnn.bin": {
+          "sha256": "0fc258084cb29da74d6c9915d684b75383f1bed1a698c0cf9b86e965a0213053",
+          "size": 1861160,
+          "url": "https://github.com/Hydro74000/muxiveo-plugins/releases/download/mvo-face-models-v1.0.0/face-kind.ncnn.bin"
+        },
+        "face-kind.ncnn.param": {
+          "sha256": "556953e89847e2d2778ffce6e9ce5240ed390f82c118460e77cc0b1b2c7a04fd",
+          "size": 11782,
+          "url": "https://github.com/Hydro74000/muxiveo-plugins/releases/download/mvo-face-models-v1.0.0/face-kind.ncnn.param"
+        },
+        "yunet.ncnn.bin": {
+          "sha256": "8faa696d61ad6bf5c13ed5d6c8ae35e376c660968db53d723a329020856ca5c9",
+          "size": 212628,
+          "url": "https://github.com/Hydro74000/muxiveo-plugins/releases/download/mvo-face-models-v1.0.0/yunet.ncnn.bin"
+        },
+        "yunet.ncnn.param": {
+          "sha256": "477a016056e634b5d86761ce6718b3e8c443082740ce0a26589d83bd2b322297",
+          "size": 5344,
+          "url": "https://github.com/Hydro74000/muxiveo-plugins/releases/download/mvo-face-models-v1.0.0/yunet.ncnn.param"
+        }
+      }
+    }
+  }
+}

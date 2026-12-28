@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Télécharge les modèles RIFE épinglés dans models.json (ou les graphes du débruitage MVO-R2 de
-restore_models.json, ``--restore``) et vérifie leur sha256.
+restore_models.json, ``--restore`` ; ou les réseaux des visages de face_models.json, ``--faces``) et vérifie leur sha256.
 
 Usage :
-    python3 mvo-rife/scripts/fetch_models.py <dossier-destination> [--model NOM ...] [--restore]
+    python3 mvo-rife/scripts/fetch_models.py <dossier-destination> [--model NOM ...] [--restore | --faces]
 
 Les modèles sont écrits sous ``<destination>/<nom>/flownet.{param,bin}`` (``r2_{flow,body}.*`` pour le
 débruitage), disposition attendue par ``muxiveo-rife`` dans ``<dossier de l'exécutable>/rife-models``
-(``restore-models``).
+(``restore-models``). Les réseaux des visages vont dans ``<destination>/face-models/`` : destination = dossier de
+l'exécutable.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from pathlib import Path
 
 MANIFEST = Path(__file__).resolve().parent.parent / "models.json"
 RESTORE_MANIFEST = MANIFEST.with_name("restore_models.json")
+FACES_MANIFEST = MANIFEST.with_name("face_models.json")
 
 
 def _sha256(path: Path) -> str:
@@ -82,9 +84,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Télécharge les modèles RIFE épinglés (models.json).")
     parser.add_argument("dest", type=Path)
     parser.add_argument("--model", action="append", dest="models")
-    parser.add_argument("--restore", action="store_true", help="graphes du débruitage MVO-R2 (restore_models.json)")
+    kind = parser.add_mutually_exclusive_group()
+    kind.add_argument("--restore", action="store_true", help="graphes du débruitage MVO-R2 (restore_models.json)")
+    kind.add_argument("--faces", action="store_true", help="réseaux des visages reconstruits (face_models.json)")
     args = parser.parse_args()
-    count = fetch(args.dest, args.models, RESTORE_MANIFEST if args.restore else MANIFEST)
+    count = fetch(args.dest, args.models, RESTORE_MANIFEST if args.restore else FACES_MANIFEST if args.faces else MANIFEST)
     print(f"{count} fichier(s) écrit(s) dans {args.dest}", file=sys.stderr)
     return 0
 

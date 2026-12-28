@@ -1,10 +1,13 @@
-"""Assemble l'extension mvo-rife : moteur muxiveo-rife, modèles, graphes du débruitage MVO-R2, poids du sélecteur,
-préréglages, licences.
+"""Assemble l'extension mvo-rife : moteur muxiveo-rife, modèles, graphes du débruitage MVO-R2, réseaux des visages, poids
+du sélecteur, préréglages, licences.
 
 Usage : python package.py <plate-forme> <binaire muxiveo-rife> <sortie> [--moltenvk <libMoltenVK.dylib> <licence>]
+[--without-faces]
 Produit <sortie>/mvo-rife-<version>-<plate-forme>/ et son archive (.zip sous Windows, sinon .tar.gz). Le
 manifeste (manifest.json) liste chaque fichier avec son SHA-256 : Muxiveo le vérifie avant d'activer
 l'extension ; il annonce aussi le contrat avec Muxiveo (--capabilities) et les préréglages (presets.json).
+Les visages sont un composant à part (face-models/, licences comprises) : sans lui (--without-faces), le moteur n'annonce
+pas ces réseaux et tout le reste est inchangé.
 """
 import argparse
 import hashlib
@@ -18,7 +21,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE / "scripts"))
-from fetch_models import RESTORE_MANIFEST, fetch  # noqa: E402
+from fetch_models import FACES_MANIFEST, RESTORE_MANIFEST, fetch  # noqa: E402
 
 VERSION_RE = re.compile(r"project\(muxiveo-rife VERSION ([0-9.]+)")
 CONTRACT_RE = re.compile(r"#define MUXIVEO_RIFE_CONTRACT (\d+)")
@@ -64,6 +67,7 @@ def main() -> None:
     parser.add_argument("binary", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--moltenvk", nargs=2, type=Path, metavar=("DYLIB", "LICENSE"))
+    parser.add_argument("--without-faces", action="store_true", help="extension sans les réseaux des visages")
     args = parser.parse_args()
 
     version = search(VERSION_RE, HERE / "CMakeLists.txt")
@@ -72,6 +76,7 @@ def main() -> None:
     selector_format = int(search(FORMAT_RE, HERE / "src" / "selector_weights.h"))
     models = json.loads((HERE / "models.json").read_text(encoding="utf-8"))
     restore_models = json.loads((HERE / "restore_models.json").read_text(encoding="utf-8"))
+    face_models = json.loads(FACES_MANIFEST.read_text(encoding="utf-8"))
     presets = json.loads((HERE / "presets.json").read_text(encoding="utf-8"))
     check_presets(presets, models["models"])
 
@@ -85,6 +90,10 @@ def main() -> None:
     (dest / executable).chmod(0o755)
     fetch(dest / "rife-models")
     fetch(dest / "restore-models", manifest_path=RESTORE_MANIFEST)
+    if not args.without_faces:
+        fetch(dest, manifest_path=FACES_MANIFEST)
+        shutil.copy2(FACES_MANIFEST, dest / "face-models" / FACES_MANIFEST.name)
+        shutil.copytree(HERE.parent / "mvo-face-models" / "LICENSES", dest / "face-models" / "LICENSES")
     shutil.copy2(HERE / "selector" / "selector.txt", dest / "rife-models" / "selector.txt")
     for doc in ("README.md", "UPSTREAM.md", "models.json", "restore_models.json", "presets.json"):
         shutil.copy2(HERE / doc, dest / doc)
@@ -109,6 +118,7 @@ def main() -> None:
         "selector_format": selector_format,
         "models": sorted(models["models"]),
         "restore_models": sorted(restore_models["models"]),
+        "face_models": [] if args.without_faces else sorted({n.split(".")[0] for n in face_models["models"]["face-models"]["files"]}),
         "presets": sorted(presets["presets"]),
         "files": files,
     }
