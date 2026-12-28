@@ -154,6 +154,11 @@ bool RestoreStage::finish()
         err = "restauration : trames restantes non rendues";
         return false;
     }
+    if (source_sink)  // dernières sources, gardées pour des voisines qui ne viendront plus
+        for (auto& [t, frame] : src)
+            source_sink(t, std::move(frame));
+    if (source_sink)
+        src.clear();
     return true;
 }
 
@@ -448,7 +453,9 @@ void RestoreStage::release()
     const int64_t keep_src = std::min<int64_t>(next_out, (in_flight > 0 ? next_collect : next_net) - 2);
     for (auto it = src.begin(); it != src.end() && it->first < keep_src;)
     {
-        if (spare_src.size() < 4)
+        if (source_sink)
+            source_sink(it->first, std::move(it->second));
+        else if (spare_src.size() < 4)
             spare_src.push_back(std::move(it->second));
         it = src.erase(it);
     }

@@ -371,6 +371,7 @@ namespace detail
 {
 
 void for_rows(int n, const std::function<void(int, int)>& fn) { parallel_for(n, fn); }
+void for_tasks(int n, const std::function<void(int)>& fn) { parallel_tasks(n, fn); }
 
 double percentile(std::vector<float> v, double q)
 {

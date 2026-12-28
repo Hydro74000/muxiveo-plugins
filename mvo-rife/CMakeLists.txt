@@ -45,6 +45,7 @@ set(MUXIVEO_RIFE_NCNN_LAYERS
     binaryop cast clip concat convolution convolutiondepthwise crop deconvolution
     eltwise expanddims flatten innerproduct input interp layernorm memorydata
     packing padding pixelshuffle pooling prelu relu sigmoid slice split tile unaryop
+    groupnorm permute reshape swish
 )
 foreach(layer
         absval argmax batchnorm bias bnll dropout elu embed exp log lrn mvn power
@@ -92,7 +93,7 @@ set(MUXIVEO_RIFE_SHADERS
     mc_luma mc_down mc_blur mc_search mc_median mc_wide_median mc_island mc_recon mc_filter mc_region mc_blend mc_motion
     nv_flow nv_splat nv_warp sel_stats sel_pairs sel_net sel_weights sel_firm sel_blend zone_cells zone_index zone_blend
     net_input residual_add warp_blend unit_clamp
-    restore_yuv_to_rgb restore_luma_area restore_resize restore_assemble restore_tile restore_rgb_to_yuv_aa restore_copy restore_fixed16 restore_median_luma restore_flow_compose restore_near restore_texture restore_verify
+    restore_yuv_to_rgb restore_luma_area restore_resize restore_assemble restore_tile restore_rgb_to_yuv_aa restore_copy restore_fixed16 restore_median_luma restore_flow_compose restore_near restore_texture restore_verify face_attention
     sharpen_blur sharpen_tensor sharpen_weight sharpen_force sharpen_hist sharpen_sigma sharpen_maxrgb sharpen_apply sharpen_relief
 )
 set(SHADER_HEADERS)
@@ -129,6 +130,10 @@ add_executable(muxiveo-rife
     src/restore_auto.cpp
     src/restore_net.cpp
     src/restore_stage.cpp
+    src/face_attention.cpp
+    src/face_math.cpp
+    src/face_net.cpp
+    src/face_stage.cpp
     src/scene_cut.cpp
     src/sharpen.cpp
     src/frame_stats.cpp
@@ -162,8 +167,8 @@ endif()
 
 # Outil de test : graphe quelconque exécuté sur des tenseurs bruts (cmake --build … --target graph_runner)
 add_executable(graph_runner EXCLUDE_FROM_ALL
-    tests/graph_runner.cpp src/warp.cpp src/warp_blend.cpp src/residual_add.cpp
-    ${CMAKE_CURRENT_BINARY_DIR}/warp.comp.hex.h ${CMAKE_CURRENT_BINARY_DIR}/warp_pack4.comp.hex.h
+    tests/graph_runner.cpp src/warp.cpp src/warp_blend.cpp src/residual_add.cpp src/face_attention.cpp
+    ${CMAKE_CURRENT_BINARY_DIR}/face_attention.comp.hex.h ${CMAKE_CURRENT_BINARY_DIR}/warp.comp.hex.h ${CMAKE_CURRENT_BINARY_DIR}/warp_pack4.comp.hex.h
     ${CMAKE_CURRENT_BINARY_DIR}/warp_rgb3.comp.hex.h ${CMAKE_CURRENT_BINARY_DIR}/warp_blend.comp.hex.h
     ${CMAKE_CURRENT_BINARY_DIR}/unit_clamp.comp.hex.h
     ${CMAKE_CURRENT_BINARY_DIR}/residual_add.comp.hex.h

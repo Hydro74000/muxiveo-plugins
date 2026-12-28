@@ -178,6 +178,8 @@ namespace detail
 {
 // Exécute fn(début, fin) sur des bandes de [0, n), en parallèle (fils de set_threads()).
 void for_rows(int n, const std::function<void(int, int)>& fn);
+// Exécute fn(i) pour chaque tâche i ∈ [0, n), en parallèle.
+void for_tasks(int n, const std::function<void(int)>& fn);
 double percentile(std::vector<float> v, double q);  // q en % (interpolation linéaire, NumPy)
 int gaussian_ksize(double sigma);                   // taille de noyau d'OpenCV pour une image flottante
 void gaussian_blur(const float* src, int w, int h, double sigma, float* dst);

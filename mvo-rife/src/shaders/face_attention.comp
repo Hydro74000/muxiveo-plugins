@@ -1,0 +1,55 @@
+// Attention par têtes du réseau des visages : 256 jetons de 64 valeurs par tête, calcul en 32 bits.
+#version 450
+#if NCNN_fp16_storage
+#extension GL_EXT_shader_16bit_storage: require
+#endif
+layout(binding = 0) readonly buffer q_blob { sfp q[]; };
+layout(binding = 1) readonly buffer k_blob { sfp k[]; };
+layout(binding = 2) readonly buffer v_blob { sfp v[]; };
+layout(binding = 3) writeonly buffer o_blob { sfp o[]; };
+layout(push_constant) uniform parameter
+{
+    int qstep;   // pas d'une tête dans chaque tampon
+    int kstep;
+    int vstep;
+    int ostep;
+    float scale;
+} p;
+const int TOKENS = 256, DIM = 64;
+shared float score[TOKENS];
+shared float part[DIM];
+void main()
+{
+    // un groupe par couple (jeton demandé, tête), une invocation par valeur de sortie
+    int l = int(gl_LocalInvocationID.x), token = int(gl_WorkGroupID.y), head = int(gl_WorkGroupID.z);
+    int qi = head * p.qstep + token * DIM;
+    float top = -3.402823e+38;
+    for (int t = l; t < TOKENS; t += DIM)
+    {
+        int ki = head * p.kstep + t * DIM;
+        float s = 0.;
+        for (int d = 0; d < DIM; d++)
+            s += float(buffer_ld1(q, qi + d)) * float(buffer_ld1(k, ki + d));
+        score[t] = s * p.scale;
+        top = max(top, score[t]);
+    }
+    part[l] = top;
+    barrier();
+    top = part[0];
+    for (int i = 1; i < DIM; i++) top = max(top, part[i]);
+    barrier();
+    float sum = 0.;
+    for (int t = l; t < TOKENS; t += DIM)
+    {
+        score[t] = exp(score[t] - top);
+        sum += score[t];
+    }
+    part[l] = sum;
+    barrier();
+    sum = 0.;
+    for (int i = 0; i < DIM; i++) sum += part[i];
+    float r = 0.;
+    for (int t = 0; t < TOKENS; t++)
+        r += score[t] * float(buffer_ld1(v, head * p.vstep + t * DIM + l));
+    buffer_st1(o, head * p.ostep + token * DIM + l, afp(r / sum));
+}

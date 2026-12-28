@@ -48,6 +48,7 @@
 #include "cuda_driver.h"
 #include "trt_backend.h"
 #include "restore_stage.h"
+#include "face_stage.h"
 #include "scene_cut.h"
 #include "sharpen.h"
 #include "frame_stats.h"
@@ -401,6 +402,7 @@ struct Options
     std::string restore_model;            // dossier des graphes (défaut : <exe>/restore-models/r2 ou r2q)
     bool restore_check = true;            // contrôle de la luma débruitée face à la source
     double restore_sharpen = 0.0;          // contre-accentuage temporel après le dosage (0 : aucun)
+    bool faces = false;                    // visages flous reconstruits (exige restore)
     double sharpen = 0.0;                  // netteté de toutes les trames produites (0 : aucune)
     double relief = 0.0;                   // contraste local et creux (0 : aucun ; exige sharpen)
     double sharpen_max = 0.0;              // plafond de la force adaptée des images interpolées (0 : force constante)
@@ -460,6 +462,7 @@ static void print_usage(FILE* fp)
             "  --restore-model <dir>   graphes de restauration (défaut : <exe>/restore-models/r2, r2q avec --restore-fast)\n"
             "  --restore-sharpen <s>   contre-accentuage temporel de la luma après le dosage (0 : aucun, défaut ; 1 : réglage\n"
             "                          de référence) : rend un peu de la netteté retirée, seulement là où le détail est stable\n"
+            "  --faces                 visages flous reconstruits, dosés selon leur flou (exige --restore)\n"
             "  --restore-check <c>     on (défaut) | off : image débruitée comparée à la source (détail inventé retiré, trame\n"
             "                          fine et traits effacés rendus)\n"
             "  --restore-dither <d>    arrondi de sortie : auto (tramé ±1 code, défaut) | off | 8 (±1 pas 8 bits, sortie\n"
@@ -618,6 +621,7 @@ static bool parse_args(const std::vector<std::string>& args, Options& o, std::st
             o.restore = v;
         }
         else if (a == "--restore-animation") o.restore_animation = true;
+        else if (a == "--faces") o.faces = true;
         else if (a == "--restore-fast") o.restore_fast = true;
         else if (a == "--restore-model") { if (!value(o.restore_model)) return false; }
         else if (a == "--restore-sharpen")
@@ -709,6 +713,11 @@ static bool parse_args(const std::vector<std::string>& args, Options& o, std::st
     if (!o.factor.empty() && !o.fps.empty())
     {
         error = "--factor et --fps sont exclusifs";
+        return false;
+    }
+    if (o.faces && o.restore.empty())
+    {
+        error = "--faces exige --restore";
         return false;
     }
     if (o.relief > 0.0 && o.sharpen <= 0.0)
@@ -868,7 +877,7 @@ static int print_capabilities(const Options& o, const fs::path& exe_dir)
         "fp32", "feature-cache", "feature-cache-reserve", "tta", "engine", "trt-plugin", "trt-cache", "backend", "nvof", "large-motion", "selector",
         "selector-weights", "ultra", "padding", "threads", "allow-interlaced", "progress-interval", "quiet", "verbose",
         "list-gpus", "capabilities", "version", "restore", "restore-animation", "restore-fast", "restore-model",
-        "restore-dither", "transfer", "restore-tile", "frame-statistics", "source-statistics", "watchdog", "scene-marks", "restore-sharpen", "restore-check", "sharpen", "sharpen-max", "relief", "output-depth", "work-depth"};
+        "restore-dither", "transfer", "restore-tile", "frame-statistics", "source-statistics", "watchdog", "scene-marks", "restore-sharpen", "restore-check", "sharpen", "sharpen-max", "relief", "output-depth", "work-depth", "faces"};
     std::vector<std::string> models;
     std::error_code ec;
     for (fs::directory_iterator it(exe_dir / "rife-models", ec), end; !ec && it != end; it.increment(ec))
@@ -923,6 +932,9 @@ static int print_capabilities(const Options& o, const fs::path& exe_dir)
     json += ", \"restore\": {\"levels\": [\"auto\", \"leger\", \"moyen\", \"fort\", \"total\"], \"dither\": [\"auto\", \"off\", \"8\"], \"models\": [";
     for (size_t i = 0; i < restore_models.size(); i++)
         json += std::string(i ? ", " : "") + "\"" + json_escape(restore_models[i]) + "\"";
+    json += "]}, \"faces\": {\"models\": [";
+    if (face::Restorer::present(exe_dir / "face-models"))
+        json += "\"yunet\", \"face-encoder\", \"face-decoder\"";
     json += "]}}\n";
     fputs(json.c_str(), stdout);
     return EXIT_OK;
@@ -1354,6 +1366,9 @@ static int run(const Options& o, const fs::path& exe_dir)
                     restore_net.uses_trt() ? "image entière" : ("tuiles ≤ " + std::to_string(o.restore_tile)).c_str(),
                     o.transfer.empty() ? "sdr" : o.transfer.c_str(), rdev->info.device_name(), restore_backend.c_str());
     }
+
+    // Visages reconstruits : modèles absents ou illisibles, le film est traité sans eux
+    bool with_faces = restoring && o.faces;
 
     // Netteté : dernier traitement de l'image, dans un fil dédié entre l'interpolation et l'écriture
     const bool sharpening = o.sharpen > 0.0;
@@ -1794,6 +1809,21 @@ static int run(const Options& o, const fs::path& exe_dir)
                 bool marked = false;   // début de plan annoncé par un moteur amont
             };
             BoundedQueue<Restored> restored_queue(4);
+            // visages (--faces) : image restaurée et sa source, confiées à un fil de plus avant la livraison
+            BoundedQueue<FaceStage::Frame> faces_queue(2);
+            std::map<int64_t, std::shared_ptr<std::vector<uint8_t>>> sources;
+            FaceStage face_stage;
+            if (with_faces)
+            {
+                std::string why;
+                const auto pass_on = [&](FaceStage::Frame&& f) {
+                    return restored_queue.push(Restored{std::static_pointer_cast<Words>(f.owner), f.cut, f.marked});
+                };
+                with_faces = face_stage.init(ncnn::get_gpu_device(o.gpu >= 0 ? o.gpu : ncnn::get_default_gpu_index()), !o.fp32,
+                                             exe_dir / "face-models", fmt, color, o.transfer, o.restore_dither == "8" ? 4 : 1, pass_on, why);
+                if (!with_faces)
+                    fprintf(stderr, "warning: visages non reconstruits : %s\n", why.c_str());
+            }
             std::thread delivery_thread([&] {
                 Restored rf;
                 while (restored_queue.pop(rf))
@@ -1812,6 +1842,23 @@ static int run(const Options& o, const fs::path& exe_dir)
                 restored_queue.close();
                 deliver_last();
             });
+            std::thread faces_thread;
+            if (with_faces)
+            {
+                restore_stage.set_source_sink([&](int64_t t, std::vector<uint8_t>&& frame) {
+                    sources[t] = std::make_shared<std::vector<uint8_t>>(std::move(frame));
+                });
+                faces_thread = std::thread([&] {
+                    FaceStage::Frame f;
+                    bool open = true;
+                    while (open && faces_queue.pop(f))
+                        open = face_stage.push(std::move(f));
+                    if (open)
+                        face_stage.finish();
+                    faces_queue.close();
+                    restored_queue.close();
+                });
+            }
             std::vector<uint8_t> raw(fmt.padded_frame_bytes()), restored;
             int restored_index = 0;
             std::deque<bool> marks;   // des trames lues, pas encore rendues ; transmises, obéies si le seuil n'est pas nul
@@ -1819,12 +1866,23 @@ static int run(const Options& o, const fs::path& exe_dir)
             auto send = [&](const std::vector<uint8_t>& frame) {
                 FrameBuffer buf = pool.acquire();
                 memcpy(buf->data(), frame.data(), fmt.padded_frame_bytes());
-                closed = !restored_queue.push(Restored{buf, restore_stage.shot_starts_at(restored_index++), marks.front()});
+                const bool cut = restore_stage.shot_starts_at(restored_index);
+                if (with_faces)
+                {
+                    const auto source = sources.find(restored_index);
+                    closed = !faces_queue.push(FaceStage::Frame{std::move(source->second), buf, (uint8_t*)buf->data(), cut, marks.front()});
+                    sources.erase(source);
+                }
+                else
+                    closed = !restored_queue.push(Restored{buf, cut, marks.front()});
+                restored_index++;
                 marks.pop_front();
             };
+            // la source peut suivre l'image restaurée de quelques images (fin de plan) : la paire attend
+            auto paired = [&] { return !with_faces || sources.count(restored_index) > 0; };
             // trames livrées pendant que l'étage travaille, tant que la file a de la place ; le reste après chaque lecture
             restore_stage.set_sink([&](const std::vector<uint8_t>& frame) {
-                if (closed || !restored_queue.has_room())
+                if (closed || !paired() || !(with_faces ? faces_queue.has_room() : restored_queue.has_room()))
                     return false;
                 send(frame);
                 return true;
@@ -1855,14 +1913,26 @@ static int run(const Options& o, const fs::path& exe_dir)
                     watchdog::fatal(EXIT_GPU, nullptr);
                     break;
                 }
-                while (!closed && restore_stage.pop(restored))
+                while (!closed && paired() && restore_stage.pop(restored))
                     send(restored);
                 if (r == 0 || closed)
                     break;
             }
             restore_stage.set_sink(nullptr);
+            restore_stage.set_source_sink(nullptr);
+            if (with_faces)
+            {
+                faces_queue.close();
+                faces_thread.join();
+            }
             restored_queue.close();
             delivery_thread.join();
+            if (with_faces && !face_stage.failure().empty())
+                fprintf(stderr, "warning: visages abandonnés en cours de film : %s\n", face_stage.failure().c_str());
+            if (with_faces && !o.quiet)
+                fprintf(stderr, "info: visages : %lld suivi(s), %lld image(s) retouchée(s), %lld passage(s) du réseau, %zu Mo tenus au plus\n",
+                        (long long)face_stage.stats().tracks, (long long)face_stage.stats().frames, (long long)face_stage.stats().networks,
+                        face_stage.stats().held_bytes >> 20);
             return;
         }
         for (;;)

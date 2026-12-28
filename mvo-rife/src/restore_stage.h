@@ -55,6 +55,9 @@ public:
     // Livraison au fil du travail : appelée dans push et finish pour chaque trame rendue, dans l'ordre ; faux = refusée,
     // gardée pour l'appel suivant ou pop.
     void set_sink(std::function<bool(const std::vector<uint8_t>&)> f) { sink = std::move(f); }
+    // Reçoit chaque trame source que l'étage ne lit plus (index, tampon déplacé), au lieu de la recycler ; la source t vient
+    // toujours avant la trame restaurée t ou avec elle, sauf les dernières du flux, cédées par finish.
+    void set_source_sink(std::function<void(int64_t, std::vector<uint8_t>&&)> f) { source_sink = std::move(f); }
     const std::string& error() const { return err; }
     // Diagnostic : trames tenues (sources + sorties du réseau) au plus ; tuiles après repli éventuel.
     size_t max_held() const { return held_max; }
@@ -159,6 +162,7 @@ private:
     std::optional<double> last_ratio;
     std::deque<std::vector<uint8_t>> ready;
     std::function<bool(const std::vector<uint8_t>&)> sink;
+    std::function<void(int64_t, std::vector<uint8_t>&&)> source_sink;
     std::vector<std::vector<uint8_t>> spare_src, spare_out;  // tampons de trame recyclés
     std::map<int64_t, Log> logs;
     size_t held_max = 0;
