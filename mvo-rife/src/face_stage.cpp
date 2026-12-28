@@ -407,7 +407,7 @@ void FaceStage::extract(Track& t, Seen& s)
     {
         double alone = 0;
         align(s.points, alone);
-        residual = std::max(residual, alone - 2);
+        residual = std::max(residual, alone - 1);
     }
     s.fit = std::clamp((16 - residual) / 6, 0., 1.);
     s.ready = true;
@@ -639,20 +639,19 @@ bool FaceStage::advance()
             if (why = wait_for(h.k + FUSE + MEAN + MEDIAN); !why.empty())
                 abandon(why);
         std::vector<face::Light::Patch> patches;
+        bool changed_frame = false;
         try
         {
             for (Track& t : tracks)
                 if (face::Light::Patch p; t.state == Track::Accepted && compose(t, h.frame, h.k, p))
                     patches.push_back(std::move(p));
+            for (const face::Light::Patch& p : patches)
+                changed_frame |= light.apply(h.frame.data, p, step, dither, h.k);
         }
-        catch (const std::exception& e)  // rien n'est encore écrit dans l'image
+        catch (const std::exception& e)
         {
-            patches.clear();
             abandon(e.what());
         }
-        bool changed_frame = false;
-        for (const face::Light::Patch& p : patches)
-            changed_frame |= light.apply(h.frame.data, p, step, dither, h.k);
         total.frames += changed_frame;
         Frame out = std::move(h.frame);
         const int64_t k = h.k;

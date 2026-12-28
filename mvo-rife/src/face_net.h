@@ -39,7 +39,7 @@ class Judge
 {
 public:
     bool load(const std::filesystem::path& dir, std::string& error);
-    bool drawn(const float* rgb) const;  // carré 3 × 512 × 512 (0 à 1)
+    bool drawn(const float* rgb) const;  // carré 3 × 512 × 512 (0 à 1) ; exception si le réseau ne répond pas
 
 private:
     static constexpr float DRAWN = -1.f;  // un vrai visage écarté reste simplement tel que le film

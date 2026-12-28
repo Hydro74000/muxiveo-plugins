@@ -5,7 +5,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <random>
+#include <stdexcept>
 
 #include "command.h"
 
@@ -99,6 +101,8 @@ bool Judge::drawn(const float* rgb) const
     constexpr int CELL = 4, W = SIDE / CELL;
     constexpr float MEAN[3] = {.485f, .456f, .406f}, DEV[3] = {.229f, .224f, .225f};
     ncnn::Mat x(W, W, 3), out;
+    if (x.empty())
+        throw std::bad_alloc();
     for (int c = 0; c < 3; c++)
         for (int y = 0; y < W; y++)
             for (int i = 0; i < W; i++)
@@ -110,8 +114,9 @@ bool Judge::drawn(const float* rgb) const
                 x.channel(c).row(y)[i] = (s / (CELL * CELL) - MEAN[c]) / DEV[c];
             }
     ncnn::Extractor ex = net.create_extractor();
-    // sans réponse : laissé tel quel
-    return ex.input("in0", x) || ex.extract("out0", out) || out.total() < 1 || !(out[0] <= DRAWN);
+    if (ex.input("in0", x) || ex.extract("out0", out) || out.total() < 1)
+        throw std::runtime_error("classeur de visages sans réponse");
+    return !(out[0] <= DRAWN);
 }
 
 std::vector<Found> Detector::run(const float* bgr, int w, int h, float min_width) const
