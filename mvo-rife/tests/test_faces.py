@@ -4,6 +4,9 @@ Exige le binaire (``MUXIVEO_RIFE_BIN``) avec ses dossiers ``restore-models`` et 
 Les visages sont dessinés puis rendus flous : le moteur, qui laisse intacts les visages dessinés, est copié avec un
 classeur qui répond toujours « filmé » (sauf dans les tests de ce classeur). ``MUXIVEO_RIFE_TRT_PLUGIN`` ajoute les
 contrôles du plugin TensorRT.
+
+Sans carte graphique (llvmpipe des machines de CI), une image demande plusieurs secondes : clips courts et contrôles
+essentiels seulement (``needs_card`` écarte les autres), le fichier entier étant à passer sur une carte avant publication.
 """
 
 from __future__ import annotations
@@ -23,7 +26,13 @@ import pytest
 
 RIFE_BIN = os.environ.get("MUXIVEO_RIFE_BIN") or shutil.which("muxiveo-rife") or ""
 TRT_PLUGIN = os.environ.get("MUXIVEO_RIFE_TRT_PLUGIN", "")
-W, H, N = 640, 480, 24
+W, H = 640, 480
+
+
+@lru_cache(None)
+def _gpus() -> list[dict]:
+    r = subprocess.run([RIFE_BIN, "--list-gpus"], capture_output=True, text=True, timeout=60, check=False)
+    return json.loads(r.stdout or "{}").get("gpus", []) if r.returncode == 0 else []
 
 
 def _ready() -> bool:
@@ -32,11 +41,14 @@ def _ready() -> bool:
     caps = json.loads(subprocess.run([RIFE_BIN, "--capabilities"], capture_output=True, text=True, timeout=60).stdout or "{}")
     if not caps.get("faces", {}).get("models") or not caps.get("restore", {}).get("models"):
         return False
-    gpus = subprocess.run([RIFE_BIN, "--list-gpus"], capture_output=True, text=True, timeout=60)
-    return gpus.returncode == 0 and bool(json.loads(gpus.stdout or "{}").get("gpus"))
+    return bool(_gpus())
 
 
-pytestmark = pytest.mark.skipif(not _ready(), reason="binaire, GPU Vulkan, graphes de restauration et des visages requis")
+READY = _ready()
+SOFTWARE = READY and all(g["type"] == "cpu" for g in _gpus())
+N = 6 if SOFTWARE else 24
+pytestmark = pytest.mark.skipif(not READY, reason="binaire, GPU Vulkan, graphes de restauration et des visages requis")
+needs_card = pytest.mark.skipif(SOFTWARE, reason="rendu sur processeur : contrôle à faire sur une carte graphique")
 
 
 def _blur(a: np.ndarray, sigma: float) -> np.ndarray:
@@ -161,8 +173,9 @@ def test_faces_need_the_denoiser():
     assert r.returncode != 0 and "--restore" in r.stderr.decode()
 
 
-@pytest.mark.parametrize("extra", [("--factor", "1"), ("--factor", "2"),
-                                   ("--factor", "1", "--sharpen", "1", "--relief", "0.6", "--work-depth", "16")])
+@pytest.mark.parametrize("extra", [
+    ("--factor", "1"), pytest.param(("--factor", "2"), marks=needs_card),
+    pytest.param(("--factor", "1", "--sharpen", "1", "--relief", "0.6", "--work-depth", "16"), marks=needs_card)])
 def test_without_face_the_output_is_identical(extra):
     src = _clip(faces=False)
     plain, _ = _run(src, *extra)
@@ -184,6 +197,7 @@ def test_blurred_face_is_rebuilt_in_luma_only_and_repeatably():
         assert np.array_equal(a[:W * H].reshape(H, W)[far], b[:W * H].reshape(H, W)[far])
 
 
+@needs_card
 def test_added_detail_is_steady_and_follows_the_face():
     """Le détail ajouté est le même dessin d'une image à l'autre, déplacé avec le visage, et sa force ne varie pas."""
     src = _clip(n=40)
@@ -196,6 +210,7 @@ def test_added_detail_is_steady_and_follows_the_face():
         assert min(same) > least
 
 
+@needs_card
 def test_drawn_face_is_left_alone():
     """Classeur livré : un visage dessiné n'est pas reconstruit, le film ressort identique."""
     src = _clip()
@@ -204,6 +219,7 @@ def test_drawn_face_is_left_alone():
     assert asked == plain and _count(log) == (1, 0) and "dessiné" in log and "réseau non chargé" in log
 
 
+@needs_card
 def test_nothing_crosses_a_cut():
     src = _clip(cut=11)
     plain, asked = (_frames(_run(src, "--factor", "1", *f)[0]) for f in ((), ("--faces",)))
@@ -211,12 +227,14 @@ def test_nothing_crosses_a_cut():
     assert any(changed[:11]) and not any(changed[11:])
 
 
+@needs_card
 @pytest.mark.parametrize("n", [1, 2, 4, 6, 15, 17])
 def test_short_streams_keep_every_image(n):
     out, _ = _run(_clip(n=n), "--factor", "1", "--faces")
     assert len(_frames(out)) == n
 
 
+@needs_card
 @pytest.mark.parametrize(("depth", "full", "transfer", "matrix"), [
     (8, False, "sdr", "bt709"), (10, True, "sdr", "bt709"), (10, False, "pq", "bt2020nc"), (10, False, "hlg", "bt2020nc")])
 def test_formats(depth, full, transfer, matrix):
@@ -231,12 +249,14 @@ def test_formats(depth, full, transfer, matrix):
         assert b[:W * H].max() <= a[:W * H].max() + 2 * (1 << depth) // 256
 
 
+@needs_card
 def test_small_face_is_rebuilt():
     src = _clip(size=130)
     _, log = _run(src, "--factor", "1", "--faces")
     assert _count(log)[0] == 1 and _count(log)[1] >= N - 2
 
 
+@needs_card
 def test_interpolation_keeps_the_rebuilt_images():
     src = _clip()
     alone = _frames(_run(src, "--factor", "1", "--faces")[0])
@@ -244,6 +264,7 @@ def test_interpolation_keeps_the_rebuilt_images():
     assert len(both) == 2 * N and all(np.array_equal(both[2 * i], alone[i]) for i in range(N))
 
 
+@needs_card
 def test_closed_output_stops_the_engine():
     p = subprocess.Popen([_engine(), "--matrix", "bt709", "--restore", "total", "--factor", "1", "--faces", "--backend", "vulkan"],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -257,13 +278,15 @@ def test_closed_output_stops_the_engine():
     p.wait(timeout=120)
 
 
-@pytest.mark.parametrize("missing", ["yunet.ncnn.bin", "face-decoder.ncnn.bin", "face-kind.ncnn.bin", "codebook.bin"])
+@pytest.mark.parametrize("missing", [
+    "codebook.bin", *(pytest.param(f, marks=needs_card) for f in ("yunet.ncnn.bin", "face-decoder.ncnn.bin", "face-kind.ncnn.bin"))])
 def test_missing_network_leaves_the_film_untouched(tmp_path, missing):
     src = _clip()
     out, log = _run(src, "--factor", "1", "--faces", binary=_installation(tmp_path, missing))
     assert "warning: visages" in log and out == _run(src, "--factor", "1")[0]
 
 
+@needs_card
 def test_damaged_network_leaves_the_film_untouched(tmp_path):
     binary = _installation(tmp_path, "codebook.bin")
     (tmp_path / "face-models" / "codebook.bin").write_bytes(b"abc")
