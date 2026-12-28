@@ -45,14 +45,14 @@ lui-même (page Extensions). Sans lui, ou au moindre problème, le traitement co
 - Préréglages couverts : Rapide, Équilibré, Qualité, Ultra et Light (modèles RIFE v4.6, v4.15 et v4.15-lite, avec
   ou sans le mode Fast).
 
-| Film | Mémoire vidéo minimale | Recommandée |
+| Film | Mémoire de la carte, minimum | Recommandée |
 |---|---|---|
 | 1080p | 6 Go | 8 Go |
 | 4K, un seul traitement | 8 Go | 12 Go |
-| 4K, amélioration, visages et interpolation | 8 Go, occupés presque en entier | 12 Go ou plus |
+| 4K, amélioration, visages et interpolation | 12 Go | 16 Go |
 
-RAM de l'ordinateur : 16 Go en 1080p, 32 Go en 4K. Avec 8 Go de mémoire vidéo et tous les traitements en 4K, fermer les autres
-applications qui utilisent la carte, ou désactiver l'accélération dans Muxiveo : le calcul Vulkan occupe moins de mémoire.
+Encodage sur la même carte compris. RAM de l'ordinateur : 16 Go en 1080p, 32 Go en 4K. En 4K avec tous les traitements, une
+carte de 8 Go manque de mémoire : désactiver l'accélération dans Muxiveo (page Extensions), le calcul Vulkan en occupe moins.
 
 Au premier usage d'un modèle, le moteur TensorRT est préparé pour votre carte puis mis en cache (quelques
 secondes) ; les utilisations suivantes démarrent immédiatement.

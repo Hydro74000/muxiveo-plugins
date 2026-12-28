@@ -17,8 +17,8 @@ les visages : `mvo-rife/scripts/package.py … --without-faces`.
 
 ## Configuration requise
 
-Celle du [moteur vidéo MVO](../mvo-rife/README.md#configuration-requise) avec tous les traitements : 4 Go de mémoire vidéo en
-1080p, 8 Go en 4K.
+Celle du [moteur vidéo MVO](../mvo-rife/README.md#configuration-requise) : carte graphique de 6 Go en 1080p, de 8 Go en 4K
+(16 Go recommandés avec tous les traitements).
 
 ## Organisation
 

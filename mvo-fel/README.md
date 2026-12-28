@@ -86,13 +86,13 @@ ou une source sans EL donnent une opération sans effet annoncée au journal.
 
 | | Minimum | Recommandé |
 |---|---|---|
-| Calcul | processeur seul (lent) | GPU Vulkan 1.3 avec 4 Go de mémoire vidéo ou plus, pilote à jour |
+| Carte graphique | aucune : calcul sur le processeur (lent) | carte de 6 Go compatible Vulkan 1.3, pilote à jour |
 | RAM de l'ordinateur | 16 Go | 32 Go avec d'autres traitements en 4K |
 
-Linux x86-64 (glibc 2.28 ou plus récente), Windows 10/11 x64, macOS 14 ou plus récent sur Apple Silicon. Pour un film 4K,
-l'extension occupe au plus 1,8 Go de mémoire vidéo et 0,9 Go de RAM (relevé sur RTX 4070 Ti SUPER), à ajouter à ceux de
-l'encodeur et du [moteur vidéo MVO](../mvo-rife/README.md#configuration-requise) s'ils sont utilisés en même temps. Un GPU sans
-calcul en double précision convient en précision Rapide ; en Lent et Standard, Muxiveo passe alors sur le processeur.
+Linux 64 bits (glibc 2.28 ou plus récente), Windows 10/11 64 bits, macOS 14 ou plus récent sur puce Apple. Pour un film 4K,
+l'extension occupe au plus 1,8 Go sur la carte et 0,9 Go de RAM (relevé sur RTX 4070 Ti SUPER), à ajouter à ceux de
+l'encodeur et du [moteur vidéo MVO](../mvo-rife/README.md#configuration-requise) s'ils sont utilisés en même temps. Une carte
+sans calcul en double précision convient en précision Rapide ; en Lent et Standard, Muxiveo passe alors sur le processeur.
 
 ## Plateformes et validation (15/10/2026)
 

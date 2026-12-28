@@ -26,18 +26,19 @@ Les versions publiées sont dans les [releases](https://github.com/Hydro74000/mu
 
 | Extension | Minimum | Recommandé |
 |---|---|---|
-| Moteur vidéo MVO, film en 1080p | GPU Vulkan avec 4 Go de mémoire vidéo, 16 Go de RAM | 6 Go de mémoire vidéo ou plus, 16 Go de RAM |
-| Moteur vidéo MVO, film en 4K, un seul traitement | GPU Vulkan avec 6 Go de mémoire vidéo, 16 Go de RAM | 8 Go de mémoire vidéo, 32 Go de RAM |
-| Moteur vidéo MVO, film en 4K, tous les traitements | GPU Vulkan avec 8 Go de mémoire vidéo, 32 Go de RAM | 12 Go de mémoire vidéo ou plus, 32 Go de RAM |
-| Accélération NVIDIA (TensorRT) | GeForce RTX 20 ou GTX 16, pilote 575 ; 6 Go de mémoire vidéo (8 Go en 4K) | GeForce RTX avec 12 Go de mémoire vidéo ou plus |
-| Reconstruction Dolby Vision FEL | processeur seul (lent), 16 Go de RAM | GPU Vulkan 1.3 avec 4 Go de mémoire vidéo ou plus |
-| Lecture des sous-titres image | processeur seul, 8 Go de RAM | — |
+| Moteur vidéo MVO, film en 1080p | carte graphique de 6 Go, 16 Go de RAM | carte graphique de 8 Go |
+| Moteur vidéo MVO, film en 4K, un seul traitement | carte graphique de 8 Go, 16 Go de RAM | carte graphique de 12 Go, 32 Go de RAM |
+| Moteur vidéo MVO, film en 4K, tout activé | carte graphique de 8 Go, 32 Go de RAM | carte graphique de 16 Go, 32 Go de RAM |
+| Accélération NVIDIA (TensorRT) | GeForce RTX ou GTX 16, pilote 575 ; carte de 6 Go en 1080p, 8 Go en 4K, 12 Go en 4K tout activé | carte de 8 Go en 1080p, 12 Go en 4K, 16 Go en 4K tout activé |
+| Reconstruction Dolby Vision FEL | 16 Go de RAM, sans carte graphique (lent) | carte graphique de 6 Go |
+| Lecture des sous-titres image | 8 Go de RAM, sans carte graphique | — |
 
-- **Système** : Linux x86-64 avec glibc 2.28 ou plus récente (Debian 10, Ubuntu 20.04, RHEL 8…), Windows 10 ou 11 en 64 bits, macOS
-  sur Apple Silicon (macOS 12, ou macOS 14 pour `mvo-fel`). Pilote graphique à jour.
-- « Tous les traitements » = amélioration de l'image, visages et interpolation dans le même encodage. La RAM indiquée est celle
-  de l'ordinateur : elle couvre aussi le décodage et l'encodage.
-- Un GPU intégré convient, en beaucoup plus lent ; il prend sa mémoire vidéo dans la RAM.
+- Les tailles de carte graphique sont celles de sa propre mémoire, encodage sur la même carte compris. « Tout activé » =
+  amélioration de l'image, visages et interpolation dans le même encodage.
+- **Cartes** : NVIDIA GeForce, AMD Radeon ou Intel Arc des dix dernières années environ (compatibles Vulkan), pilote à jour. La
+  puce graphique intégrée au processeur convient, en beaucoup plus lent ; elle prend sa mémoire dans la RAM.
+- **Systèmes** : Linux 64 bits (glibc 2.28 ou plus récente : Debian 11, Ubuntu 20.04, RHEL 8…), Windows 10 ou 11 en 64 bits,
+  Mac à puce Apple (macOS 12, ou macOS 14 pour `mvo-fel`).
 - Mémoire mesurée extension par extension dans chaque README.
 
 ## Organisation

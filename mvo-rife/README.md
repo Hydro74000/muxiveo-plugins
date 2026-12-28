@@ -14,25 +14,29 @@ Muxiveo : l'application retient la version la plus récente dont le contrat (`--
 
 | Film | Minimum | Recommandé |
 |---|---|---|
-| 1080p | GPU Vulkan avec 4 Go de mémoire vidéo, 16 Go de RAM | 6 Go de mémoire vidéo ou plus, 16 Go de RAM |
-| 4K, un seul traitement | 6 Go de mémoire vidéo, 16 Go de RAM | 8 Go de mémoire vidéo, 32 Go de RAM |
-| 4K, tous les traitements | 8 Go de mémoire vidéo, 32 Go de RAM | 12 Go de mémoire vidéo ou plus, 32 Go de RAM |
+| 1080p | carte graphique de 6 Go, 16 Go de RAM | carte graphique de 8 Go |
+| 4K, un seul traitement | carte graphique de 8 Go, 16 Go de RAM | carte graphique de 12 Go, 32 Go de RAM |
+| 4K, tout activé (image, visages et interpolation) | carte graphique de 8 Go, 32 Go de RAM | carte graphique de 16 Go, 32 Go de RAM |
 
-Linux x86-64 (glibc 2.28 ou plus récente), Windows 10/11 x64, macOS 12 ou plus récent sur Apple Silicon ; pilote graphique à
-jour. Un GPU intégré convient, en beaucoup plus lent. Accélération TensorRT : voir
-[`mvo-rife-trt`](../mvo-rife-trt/README.md#compatibilité).
+Tailles de la mémoire propre à la carte, encodage sur la même carte compris. Carte compatible Vulkan : NVIDIA GeForce, AMD
+Radeon ou Intel Arc des dix dernières années environ, pilote à jour ; puce intégrée au processeur admise, en beaucoup plus
+lent. Linux 64 bits (glibc 2.28 ou plus récente), Windows 10/11 64 bits, macOS 12 ou plus récent sur puce Apple. Accélération
+TensorRT : voir [`mvo-rife-trt`](../mvo-rife-trt/README.md#compatibilité).
 
-Mémoire occupée par le moteur seul en Vulkan, au plus haut (préréglage Qualité, ×2) :
+Mémoire occupée au plus haut, en Vulkan (préréglage Qualité, ×2) :
 
-| Traitement | 1080p : vidéo / RAM | 4K : vidéo / RAM |
+| Traitement | 1080p : carte / RAM | 4K : carte / RAM |
 |---|---:|---:|
 | Interpolation | 1,4 / 0,7 Go | 3,5 / 1,3 Go |
 | Débruitage ou amélioration de l'image | 0,8 / 1,6 Go | 1,9 / 4,2 Go |
 | Amélioration, visages et interpolation | 3,3 / 2,1 Go | 6,6 / 5,9 Go |
 
-Relevé sur RTX 4070 Ti SUPER (Linux) et RTX 3070 8 Go (Windows), la plus haute des deux valeurs. En 4K, le décodage et
-l'encodage ajoutent 6 à 8 Go de RAM. Avec 6 Go de mémoire vidéo libres, la chaîne 4K complète aboutit, ralentie ; avec 4 Go,
-Windows peut réinitialiser le pilote graphique et l'encodage échoue.
+Ce tableau compte le moteur seul (RTX 4070 Ti SUPER sous Linux et RTX 3070 8 Go sous Windows, la plus haute des deux valeurs).
+En 4K, l'encodeur NVIDIA ajoute 2 à 4 Go sur la carte selon ses réglages ; le décodage et l'encodage ajoutent 6 à 8 Go de RAM.
+
+Avec 8 Go et tout activé en 4K, la carte est pleine : fermer les autres logiciels qui l'utilisent et garder les réglages
+d'encodage courants. Relevé sur RTX 3070 : NVEncC P4 et P7 aboutissent ; P7 avec UHQ, anticipation de 32 images et deux passes
+échoue, le pilote graphique étant réinitialisé faute de mémoire.
 
 ## À venir
 
