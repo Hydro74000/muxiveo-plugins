@@ -106,13 +106,13 @@ def _installation(folder: Path, *without: str, filmed: bool = True) -> str:
     source = Path(RIFE_BIN).resolve().parent
     binary = Path(shutil.copy2(Path(RIFE_BIN).resolve(), folder))
     link = shutil.copytree if os.name == "nt" else (lambda a, b: b.symlink_to(a))
-    for name in ("restore-models", "rife-models", "models.json", "presets.json"):
+    for name in ("restore-models", "rife-models", "models.json", "presets.json", "libMoltenVK.dylib"):
         if (source / name).exists():
             (shutil.copy2 if os.name == "nt" and (source / name).is_file() else link)(source / name, folder / name)
     models = folder / "face-models"
     models.mkdir()
     for file in (source / "face-models").iterdir():
-        if file.name in without:
+        if file.name in without or file.is_dir():
             continue
         if filmed and file.name.startswith("face-kind."):
             (models / file.name).write_text(FILMED if file.suffix == ".param" else "", encoding="ascii")
@@ -182,6 +182,18 @@ def test_blurred_face_is_rebuilt_in_luma_only_and_repeatably():
         far = np.ones((H, W), bool)
         far[80:380, 140 + t:440 + t] = False
         assert np.array_equal(a[:W * H].reshape(H, W)[far], b[:W * H].reshape(H, W)[far])
+
+
+def test_added_detail_is_steady_and_follows_the_face():
+    """Le détail ajouté est le même dessin d'une image à l'autre, déplacé avec le visage, et sa force ne varie pas."""
+    src = _clip(n=40)
+    plain, asked = (_frames(_run(src, "--factor", "1", *f)[0]) for f in ((), ("--faces",)))
+    added = [(b - a)[:W * H].reshape(H, W)[120:340, 180 + t:400 + t].astype(float) for t, (a, b) in enumerate(zip(plain, asked, strict=True))]
+    force = np.array([a.std() for a in added])
+    assert force.min() > 0 and force.std() / force.mean() < 0.05
+    for apart, least in ((1, 0.97), (12, 0.88)):
+        same = [(a * b).sum() / np.sqrt((a * a).sum() * (b * b).sum()) for a, b in zip(added, added[apart:], strict=False)]
+        assert min(same) > least
 
 
 def test_drawn_face_is_left_alone():

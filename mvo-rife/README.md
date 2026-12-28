@@ -12,11 +12,14 @@ Muxiveo : l'application retient la version la plus récente dont le contrat (`--
 
 ## À venir
 
-- **Visages reconstruits** (`--faces`, avec `--restore`) : un visage flou retrouve le détail que le film n'a plus, dosé selon son
-  flou ; un visage net, un profil marqué, un visage trop petit, dessiné ou animé restent tels quels. Luma seule, couleurs du film gardées. Chaque
-  visage est suivi dans son plan et stabilisé sur ses images voisines. Une image sans visage retouché sort de l'étage identique à
-  l'octet. Modèles dans `<exe>/face-models/` (`--capabilities` : `faces.models`), chargés au premier visage ; absents ou en échec :
-  avertissement, film traité sans eux.
+- **Visages reconstruits** (`--faces`, avec `--restore`) : un visage flou retrouve du détail, sans devenir bien plus net que
+  les cheveux et le cou. Un visage net, un profil marqué, un visage trop petit, dessiné ou animé restent tels quels. Luma
+  seule, couleurs du film gardées.
+  - Stabilité : le détail ajouté est un seul dessin, tiré de 25 images et déplacé avec le film. Là où ces images se
+    contredisent, rien n'est ajouté ; les contours du film ne bougent pas ; la force est tenue sur tout le plan.
+  - Une image sans visage retouché sort de l'étage identique à l'octet.
+  - Composant séparé ([`mvo-face-models`](../mvo-face-models/README.md)), livré dans `<exe>/face-models/` et chargé au premier
+    visage ; absent ou en échec : avertissement, film traité sans lui.
 
 ## Nouveautés 1.16.0
 

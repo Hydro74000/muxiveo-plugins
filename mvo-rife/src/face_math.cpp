@@ -823,8 +823,63 @@ void motion(const Pyramid& a, const Pyramid& b, Plane& fx, Plane& fy)
             p->swap(t);
         }
     }
-    fx = enlarged(fx, ZONE_W / 2, ZONE_H / 2);
-    fy = enlarged(fy, ZONE_W / 2, ZONE_H / 2);
+}
+
+Plane spread(const Plane& half) { return enlarged(half, ZONE_W / 2, ZONE_H / 2); }
+
+void hold(Plane& e, const float* film)
+{
+    Plane b((size_t)ZONE), xx((size_t)ZONE), yy(b), xy(b), xe(b), ye(b), gx(b), gy(b);
+    blur(film, ZONE_W, ZONE_H, 1, b.data());
+    for (int y = 0; y < ZONE_H; y++)
+        for (int x = 0; x < ZONE_W; x++)
+        {
+            const size_t i = (size_t)y * ZONE_W + x;
+            const float u = x > 0 && x < ZONE_W - 1 ? (b[i + 1] - b[i - 1]) * .5f : 0.f, v = y > 0 && y < ZONE_H - 1 ? (b[i + ZONE_W] - b[i - ZONE_W]) * .5f : 0.f;
+            gx[i] = u, gy[i] = v, xx[i] = u * u, yy[i] = v * v, xy[i] = u * v, xe[i] = u * e[i], ye[i] = v * e[i];
+        }
+    for_tasks(5, [&](int k) {
+        Plane& p = *std::array<Plane*, 5>{&xx, &yy, &xy, &xe, &ye}[k];
+        Plane q((size_t)ZONE);
+        blur(p.data(), ZONE_W, ZONE_H, 6, q.data());
+        p.swap(q);
+    });
+    for (int i = 0; i < ZONE; i++)
+    {
+        const float p = xx[i] + 2e-6f, q = yy[i] + 2e-6f, c = xy[i], d = p * q - c * c;
+        e[i] -= ((q * xe[i] - c * ye[i]) * gx[i] + (p * ye[i] - c * xe[i]) * gy[i]) / d;
+    }
+}
+
+double fitting(const float* net, const float* film)
+{
+    const auto edges = [](const float* v, bool inside) {  // finesse des contours les plus francs
+        const Plane a = blurred(v, .8), b = blurred(v, 1.8), c = blurred(v, 2.5), d = blurred(v, 6);
+        Plane g((size_t)AREA);
+        for (int i = 0; i < AREA; i++)
+            g[i] = (c[i] - d[i]) * (c[i] - d[i]);
+        const Plane h = blurred(g.data(), 4);
+        std::vector<float> z;
+        std::vector<int> at;
+        for (int y = 0; y < SIDE; y++)
+            for (int x = 0; x < SIDE; x++)
+            {
+                const double u = (x - 256) / 130.5, w = (y - 278) / 160.5, r = u * u + w * w;
+                if (inside ? r < .8 : r > 1.15)
+                    at.push_back(y * SIDE + x), z.push_back(h[(size_t)y * SIDE + x]);
+            }
+        std::nth_element(z.begin(), z.begin() + z.size() * 4 / 5, z.end());
+        const float least = z[z.size() * 4 / 5];
+        double f = 0, l = 0;
+        for (int i : at)
+            if (h[i] >= least)
+                f += (double)(a[i] - b[i]) * (a[i] - b[i]), l += g[i];
+        return std::sqrt(f / (l + 1e-9));
+    };
+    double q[3];
+    for_tasks(3, [&](int k) { q[k] = edges(k ? film : net, k != 2); });
+    const double most = std::max(1.12, 1.15 * q[2] / std::max(q[1], 1e-6)), gain = .38 * (q[0] / std::max(q[1], 1e-6) - 1);
+    return gain > 0 ? std::min(1., (most - 1) / gain) : 1.;
 }
 
 }  // namespace face

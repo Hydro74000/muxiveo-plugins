@@ -70,6 +70,10 @@ private:
 
 // Détail à ajouter (sortie du réseau, luma de l'image débruitée) et flou du visage : rapport des finesses.
 void detail(const float* net, const float* film, float* out, double& softness);
+// Part du détail à garder (0 à 1) pour que le visage ne devienne pas bien plus net que son entourage (cheveux, cou).
+double fitting(const float* net, const float* film);
+// Retire du détail ce qui déplacerait les contours du film (part proportionnelle à son gradient, déplacement régulier).
+void hold(Plane& detail, const float* film);
 // Détail de la zone, avant sa pose : ramené à la finesse d'une image plus petite que le carré (sinon contours en escalier) et
 // retiré du contour contre un fond éblouissant (un reflet de l'œil est trop petit pour compter). film : zone de l'image visée.
 void temper(Plane& detail, const float* film, const Affine& a);
@@ -83,7 +87,8 @@ struct Pyramid
     std::array<Plane, 4> level;
     void build(const float* zone);
 };
-// Déplacement a → b en pixels de la zone (Lucas-Kanade) : b(x + f) = a(x).
+// Déplacement a → b (Lucas-Kanade) : b(x + f) = a(x), sur la grille réduite de moitié et dans ses pixels.
 void motion(const Pyramid& a, const Pyramid& b, Plane& fx, Plane& fy);
+Plane spread(const Plane& half);  // déplacements de motion ramenés à la zone entière
 
 }  // namespace face

@@ -61,6 +61,7 @@ private:
         std::shared_ptr<Kind> kind;   // celui de son suivi
         std::vector<int16_t> detail;  // à ajouter dans la zone de l'ovale
         double softness = 0;          // flou mesuré
+        double fitting = 1;           // part du détail qui ne jure pas avec les cheveux et le cou
         bool drawn = false;           // visage dessiné : laissé tel quel
         bool done = false;            // sous `mutex`
     };
@@ -74,6 +75,7 @@ private:
         std::shared_ptr<Work> work;  // vide : visage non vu
         std::vector<uint16_t> film;  // luma débruitée de la zone
         std::shared_ptr<face::Pyramid> pyramid;
+        face::Plane after[2], before[2];  // mouvement vers l'image suivante, vers la précédente
     };
     struct Sight  // recherche des visages dans une image
     {
@@ -90,6 +92,8 @@ private:
         std::vector<double> levels;
         double exposure = 0;
         std::shared_ptr<Kind> kind = std::make_shared<Kind>();
+        double dose = -1;  // niveau posé, tenu sur le plan ; négatif : pas encore décidé
+        bool on = false, known = false, moving = false;  // visage traité ; déjà traité dans le plan ; niveau en train de changer
         bool from_cut = false, to_cut = false, ended = false;
         const Seen* at(int64_t k) const { return list.empty() || k < list.front().k || k > list.back().k ? nullptr : &list[(size_t)(k - list.front().k)]; }
     };
