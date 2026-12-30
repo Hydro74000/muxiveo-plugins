@@ -22,7 +22,7 @@ ERROR, INPUT_ERROR, DECODE_FAILED = 1, 4, 6
 
 def prepare(path: Path):
     lib = load(path)
-    for name in ("mvo_fel_set_decoder", "mvo_fel_set_decode_guarantee", "mvo_fel_set_measure"):
+    for name in ("mvo_fel_set_timestamps", "mvo_fel_set_decoder", "mvo_fel_set_decode_guarantee", "mvo_fel_set_measure"):
         getattr(lib, name).argtypes = [c.c_void_p, c.c_char_p]
     lib.mvo_fel_set_precision.argtypes = [c.c_void_p, c.c_char_p]
     lib.mvo_fel_set_decode_failure_status.argtypes = [c.c_void_p, c.c_int]
@@ -100,6 +100,8 @@ def settings(lib) -> None:
         assert lib.mvo_fel_set_decoder(handle, b"auto") == lib.mvo_fel_set_decode_guarantee(handle, b"g0") == -1
         assert lib.mvo_fel_set_decode_failure_status(handle, 1) == -1
         assert (report(lib, handle)["decoder"], report(lib, handle)["decode_level"]) == ("cpu", "g0")
+        assert lib.mvo_fel_run(handle, c.cast(None, WRITE), PROGRESS(lambda *_: None), None) == ERROR
+        assert lib.mvo_fel_last_status(handle) == ERROR
 
 
 def reference(lib, threads: int = 4) -> bytes:
@@ -215,6 +217,13 @@ def captures(lib, clip: Path, starts: tuple[int, ...]) -> None:
             assert lib.mvo_fel_set_output(handle, b"yuv420p10le", b"left", b"none") == 0
             assert capture(lib, handle, 36_000_000_000)[0] == ERROR
             assert capture(lib, handle, starts[0]) == (0, wanted[0])
+    # Horodatages relatifs, départ entre deux images : la référence compte depuis la même image.
+    with environment(MVO_FEL_TEST_FAULT="decode:99999"), context(lib, clip, level="g1+", named=True) as handle:
+        assert lib.mvo_fel_set_timestamps(handle, b"zero") == 0
+        assert lib.mvo_fel_set_output(handle, b"yuv420p10le", b"left", b"none") == 0
+        for start in (starts[1] + 7_000, starts[-1] + 3_000):
+            assert capture(lib, handle, start)[0] == 0
+            assert report(lib, handle)["decode_level"] == "g1+", report(lib, handle)
     with context(lib, clip.with_name("absent.mkv"), named=True) as handle:
         assert lib.mvo_fel_set_output(handle, b"yuv420p10le", b"left", b"none") == 0
         assert capture(lib, handle, 0) == (INPUT_ERROR, b"")

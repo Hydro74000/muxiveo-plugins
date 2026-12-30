@@ -105,8 +105,8 @@ MVO_FEL_EXPORT int mvo_fel_capture_pair(mvo_fel_context *, int64_t start_us, int
  * images par couche sont identiques au CPU ; "g1+" (sessions de capture, sinon comme g1) : en plus, chaque
  * demande est comparée à une session décodée sur CPU, dont le résultat est livré au moindre écart. Le décodage
  * CPU demandé par "g0", "cpu" ou MVO_FEL_DECODE=cpu n'est jamais levé.
- * set_decode_failure_status(1) : un échec du décodage GPU après la sonde, ou la perte du périphérique Vulkan,
- * rend MVO_FEL_DECODE_FAILED au lieu de MVO_FEL_ERROR : relancer le travail entier en "g0" (sur un autre
+ * set_decode_failure_status(1) : un échec du décodage GPU après la sonde, du rendu d'une image décodée sur GPU
+ * (mémoire vidéo partagée avec le décodeur), ou la perte du périphérique Vulkan, rend MVO_FEL_DECODE_FAILED au lieu de MVO_FEL_ERROR : relancer le travail entier en "g0" (sur un autre
  * périphérique de rendu si device_lost), sorties partielles jetées.
  * last_status : statut du dernier appel (cause d'un capture_frame_size nul).
  * mvo_fel_statistics donne le décodage effectif : decoder, decode_level, decode_note, device_lost. */

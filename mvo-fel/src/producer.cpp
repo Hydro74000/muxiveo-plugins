@@ -86,6 +86,8 @@ struct Failure : std::runtime_error {
     explicit Failure(const std::string &message, int code=MVO_FEL_ERROR)
         : std::runtime_error(message), status(code) {}
 };
+// Contenu de la source en cause (RPU, horodatages, lus hors du décodeur) : identique en décodage CPU.
+struct SourceFailure : Failure { using Failure::Failure; };
 void check(int code, const char *operation, int status=MVO_FEL_ERROR) {
     if (code >= 0) return;
     char error[AV_ERROR_MAX_STRING_SIZE];
@@ -448,7 +450,8 @@ struct mvo_fel_context {
     bool cpu_decode = false;             // décodage CPU impératif, résolu à l'ouverture
     bool decode_failure_status = false;  // MVO_FEL_DECODE_FAILED compris de l'appelant
     int last_status = MVO_FEL_OK;
-    bool opened = false, device_lost = false;
+    bool opened = false;
+    std::atomic<bool> device_lost{false};  // écrit par chaque fil de rendu
     // Pannes simulées des tests (MVO_FEL_TEST_FAULT=nature[:rang]), sans effet en décodage CPU impératif :
     // decode, flush, device (rendu), diverge (capture G1+), memory. Le décodage CPU d'une machine sans
     // Vulkan Video est alors traité comme un décodage GPU.
@@ -1174,18 +1177,18 @@ struct mvo_fel_context {
                 last_el.reset(av_frame_clone(enhancement.get()));
                 if (!last_el) throw std::bad_alloc();
             }
-            if (!raw && base->pts == AV_NOPTS_VALUE) throw Failure("Horodatage BL absent");
+            if (!raw && base->pts == AV_NOPTS_VALUE) throw SourceFailure("Horodatage BL absent");
             const auto *sd = av_frame_get_side_data(base.get(), AV_FRAME_DATA_DOVI_METADATA);
-            if (!sd) throw Failure("RPU absent de l'image BL");
+            if (!sd) throw SourceFailure("RPU absent de l'image BL");
             if (!base_only) {
                 const auto *original = av_frame_get_side_data(base.get(), AV_FRAME_DATA_DOVI_RPU_BUFFER);
-                if (!original) throw Failure("RPU original absent de l'image BL");
+                if (!original) throw SourceFailure("RPU original absent de l'image BL");
                 const int kind = mvo_fel_classify(original->data, original->size);
-                if (kind != 1 && kind != 3) throw Failure("RPU original invalide ou sans FEL pendant le décodage");
+                if (kind != 1 && kind != 3) throw SourceFailure("RPU original invalide ou sans FEL pendant le décodage");
             }
             const auto *metadata = reinterpret_cast<const AVDOVIMetadata *>(sd->data);
             muxiveo::fel::Mapping mapping(*metadata);
-            if (!base_only && !mapping.residual) throw Failure("Résiduel désactivé pendant la reconstruction FEL");
+            if (!base_only && !mapping.residual) throw SourceFailure("Résiduel désactivé pendant la reconstruction FEL");
             if (skipped < skip) { ++skipped; continue; }
             if (unavailable) ++el_unavailable_frames;
             else if (base_only) ++bl_only_frames;
@@ -1207,7 +1210,7 @@ struct mvo_fel_context {
     bool emit_job(Frame base, Frame enhancement, const AVDOVIMetadata *metadata, muxiveo::fel::Mapping mapping,
                   bool scene_start, std::array<int, 4> active, const Emit &emit) {
         if (base->width <= 0 || base->height <= 0 || base->width > 8192 || base->height > 8192)
-            throw Failure("Dimensions source invalides");
+            throw SourceFailure("Dimensions source invalides");
         const auto timebase = raw ? av_inv_q(fps) : stream->time_base;
         auto pts = output_pts(*base);
         if (rebase_first) {
@@ -1215,7 +1218,7 @@ struct mvo_fel_context {
             pts -= first_pts;
         }
         if (last_pts != AV_NOPTS_VALUE && pts <= last_pts)
-            throw Failure("Horodatages de présentation non croissants");
+            throw SourceFailure("Horodatages de présentation non croissants");
         last_pts = pts;
         const int64_t duration = raw ? 1 : base->duration;
         ++emitted;
@@ -1272,7 +1275,7 @@ struct mvo_fel_context {
         while (!bl.ready.empty()) {
             check_cancelled();
             auto base = std::move(bl.ready.front()); bl.ready.pop_front();
-            if (!raw && base->pts == AV_NOPTS_VALUE) throw Failure("Horodatage absent");
+            if (!raw && base->pts == AV_NOPTS_VALUE) throw SourceFailure("Horodatage absent");
             bool scene_start = false;
             std::array<int, 4> active{};
             if (const auto *sd = av_frame_get_side_data(base.get(), AV_FRAME_DATA_DOVI_METADATA)) {
@@ -1280,7 +1283,7 @@ struct mvo_fel_context {
                 scene_start = own_rpu(*base) && av_dovi_get_color(source)->scene_refresh_flag;
                 active = active_area(source);
             } else if (layer == LAYER_MAPPED) {
-                throw Failure("RPU absent : couche « mapped » réservée aux sources Dolby Vision");
+                throw SourceFailure("RPU absent : couche « mapped » réservée aux sources Dolby Vision");
             }
             if (layer == LAYER_MAPPED) {
                 disable_residual(*base);  // copie du RPU de l'image, résiduel désactivé
@@ -1336,7 +1339,8 @@ struct mvo_fel_context {
             throw Failure("Fin de flux BL/EL désalignée : nombre d'images EL différent des images BL avec RPU");
     }
     // decode_all, échecs du décodage GPU distingués : le même travail aboutit en décodage CPU, ou y échoue
-    // avec sa vraie cause (flux abîmé). Les erreurs de l'aval (rendu, écriture) gardent leur statut.
+    // avec sa vraie cause (flux abîmé). Les erreurs de l'aval (rendu, écriture) et du contenu de la source
+    // (SourceFailure) gardent leur statut.
     void decode_layers(const Emit &emit) {
         if (!accelerated()) { decode_all(emit); return; }
         std::exception_ptr downstream;
@@ -1347,12 +1351,15 @@ struct mvo_fel_context {
                 catch (...) { downstream = std::current_exception(); throw; }
             });
             if (simulated("flush", 0)) throw Failure("panne simulée en fin de flux");
+        } catch (const SourceFailure &) {
+            throw;
         } catch (const Failure &failure) {
             if (downstream || failure.status != MVO_FEL_ERROR) throw;
             throw Failure(std::string("Décodage GPU interrompu : ") + failure.what(), DECODE_FAILED);
         }
     }
-    // Échec du rendu GPU : le périphérique perdu et l'image d'un décodeur GPU relèvent du décodage.
+    // Échec du rendu GPU : périphérique perdu, ou image d'un décodeur GPU (le rendu partage sa mémoire vidéo
+    // avec les surfaces du décodeur) ; le travail peut aboutir en décodage CPU.
     [[noreturn]] void render_failure(const Job &job, void *gpu, const char *message) {
 #ifdef MVO_FEL_VULKAN_PROTOTYPE
         if (fel_gpu_failed(gpu) || simulated("device", INT64_MAX)) {
@@ -1679,6 +1686,7 @@ struct mvo_fel_context {
         auto other = std::make_unique<mvo_fel_context>(source.c_str(), stream_index, threads, fps, &cancelled);
         other->guarantee = G0;
         other->decode_only = other->started = true;
+        other->rebase_first = rebase_first;  // mêmes horodatages que la session comparée
         other->open();
         if (other->source_identity != source_identity || source_identity.empty())
             throw Failure("Source modifiée pendant l'ouverture", MVO_FEL_INPUT_ERROR);
@@ -2200,16 +2208,19 @@ int run_context(mvo_fel_context *p) {
 }
 int mvo_fel_run_fd(mvo_fel_context *p, intptr_t fd, mvo_fel_progress progress, void *opaque) {
 #ifdef _WIN32
-    if (!p || fd == -1 || fd == 0) return MVO_FEL_ERROR;
+    if (!p) return MVO_FEL_ERROR;
+    if (fd == -1 || fd == 0) return p->public_status(MVO_FEL_ERROR);
 #else
-    if (!p || fd < 0) return MVO_FEL_ERROR;
+    if (!p) return MVO_FEL_ERROR;
+    if (fd < 0) return p->public_status(MVO_FEL_ERROR);
     SigpipeGuard guard;
 #endif
     p->fd = fd; p->progress = progress; p->opaque = opaque;
     return run_context(p);
 }
 int mvo_fel_run(mvo_fel_context *p, mvo_fel_write write, mvo_fel_progress progress, void *opaque) {
-    if (!p || (!write && !p->measure_only)) return MVO_FEL_ERROR;
+    if (!p) return MVO_FEL_ERROR;
+    if (!write && !p->measure_only) return p->public_status(MVO_FEL_ERROR);
     p->write = write; p->progress = progress; p->opaque = opaque;
     return run_context(p);
 }
@@ -2243,12 +2254,13 @@ const char *mvo_fel_error(const mvo_fel_context *p) { return p ? p->error.c_str(
 void mvo_fel_destroy(mvo_fel_context *p) { delete p; }
 unsigned mvo_fel_libavutil_version() { return avutil_version(); }
 int mvo_fel_next_layers(mvo_fel_context *p,mvo_fel_layers callback,void *opaque) {
-    if(!p || !callback)return MVO_FEL_ERROR;
+    if(!p)return MVO_FEL_ERROR;
+    if(!callback)return p->public_status(MVO_FEL_ERROR);
     p->layers=callback;p->opaque=opaque;
-    try {p->check_cancelled();return p->next();}
+    try {p->check_cancelled();return p->last_status=p->next();}
     catch(const Failure &e){p->error=e.what();return p->public_status(p->cancelled.load() ? int(MVO_FEL_CANCELLED) : e.status);}
-    catch(const std::exception &e){p->error=e.what();return MVO_FEL_ERROR;}
-    catch(...){p->error="Erreur native inconnue";return MVO_FEL_ERROR;}
+    catch(const std::exception &e){p->error=e.what();return p->public_status(MVO_FEL_ERROR);}
+    catch(...){p->error="Erreur native inconnue";return p->public_status(MVO_FEL_ERROR);}
 }
 void *mvo_fel_vulkan_create(const void *device,int w,int h) {
 #ifdef MVO_FEL_VULKAN_PROTOTYPE
