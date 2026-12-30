@@ -1131,7 +1131,7 @@ struct mvo_fel_context {
     static bool own_rpu(const AVFrame &f) { return av_frame_get_side_data(&f, AV_FRAME_DATA_DOVI_RPU_BUFFER); }
     static void disable_residual(AVFrame &base) {
         const auto *sd = av_frame_get_side_data(&base, AV_FRAME_DATA_DOVI_METADATA);
-        if (!sd) throw Failure("RPU absent de l'image BL");
+        if (!sd) throw SourceFailure("RPU absent de l'image BL");
         AVBufferRef *copy = av_buffer_alloc(sd->size);
         if (!copy) throw std::bad_alloc();
         std::memcpy(copy->data, sd->data, sd->size);
