@@ -32,3 +32,7 @@ _mvo_fel_set_measure_sampling
 _mvo_fel_set_layer
 _mvo_fel_capture_frame_size
 _mvo_fel_capture_pair
+_mvo_fel_set_decoder
+_mvo_fel_set_decode_guarantee
+_mvo_fel_set_decode_failure_status
+_mvo_fel_last_status

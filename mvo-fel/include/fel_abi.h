@@ -19,7 +19,9 @@ typedef int (*mvo_fel_write)(void *, const uint8_t *, size_t);
 typedef void (*mvo_fel_progress)(void *, int64_t);
 enum mvo_fel_status {
     MVO_FEL_OK=0, MVO_FEL_ERROR=1, MVO_FEL_OUTPUT_CLOSED=2,
-    MVO_FEL_CANCELLED=3, MVO_FEL_INPUT_ERROR=4
+    MVO_FEL_CANCELLED=3, MVO_FEL_INPUT_ERROR=4,
+    /* 5 : fin de flux du transport direct. 6 : rendu seulement après mvo_fel_set_decode_failure_status. */
+    MVO_FEL_DECODE_FAILED=6
 };
 /* INPUT_ERROR : lecture/ouverture de la source, sans reprise FEL vers BL. */
 /* classification d'un NAL RPU original : -1 invalide, 0 sans EL,
@@ -97,6 +99,21 @@ MVO_FEL_EXPORT int mvo_fel_set_measure_sampling(mvo_fel_context *, const char *m
 MVO_FEL_EXPORT size_t mvo_fel_capture_frame_size(mvo_fel_context *);
 MVO_FEL_EXPORT int mvo_fel_capture_pair(mvo_fel_context *, int64_t start_us, int count, uint8_t *buffer,
     size_t capacity);
+/* Extensions additives ABI 1 (capacités decoders, decode_guarantees, decode_failure_status), avant run.
+ * set_decoder : décodeur des couches, "auto" (défaut), "cpu" ou "vulkan" (Vulkan Video) ; device ne désigne que
+ * le rendu. set_decode_guarantee : "g0" décodage CPU ; "g1" (défaut) décodeur GPU retenu seulement si 2 × 48
+ * images par couche sont identiques au CPU ; "g1+" (sessions de capture, sinon comme g1) : en plus, chaque
+ * demande est comparée à une session décodée sur CPU, dont le résultat est livré au moindre écart. Le décodage
+ * CPU demandé par "g0", "cpu" ou MVO_FEL_DECODE=cpu n'est jamais levé.
+ * set_decode_failure_status(1) : un échec du décodage GPU après la sonde, ou la perte du périphérique Vulkan,
+ * rend MVO_FEL_DECODE_FAILED au lieu de MVO_FEL_ERROR : relancer le travail entier en "g0" (sur un autre
+ * périphérique de rendu si device_lost), sorties partielles jetées.
+ * last_status : statut du dernier appel (cause d'un capture_frame_size nul).
+ * mvo_fel_statistics donne le décodage effectif : decoder, decode_level, decode_note, device_lost. */
+MVO_FEL_EXPORT int mvo_fel_set_decoder(mvo_fel_context *, const char *decoder);
+MVO_FEL_EXPORT int mvo_fel_set_decode_guarantee(mvo_fel_context *, const char *level);
+MVO_FEL_EXPORT int mvo_fel_set_decode_failure_status(mvo_fel_context *, int enabled);
+MVO_FEL_EXPORT int mvo_fel_last_status(const mvo_fel_context *);
 MVO_FEL_EXPORT int mvo_fel_set_output(mvo_fel_context *, const char *pixel_format,
     const char *chroma_location, const char *dither);
 /* Mesures locales après run ; pipe_s est inclus dans nut_s. */

@@ -68,6 +68,8 @@ void fel_gpu_certified(void *, long long *, long long *);
 int fel_gpu_take_overflow(void *);
 int fel_gpu_frame_statistics(void *, int, int, int, int, fel_frame_stats *);
 void fel_gpu_set_cpu_threads(void *, int);
+int fel_gpu_failed(const void *);
+#include "gpu_video.h"
 #endif
 }
 
@@ -96,15 +98,36 @@ using Frame = std::unique_ptr<AVFrame, FrameFree>;
 using Packet = std::unique_ptr<AVPacket, PacketFree>;
 Frame frame() { Frame f(av_frame_alloc()); if (!f) throw std::bad_alloc(); return f; }
 Packet packet() { Packet p(av_packet_alloc()); if (!p) throw std::bad_alloc(); return p; }
-AVPixelFormat vulkan_format(AVCodecContext *, const AVPixelFormat *formats) {
+// Statut interne d'un échec dû au décodage GPU ou à la perte du périphérique : rendu tel quel à l'appelant
+// qui l'a demandé (mvo_fel_set_decode_failure_status), MVO_FEL_ERROR sinon.
+constexpr int DECODE_FAILED = MVO_FEL_DECODE_FAILED;
+// Décodeur matériel : capacités du pilote comparées aux paramètres codés de la couche (SPS), avant toute
+// création de session vidéo. opaque : std::string recevant le motif d'un refus.
+AVPixelFormat vulkan_format(AVCodecContext *decoder, const AVPixelFormat *formats) {
+    auto &refusal = *static_cast<std::string *>(decoder->opaque);
+    refusal.clear();
     for (; *formats != AV_PIX_FMT_NONE; ++formats)
-        if (*formats == AV_PIX_FMT_VULKAN) return *formats;
-    return AV_PIX_FMT_NONE;
+        if (*formats == AV_PIX_FMT_VULKAN) break;
+    if (*formats == AV_PIX_FMT_NONE) {
+        refusal = "flux non décodable en Vulkan Video";
+        return AV_PIX_FMT_NONE;
+    }
+#ifdef MVO_FEL_VULKAN_PROTOTYPE
+    const fel_video_layer layer{decoder->profile, decoder->level, decoder->coded_width, decoder->coded_height,
+                                decoder->sw_pix_fmt};
+    char reason[256];
+    if (!fel_video_supported(decoder->hw_device_ctx->data, &layer, reason, sizeof(reason))) {
+        refusal = reason;
+        return AV_PIX_FMT_NONE;
+    }
+#endif
+    return AV_PIX_FMT_VULKAN;
 }
 struct Layer {
     AVBSFContext *split = nullptr;
     AVCodecContext *decoder = nullptr;
     std::deque<Frame> ready;
+    std::string refusal;  // motif du pilote ou du flux si le décodage matériel est refusé
     Layer() = default;
     Layer(const Layer &) = delete;
     Layer &operator=(const Layer &) = delete;
@@ -130,19 +153,23 @@ struct Layer {
         if (hardware) {
             decoder->hw_device_ctx = av_buffer_ref(hardware);
             if (!decoder->hw_device_ctx) throw std::bad_alloc();
+            // Surfaces allouées à la demande par FFmpeg (réserve Vulkan non bornée) : voir video_memory.
             decoder->get_format = vulkan_format;
-            // Images en vol : files d'appariement, de rendu et anticipation.
-            decoder->extra_hw_frames = 16;
+            decoder->opaque = &refusal;
             decoder->thread_count = 1;
         }
         check(avcodec_open2(decoder, codec, nullptr), "Ouverture décodeur HEVC");
+    }
+    void check_decoder(int code, const char *operation) const {
+        if (code < 0 && !refusal.empty()) throw Failure(refusal);
+        check(code, operation);
     }
     void receive() {
         for (;;) {
             auto f = frame();
             const int ret = avcodec_receive_frame(decoder, f.get());
             if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) return;
-            check(ret, "Décodage HEVC");
+            check_decoder(ret, "Décodage HEVC");
             if (f->decode_error_flags || (f->flags & AV_FRAME_FLAG_CORRUPT))
                 throw Failure("Image HEVC corrompue");
             ready.push_back(std::move(f));
@@ -159,11 +186,11 @@ struct Layer {
             check(ret, "Lecture couche");
             int sent = avcodec_send_packet(decoder, copy.get());
             if (sent == AVERROR(EAGAIN)) { receive(); sent = avcodec_send_packet(decoder, copy.get()); }
-            check(sent, "Envoi couche au décodeur");
+            check_decoder(sent, "Envoi couche au décodeur");
             receive();
             av_packet_unref(copy.get());
         }
-        if (!input) { check(avcodec_send_packet(decoder, nullptr), "Vidange HEVC"); receive(); }
+        if (!input) { check_decoder(avcodec_send_packet(decoder, nullptr), "Vidange HEVC"); receive(); }
     }
 };
 // Type NAL de la première tranche de chaque couche d'une unité d'accès (-1 : couche absente) ; l'EL est
@@ -345,6 +372,7 @@ struct Job {
     AVRational timebase;
     bool scene_start = false;  // drapeau de changement de plan du RPU propre de l'image
     std::array<int, 4> active{};  // zone active L5 du RPU (marges gauche, haut, droite, bas)
+    int64_t rank = 0;             // rang de l'image parmi celles livrées
 };
 struct Rendered {
     Packet packet;
@@ -361,7 +389,8 @@ struct mvo_fel_context {
     std::string source, error;
     int stream_index, threads;
     AVRational fps;
-    std::atomic<bool> cancelled{false};
+    std::atomic<bool> own_cancelled{false};
+    std::atomic<bool> &cancelled;  // celui du contexte hôte pour une session de référence
     mvo_fel_write write = nullptr;
     intptr_t fd = -1;
     mvo_fel_progress progress = nullptr;
@@ -410,6 +439,26 @@ struct mvo_fel_context {
     std::string decode_note;
     // Rendu Vulkan sans périphérique FFmpeg (création ou import refusés) : motif du décodage CPU.
     std::string decode_unavailable;
+    // Politique de décodage. Décodage CPU impératif : garantie G0, décodeur « cpu » ou MVO_FEL_DECODE=cpu.
+    // G1 (défaut) : décodeur GPU sondé à l'ouverture ; G1+ : en plus, chaque demande de capture comparée à
+    // une session de référence décodée sur CPU.
+    enum Guarantee { G0, G1, G1_PLUS };
+    Guarantee guarantee = G1;
+    std::string decoder_choice = "auto";
+    bool cpu_decode = false;             // décodage CPU impératif, résolu à l'ouverture
+    bool decode_failure_status = false;  // MVO_FEL_DECODE_FAILED compris de l'appelant
+    int last_status = MVO_FEL_OK;
+    bool opened = false, device_lost = false;
+    // Pannes simulées des tests (MVO_FEL_TEST_FAULT=nature[:rang]), sans effet en décodage CPU impératif :
+    // decode, flush, device (rendu), diverge (capture G1+), memory. Le décodage CPU d'une machine sans
+    // Vulkan Video est alors traité comme un décodage GPU.
+    std::string fault;
+    int64_t fault_rank = 0;
+    bool simulated(const char *kind, int64_t rank) const { return !cpu_decode && fault == kind && rank >= fault_rank; }
+    bool accelerated() const { return hw_decode || (!cpu_decode && !fault.empty()); }
+    // Session de référence d'une capture G1+ ; seule utilisée après un écart.
+    bool decode_only = false, reference_only = false;
+    std::unique_ptr<mvo_fel_context> reference;
     // Identité du fichier source à l'ouverture (taille, date de modification ; vide : illisible).
     std::string source_identity;
     static std::string file_identity(const std::string &path) {
@@ -464,8 +513,9 @@ struct mvo_fel_context {
     std::mutex failure_mutex;
     std::exception_ptr prefetch_failure;
 
-    mvo_fel_context(const char *path, int index, int count, AVRational rate)
-        : source(path), stream_index(index), threads(std::clamp(count, 1, 16)), fps(rate) {}
+    mvo_fel_context(const char *path, int index, int count, AVRational rate, std::atomic<bool> *host = nullptr)
+        : source(path), stream_index(index), threads(std::clamp(count, 1, 16)), fps(rate),
+          cancelled(host ? *host : own_cancelled) {}
     ~mvo_fel_context() {
         stop_prefetch();
         rows.reset();
@@ -535,31 +585,55 @@ struct mvo_fel_context {
         if (fps.num <= 0 || fps.den <= 0) fps = av_guess_frame_rate(input, stream, nullptr);
         if (raw && (fps.num <= 0 || fps.den <= 0)) throw Failure("Cadence du flux brut inconnue");
         if (start_us > 0) seek();
+        const char *forced = getenv("MVO_FEL_DECODE");
+        cpu_decode = guarantee == G0 || decoder_choice == "cpu" || (forced && std::string(forced) == "cpu");
+        if (const char *text = getenv("MVO_FEL_TEST_FAULT")) {
+            fault = text;
+            if (const auto colon = fault.find(':'); colon != std::string::npos) {
+                fault_rank = std::atoll(fault.c_str() + colon + 1);
+                fault.resize(colon);
+            }
+        }
 #ifdef MVO_FEL_VULKAN_PROTOTYPE
-        if (!pulling && device != "cpu") prepare_gpu();
+        if (sequential()) render_workers = 1;
+        if (!pulling && !decode_only && device != "cpu") prepare_gpu();
 #endif
-        if (hw_device && !hw_decode) {
+        if (hw_device) {
             // Sonde à chaque contexte (mesure, production, session de capture), jamais réutilisée : un
             // résultat mis en cache ne prouverait rien pour un autre fichier, ni après un changement.
-            hw_decode = verify_hw_decode();
-            backend += (backend.empty() ? "" : ", ") + decode_note;
+            if (cpu_decode) decode_note = "décodage CPU (demandé)";
+            else hw_decode = video_memory() && verify_hw_decode();
         }
 #ifdef MVO_FEL_VULKAN_PROTOTYPE
-        else if (gpu_prototype && !hw_device && !decode_unavailable.empty()) {
-            backend += ", décodage CPU (Vulkan Video indisponible : " + decode_unavailable + ")";
+        else if (gpu_prototype && cpu_decode) {
+            decode_note = "décodage CPU (demandé)";
+        } else if (gpu_prototype && !decode_unavailable.empty()) {
+            decode_note = "décodage CPU (Vulkan Video indisponible : " + decode_unavailable + ")";
         }
 #endif
-        // Décodeurs et reconstruction partagent le budget, jamais chacun le total. Rendu CPU
-        // (~2–6 i/s UHD) : décodage au plus juste, le reste des threads à la reconstruction.
-        bool cpu_render = true;
-#ifdef MVO_FEL_VULKAN_PROTOTYPE
-        cpu_render = gpu_prototype == nullptr && !pulling;
-#endif
+        if (!decode_note.empty()) backend += (backend.empty() ? "" : ", ") + decode_note;
+        opened = true;
+        // Décodeurs et reconstruction partagent le budget, jamais chacun le total.
         const bool base_only = layer != LAYER_RECONSTRUCTED;
-        const int bl_threads = base_only ? std::max(1, threads/2)
-                             : cpu_render ? std::max(1, threads/4) : std::max(1, threads/3);
-        const int el_threads = base_only ? 0 : cpu_render ? 1 : std::max(1, threads/3);
-        render_threads = std::max(1, threads - bl_threads - el_threads);
+        bool cpu_render = !pulling && !decode_only;
+#ifdef MVO_FEL_VULKAN_PROTOTYPE
+        cpu_render = cpu_render && gpu_prototype == nullptr;
+#endif
+        int bl_threads = 1, el_threads = base_only ? 0 : 1;
+        if (cpu_render) {
+            // ~2–6 i/s UHD : décodage au plus juste, le reste des threads à la reconstruction.
+            bl_threads = std::max(1, threads / (base_only ? 2 : 4));
+            render_threads = std::max(1, threads - bl_threads - el_threads);
+        } else if (hw_decode) {
+            // Décodage GPU : tout le budget aux reprises du CPU certifié.
+            render_threads = threads;
+        } else {
+            // Rendu GPU : le CPU ne fait que décoder, sauf un quart pour les reprises du mode exact.
+            render_threads = !pulling && !decode_only && precision == FEL_PRECISION_EXACT ? std::max(1, threads/4) : 1;
+            const int decoding = std::max(1, threads - render_threads);
+            if (!base_only) el_threads = std::max(1, decoding/3);
+            bl_threads = std::max(1, decoding - el_threads);
+        }
 #ifdef MVO_FEL_VULKAN_PROTOTYPE
         // Indécises reprises par le CPU certifié : fils de rendu CPU (inactifs en mode GPU) répartis
         // entre les contextes, jamais au-delà du budget donné par l'appelant.
@@ -574,6 +648,48 @@ struct mvo_fel_context {
         if (keyframes_only) bl.decoder->skip_frame = AVDISCARD_NONKEY;
         if (layer == LAYER_BASE) identity = identity_metadata();
         if (!base_only) el.init(stream, "el", el_threads, hw_decode ? hw_device : nullptr);
+    }
+    // Budget d'un ou deux fils : décodage, rendu et écriture l'un après l'autre dans le fil appelant.
+    bool sequential() const { return threads <= 2; }
+    // Mémoire vidéo libre face au besoin du décodage GPU : par couche, références et réordonnancement
+    // (16 au plus) et images en vol (files, rendu), soit 24 surfaces P010 ; la sonde (deux décodeurs par
+    // couche, sans file) reste en dessous. Pas assez : une seule image en vol, puis décodage CPU.
+    bool video_memory() {
+#ifdef MVO_FEL_VULKAN_PROTOTYPE
+        constexpr int64_t surfaces = 24, margin = int64_t(256) << 20;
+        const int64_t base = int64_t(stream->codecpar->width) * stream->codecpar->height * 3;
+        const int64_t need = surfaces * (base + (layer == LAYER_RECONSTRUCTED ? base/4 : 0)) + margin;
+        const auto available = [&] { return simulated("memory", 0) ? 0 : fel_video_free_memory(hw_device->data); };
+        int64_t free = available();
+        if (free >= 0 && free < need && !gpu_extra.empty()) {
+            for (void *extra : gpu_extra) fel_gpu_destroy(extra);
+            gpu_extra.clear();
+            free = available();
+        }
+        if (free >= 0 && free < need) {
+            decode_note = "décodage CPU (mémoire vidéo libre insuffisante : " + std::to_string(free >> 20) + " Mio sur "
+                        + std::to_string(need >> 20) + ")";
+            return false;
+        }
+#endif
+        return true;
+    }
+    // Décodeur et garantie effectifs, une fois la source ouverte.
+    const char *decode_level() const {
+        return !accelerated() || reference_only ? "g0" : reference ? "g1+" : "g1";
+    }
+    // Statut rendu à l'appelant : l'échec de décodage GPU n'est nommé que s'il l'a demandé.
+    int public_status(int status) {
+        last_status = status == DECODE_FAILED && !decode_failure_status ? int(MVO_FEL_ERROR) : status;
+        return last_status;
+    }
+    // Après un échec, fils arrêtés : périphérique partagé perdu (l'appelant en choisit un autre).
+    void note_device_state(int status) {
+#ifdef MVO_FEL_VULKAN_PROTOTYPE
+        if (status == DECODE_FAILED && !device_lost)
+            device_lost = simulated("device", INT64_MAX) || (hw_device && !pulling && fel_video_device_lost(hw_device->data));
+#endif
+        (void)status;
     }
 #ifdef MVO_FEL_VULKAN_PROTOTYPE
     // Choix automatique selon la précision. Rapide : premier GPU dédié, sinon le premier.
@@ -1104,7 +1220,8 @@ struct mvo_fel_context {
         const int64_t duration = raw ? 1 : base->duration;
         ++emitted;
         return emit(std::unique_ptr<Job>(new Job{std::move(base), std::move(enhancement), metadata,
-                                                 std::move(mapping), pts, duration, timebase, scene_start, active}));
+                                                 std::move(mapping), pts, duration, timebase, scene_start, active,
+                                                 emitted - 1}));
     }
     // RPU identité : courbes polynomiales d'ordre 1 (pente 1), sans résiduel, matrices Y'CbCr → RGB
     // BT.2020 plage limitée et RGB → LMS des RPU de profil 8.1 : conversion HDR10 standard de la BL,
@@ -1217,6 +1334,34 @@ struct mvo_fel_context {
         if (!leading_done) el.ready.clear();  // cible au-delà de la dernière image
         if (!bl.ready.empty() || !el.ready.empty())
             throw Failure("Fin de flux BL/EL désalignée : nombre d'images EL différent des images BL avec RPU");
+    }
+    // decode_all, échecs du décodage GPU distingués : le même travail aboutit en décodage CPU, ou y échoue
+    // avec sa vraie cause (flux abîmé). Les erreurs de l'aval (rendu, écriture) gardent leur statut.
+    void decode_layers(const Emit &emit) {
+        if (!accelerated()) { decode_all(emit); return; }
+        std::exception_ptr downstream;
+        try {
+            decode_all([&](std::unique_ptr<Job> job) {
+                if (simulated("decode", emitted)) throw Failure("panne simulée");
+                try { return emit(std::move(job)); }
+                catch (...) { downstream = std::current_exception(); throw; }
+            });
+            if (simulated("flush", 0)) throw Failure("panne simulée en fin de flux");
+        } catch (const Failure &failure) {
+            if (downstream || failure.status != MVO_FEL_ERROR) throw;
+            throw Failure(std::string("Décodage GPU interrompu : ") + failure.what(), DECODE_FAILED);
+        }
+    }
+    // Échec du rendu GPU : le périphérique perdu et l'image d'un décodeur GPU relèvent du décodage.
+    [[noreturn]] void render_failure(const Job &job, void *gpu, const char *message) {
+#ifdef MVO_FEL_VULKAN_PROTOTYPE
+        if (fel_gpu_failed(gpu) || simulated("device", INT64_MAX)) {
+            device_lost = true;
+            throw Failure("Périphérique Vulkan perdu pendant le rendu", DECODE_FAILED);
+        }
+#endif
+        (void)gpu;
+        throw Failure(message, job.base && job.base->format == AV_PIX_FMT_VULKAN ? DECODE_FAILED : int(MVO_FEL_ERROR));
     }
     // Fenêtre mesurée (coordonnées de la source) : fenêtre encodée (recadrage des sorties Y'CbCr)
     // limitée à la zone active L5 ; fenêtre encodée entière si l'intersection est vide.
@@ -1391,13 +1536,14 @@ struct mvo_fel_context {
                     ? fel_gpu_render_yuv(w.gpu, job.metadata, job.base.get(), job.enhancement.get(),
                                          &output_format, rgb)
                     : fel_gpu_render_planar(w.gpu, job.metadata, job.base.get(), job.enhancement.get(), rgb);
-                if (!ok && !fel_gpu_take_overflow(w.gpu)) throw Failure("Échec de reconstruction du prototype Vulkan");
+                if ((!ok && !fel_gpu_take_overflow(w.gpu)) || simulated("device", job.rank))
+                    render_failure(job, w.gpu, "Échec de reconstruction du prototype Vulkan");
                 on_cpu = !ok;
                 // Statistiques sur la cible RGB du GPU (fenêtre encodée ∩ zone active L5).
                 if (ok && out->stats) {
                     const auto window = out->window = statistics_window(job, yuv);
                     if (!fel_gpu_frame_statistics(w.gpu, window[0], window[1], window[2], window[3], out->stats.get()))
-                        throw Failure("Statistiques de l'image impossibles sur le GPU");
+                        render_failure(job, w.gpu, "Statistiques de l'image impossibles sur le GPU");
                 }
                 if (on_cpu) {
                     cpu_lock = std::unique_lock(cpu_mutex);
@@ -1480,10 +1626,11 @@ struct mvo_fel_context {
     // une fois ; chaque appel se repositionne et livre les deux couches d'un seul décodage.
     bool capturing = false;
     std::string capture_failure;  // échec d'ouverture, renvoyé aux appels suivants
+    int capture_status = MVO_FEL_ERROR;
     Worker capture_worker;
     void capture_open() {
         if (capturing) return;
-        if (!capture_failure.empty()) throw Failure(capture_failure);
+        if (!capture_failure.empty()) throw Failure(capture_failure, capture_status);
         if (started) throw Failure("Contexte déjà exécuté");
         if (layer != LAYER_RECONSTRUCTED || measure_only || !stats_path.empty())
             throw Failure("Capture : couche reconstruite, sans mesure ni statistiques");
@@ -1492,6 +1639,10 @@ struct mvo_fel_context {
         try {
             { Timer timer(timing[0]); open(); }
             if (raw) throw Failure("Capture : conteneur requis (positionnement)");
+            if (guarantee == G1_PLUS && accelerated()) open_reference();
+        } catch (const Failure &failure) {
+            capture_failure = failure.what(); capture_status = failure.status;
+            throw;
         } catch (const std::exception &failure) {
             capture_failure = failure.what();
             throw;
@@ -1520,24 +1671,94 @@ struct mvo_fel_context {
         const auto *metadata = reinterpret_cast<const AVDOVIMetadata *>(sd->data);
         muxiveo::fel::Mapping mapping(*metadata);
         return std::unique_ptr<Job>(new Job{std::move(base), std::move(enhancement), metadata, std::move(mapping),
-                                            job.pts, job.duration, job.timebase, job.scene_start, job.active});
+                                            job.pts, job.duration, job.timebase, job.scene_start, job.active, job.rank});
     }
-    void capture_pair(int64_t at_us, int count, uint8_t *buffer, size_t capacity) {
-        const size_t frame_size = capture_frame_size();
-        if (count <= 0 || !buffer || capacity / 2 / frame_size < size_t(count))
-            throw Failure("Capture : tampon trop petit");
-        check_cancelled();
-        // Repositionnement : files et décodeurs vidés, appariement et horodatages repris à zéro.
+    // Session de référence (G1+) : même source, mêmes demandes, décodage CPU, aucun rendu. Elle reçoit le
+    // budget de fils, que le décodage GPU n'utilise pas.
+    void open_reference() {
+        auto other = std::make_unique<mvo_fel_context>(source.c_str(), stream_index, threads, fps, &cancelled);
+        other->guarantee = G0;
+        other->decode_only = other->started = true;
+        other->open();
+        if (other->source_identity != source_identity || source_identity.empty())
+            throw Failure("Source modifiée pendant l'ouverture", MVO_FEL_INPUT_ERROR);
+        reference = std::move(other);
+    }
+    // Images demandées : files et décodeurs vidés, appariement et horodatages repris à zéro.
+    std::vector<std::unique_ptr<Job>> collect(int64_t at_us, int count) {
         reset_decoding();
         last_pts = first_pts = AV_NOPTS_VALUE;
         start_us = std::max<int64_t>(0, at_us);
         seek();
         std::vector<std::unique_ptr<Job>> jobs;
-        decode_all([&](std::unique_ptr<Job> job) {
+        decode_layers([&](std::unique_ptr<Job> job) {
             jobs.push_back(std::move(job));
             return int(jobs.size()) < count;
         });
         if (int(jobs.size()) < count) throw Failure("Capture : images manquantes après la position demandée");
+        return jobs;
+    }
+    // Premier écart entre une demande décodée sur GPU et la référence ; vide : identiques.
+    std::string divergence(const std::vector<std::unique_ptr<Job>> &expected, const std::vector<std::unique_ptr<Job>> &jobs) {
+        if (simulated("diverge", captures)) return "écart simulé";
+        for (size_t i = 0; i < expected.size(); ++i) {
+            const Job &a = *expected[i], &b = *jobs[i];
+            if (a.pts != b.pts || a.duration != b.duration) return "horodatages différents";
+            if (a.scene_start != b.scene_start || a.active != b.active) return "métadonnées Dolby différentes";
+            if (b.base->format != AV_PIX_FMT_VULKAN) continue;  // panne simulée sans décodeur GPU
+            bool fault = false;
+            std::string text = compare_hw(*a.base, *b.base, muxiveo::fel::DecodedLayer::Mapped, fault);
+            if (text.empty())
+                text = compare_hw(*a.enhancement, *b.enhancement, muxiveo::fel::DecodedLayer::Enhancement, fault);
+            if (!text.empty()) return text;
+        }
+        return {};
+    }
+    // Demande d'une capture G1+ : décodée des deux côtés. Écart ou échec du GPU : le résultat du CPU est
+    // livré et le décodage GPU n'est plus utilisé jusqu'à la fermeture. Un échec de la référence est la
+    // vraie cause (position hors du flux, source illisible).
+    std::vector<std::unique_ptr<Job>> collect_verified(int64_t at_us, int count) {
+        std::vector<std::unique_ptr<Job>> expected, jobs;
+        std::exception_ptr failure;
+        const auto decode_reference = [&] {
+            try { expected = reference->collect(at_us, count); }
+            catch (...) { failure = std::current_exception(); }
+        };
+        std::string difference;
+        const auto decode_gpu = [&] {
+            try { jobs = collect(at_us, count); }
+            catch (const std::exception &exc) { difference = exc.what(); }
+        };
+        if (sequential()) {
+            decode_reference();
+            decode_gpu();
+        } else {
+            std::thread worker(decode_reference);
+            decode_gpu();
+            worker.join();
+        }
+        check_cancelled();
+        if (failure) std::rethrow_exception(failure);
+        if (difference.empty()) difference = divergence(expected, jobs);
+        ++captures;
+        if (difference.empty()) return jobs;
+        jobs.clear();
+        last_el.reset();
+        bl.reset(); el.reset();
+        hw_decode = false;
+        reference_only = true;
+        decode_note = "décodage CPU (capture différente de la référence : " + difference + ")";
+        backend += ", puis " + decode_note;
+        return expected;
+    }
+    int64_t captures = 0;  // demandes comparées à la référence
+    void capture_pair(int64_t at_us, int count, uint8_t *buffer, size_t capacity) {
+        const size_t frame_size = capture_frame_size();
+        if (count <= 0 || !buffer || capacity / 2 / frame_size < size_t(count))
+            throw Failure("Capture : tampon trop petit");
+        check_cancelled();
+        const auto jobs = reference_only ? reference->collect(at_us, count)
+                        : reference ? collect_verified(at_us, count) : collect(at_us, count);
         uint8_t *out = buffer;
         for (auto &job : jobs) {
             auto mapped = mapped_job(*job);
@@ -1550,7 +1771,8 @@ struct mvo_fel_context {
         }
     }
     // Trois étages bornés : décodage/appariement, rendu, écriture sur le thread appelant
-    // (contrat ABI des callbacks). Une erreur ou l'annulation abandonne les files.
+    // (contrat ABI des callbacks). Une erreur ou l'annulation abandonne les files. Budget d'un ou deux
+    // fils : les trois étages l'un après l'autre.
     void run() {
         if (started) throw Failure("Contexte déjà exécuté");
         if (measure_only && stats_path.empty()) throw Failure("Mesure sans fichier de statistiques");
@@ -1559,6 +1781,7 @@ struct mvo_fel_context {
         started = true;
         began = Clock::now();
         { Timer timer(timing[0]); open(); }
+        if (sequential()) { run_sequential(); finish_run(); return; }
         Channel<std::unique_ptr<Job>> jobs(3);
         Channel<std::unique_ptr<Rendered>> rendered(2);
         std::exception_ptr failure;
@@ -1568,7 +1791,7 @@ struct mvo_fel_context {
         };
         std::thread decoder([&] {
             try {
-                decode_all([&](std::unique_ptr<Job> job) {
+                decode_layers([&](std::unique_ptr<Job> job) {
                     if (!jobs.push(std::move(job), cancelled, waits[0])) throw Stopped{};
                     return true;
                 });
@@ -1624,8 +1847,23 @@ struct mvo_fel_context {
         decoder.join();
         for (auto &t : renderers) t.join();
         for (const auto &w : workers) { timing[4] += w.pixels; waits[1] += w.starved; waits[2] += w.blocked; }
+        if (failure) { rows.reset(); std::rethrow_exception(failure); }
+        finish_run();
+    }
+    void run_sequential() {
+        Worker worker;
+#ifdef MVO_FEL_VULKAN_PROTOTYPE
+        worker.gpu = gpu_prototype;
+#endif
+        decode_layers([&](std::unique_ptr<Job> job) {
+            write_rendered(*render(*job, worker));
+            return true;
+        });
+        timing[4] += worker.pixels;
+    }
+    // Fin commune : aucune image, clôture du NUT et des statistiques.
+    void finish_run() {
         rows.reset();
-        if (failure) std::rethrow_exception(failure);
         check_cancelled();
         if (!frames) throw Failure(layer == LAYER_RECONSTRUCTED ? "Aucune image FEL reconstruite" : "Aucune image produite");
         if (!measure_only) {
@@ -1654,7 +1892,7 @@ struct mvo_fel_context {
             prefetched = std::make_unique<Channel<std::unique_ptr<Job>>>(3);
             prefetcher = std::thread([this] {
                 try {
-                    decode_all([this](std::unique_ptr<Job> job) {
+                    decode_layers([this](std::unique_ptr<Job> job) {
                         if (!prefetched->push(std::move(job), cancelled, waits[0])) throw Stopped{};
                         return true;
                     });
@@ -1686,9 +1924,9 @@ struct mvo_fel_context {
 uint32_t mvo_fel_abi_version() { return MVO_FEL_ABI; }
 const char *mvo_fel_capabilities() {
 #ifdef MVO_FEL_VULKAN_PROTOTYPE
-    return "{\"abi\":1,\"version\":\"" MVO_FEL_VERSION "\",\"transport\":\"nut\",\"pixel_format\":\"gbrp16le\",\"cpu\":true,\"backend\":\"vulkan-prototype\",\"statistics\":1,\"device_selection\":1,\"seek\":1,\"fd_output\":1,\"timestamps\":[\"source\",\"zero\"],\"crop\":1,\"output_formats\":[\"gbrp16le\",\"yuv420p16le\",\"yuv420p10le\",\"yuv420p\"],\"dithers\":[\"none\",\"ordered\",\"blue\"],\"direct_formats\":[\"p010\"],\"precision\":[\"exact\",\"standard\",\"fast\"],\"device_features\":[\"float64\"],\"render_workers\":[1,4],\"frame_statistics\":1,\"measure\":[\"base\",\"mapped\",\"reconstructed\"],\"layers\":[\"base\",\"mapped\",\"reconstructed\"],\"measure_sampling\":[\"all\",\"keyframes\"],\"capture\":[\"pair\"],\"experimental\":true}";
+    return "{\"abi\":1,\"version\":\"" MVO_FEL_VERSION "\",\"transport\":\"nut\",\"pixel_format\":\"gbrp16le\",\"cpu\":true,\"backend\":\"vulkan-prototype\",\"statistics\":1,\"device_selection\":1,\"seek\":1,\"fd_output\":1,\"timestamps\":[\"source\",\"zero\"],\"crop\":1,\"output_formats\":[\"gbrp16le\",\"yuv420p16le\",\"yuv420p10le\",\"yuv420p\"],\"dithers\":[\"none\",\"ordered\",\"blue\"],\"direct_formats\":[\"p010\"],\"precision\":[\"exact\",\"standard\",\"fast\"],\"device_features\":[\"float64\"],\"render_workers\":[1,4],\"frame_statistics\":1,\"measure\":[\"base\",\"mapped\",\"reconstructed\"],\"layers\":[\"base\",\"mapped\",\"reconstructed\"],\"measure_sampling\":[\"all\",\"keyframes\"],\"capture\":[\"pair\"],\"decoders\":[\"cpu\",\"vulkan\"],\"decode_guarantees\":[\"g0\",\"g1\",\"g1+\"],\"decode_failure_status\":6,\"experimental\":true}";
 #else
-    return "{\"abi\":1,\"version\":\"" MVO_FEL_VERSION "\",\"transport\":\"nut\",\"pixel_format\":\"gbrp16le\",\"cpu\":true,\"statistics\":1,\"device_selection\":1,\"seek\":1,\"fd_output\":1,\"timestamps\":[\"source\",\"zero\"],\"crop\":1,\"output_formats\":[\"gbrp16le\",\"yuv420p16le\",\"yuv420p10le\",\"yuv420p\"],\"dithers\":[\"none\",\"ordered\",\"blue\"],\"precision\":[\"exact\",\"standard\",\"fast\"],\"device_features\":[\"float64\"],\"frame_statistics\":1,\"measure\":[\"base\",\"mapped\",\"reconstructed\"],\"layers\":[\"base\",\"mapped\",\"reconstructed\"],\"measure_sampling\":[\"all\",\"keyframes\"],\"capture\":[\"pair\"]}";
+    return "{\"abi\":1,\"version\":\"" MVO_FEL_VERSION "\",\"transport\":\"nut\",\"pixel_format\":\"gbrp16le\",\"cpu\":true,\"statistics\":1,\"device_selection\":1,\"seek\":1,\"fd_output\":1,\"timestamps\":[\"source\",\"zero\"],\"crop\":1,\"output_formats\":[\"gbrp16le\",\"yuv420p16le\",\"yuv420p10le\",\"yuv420p\"],\"dithers\":[\"none\",\"ordered\",\"blue\"],\"precision\":[\"exact\",\"standard\",\"fast\"],\"device_features\":[\"float64\"],\"frame_statistics\":1,\"measure\":[\"base\",\"mapped\",\"reconstructed\"],\"layers\":[\"base\",\"mapped\",\"reconstructed\"],\"measure_sampling\":[\"all\",\"keyframes\"],\"capture\":[\"pair\"],\"decoders\":[\"cpu\"],\"decode_guarantees\":[\"g0\",\"g1\",\"g1+\"],\"decode_failure_status\":6}";
 #endif
 }
 int mvo_fel_classify(const uint8_t *nal, size_t size) {
@@ -1772,6 +2010,27 @@ int mvo_fel_set_decoder_device(mvo_fel_context *p, const void *device) {
     p->hw_device = av_buffer_ref(const_cast<AVBufferRef *>(reference));
     return p->hw_device ? 0 : -1;
 }
+int mvo_fel_set_decoder(mvo_fel_context *p, const char *decoder) {
+    const std::string value(decoder ? decoder : "");
+    if (!p || p->started || (value != "auto" && value != "cpu" && value != "vulkan")) return -1;
+#ifndef MVO_FEL_VULKAN_PROTOTYPE
+    if (value == "vulkan") return -1;
+#endif
+    p->decoder_choice = value;
+    return 0;
+}
+int mvo_fel_set_decode_guarantee(mvo_fel_context *p, const char *level) {
+    const std::string value(level ? level : "");
+    if (!p || p->started || (value != "g0" && value != "g1" && value != "g1+")) return -1;
+    p->guarantee = value == "g0" ? mvo_fel_context::G0 : value == "g1" ? mvo_fel_context::G1 : mvo_fel_context::G1_PLUS;
+    return 0;
+}
+int mvo_fel_set_decode_failure_status(mvo_fel_context *p, int enabled) {
+    if (!p || p->started) return -1;
+    p->decode_failure_status = enabled != 0;
+    return 0;
+}
+int mvo_fel_last_status(const mvo_fel_context *p) { return p ? p->last_status : int(MVO_FEL_ERROR); }
 int mvo_fel_set_crop(mvo_fel_context *p, int left, int top, int right, int bottom) {
     if (!p || p->started || left < 0 || top < 0 || right < 0 || bottom < 0 ||
         (left | top | right | bottom) & 1 || std::max({left, top, right, bottom}) > 8192) return -1;
@@ -1890,6 +2149,17 @@ const char *mvo_fel_statistics(mvo_fel_context *p) {
         for(int i=0;i<5;++i)text << ",\"" << stages[i] << "\":" << gpu[i];
     }
 #endif
+    // Décodage effectif : décodeur, niveau de garantie, motif, périphérique perdu.
+    if (p->opened) {
+        text << ",\"decoder\":\"" << (p->hw_decode ? "vulkan" : "cpu") << "\",\"decode_level\":\"" << p->decode_level()
+             << "\",\"decode_note\":\"";
+        for (const char value : p->decode_note) {
+            if (static_cast<unsigned char>(value) < 32) continue;
+            if (value == '"' || value == '\\') text << '\\';
+            text << value;
+        }
+        text << "\",\"device_lost\":" << (p->device_lost ? "true" : "false");
+    }
     text << '}';
     p->statistics=text.str();
     return p->statistics.c_str();
@@ -1922,8 +2192,10 @@ int run_context(mvo_fel_context *p) {
     catch (const std::exception &exc) { p->error = exc.what(); result = MVO_FEL_ERROR; }
     catch (...) { p->error = "Erreur native inconnue"; result = MVO_FEL_ERROR; }
     p->ended = Clock::now();
-    if (p->cancelled.load()) return MVO_FEL_CANCELLED;
-    return p->output_closed ? MVO_FEL_OUTPUT_CLOSED : result;
+    if (p->cancelled.load()) return p->public_status(MVO_FEL_CANCELLED);
+    if (p->output_closed) return p->public_status(MVO_FEL_OUTPUT_CLOSED);
+    p->note_device_state(result);
+    return p->public_status(result);
 }
 }
 int mvo_fel_run_fd(mvo_fel_context *p, intptr_t fd, mvo_fel_progress progress, void *opaque) {
@@ -1943,10 +2215,17 @@ int mvo_fel_run(mvo_fel_context *p, mvo_fel_write write, mvo_fel_progress progre
 }
 size_t mvo_fel_capture_frame_size(mvo_fel_context *p) {
     if (!p) return 0;
-    try { return p->capture_frame_size(); }
-    catch (const Failure &failure) { p->error = failure.what(); }
+    int status = MVO_FEL_ERROR;
+    try {
+        const size_t size = p->capture_frame_size();
+        p->public_status(MVO_FEL_OK);
+        return size;
+    }
+    catch (const Failure &failure) { p->error = failure.what(); status = failure.status; }
     catch (const std::exception &failure) { p->error = failure.what(); }
     catch (...) { p->error = "Erreur native inconnue"; }
+    p->note_device_state(status);
+    p->public_status(p->cancelled.load() ? int(MVO_FEL_CANCELLED) : status);
     return 0;
 }
 int mvo_fel_capture_pair(mvo_fel_context *p, int64_t start_us, int count, uint8_t *buffer, size_t capacity) {
@@ -1956,7 +2235,8 @@ int mvo_fel_capture_pair(mvo_fel_context *p, int64_t start_us, int count, uint8_
     catch (const Failure &failure) { p->error = failure.what(); result = failure.status; }
     catch (const std::exception &failure) { p->error = failure.what(); result = MVO_FEL_ERROR; }
     catch (...) { p->error = "Erreur native inconnue"; result = MVO_FEL_ERROR; }
-    return p->cancelled.load() ? MVO_FEL_CANCELLED : result;
+    p->note_device_state(result);
+    return p->public_status(p->cancelled.load() ? int(MVO_FEL_CANCELLED) : result);
 }
 void mvo_fel_cancel(mvo_fel_context *p) { if (p) p->cancelled.store(true); }
 const char *mvo_fel_error(const mvo_fel_context *p) { return p ? p->error.c_str() : "Contexte absent"; }
@@ -1966,7 +2246,7 @@ int mvo_fel_next_layers(mvo_fel_context *p,mvo_fel_layers callback,void *opaque)
     if(!p || !callback)return MVO_FEL_ERROR;
     p->layers=callback;p->opaque=opaque;
     try {p->check_cancelled();return p->next();}
-    catch(const Failure &e){p->error=e.what();return p->cancelled.load() ? MVO_FEL_CANCELLED : e.status;}
+    catch(const Failure &e){p->error=e.what();return p->public_status(p->cancelled.load() ? int(MVO_FEL_CANCELLED) : e.status);}
     catch(const std::exception &e){p->error=e.what();return MVO_FEL_ERROR;}
     catch(...){p->error="Erreur native inconnue";return MVO_FEL_ERROR;}
 }

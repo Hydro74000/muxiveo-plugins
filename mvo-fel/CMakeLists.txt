@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(mvo-fel VERSION 0.6.3 LANGUAGES C CXX)
+project(mvo-fel VERSION 0.7.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -44,7 +44,7 @@ if(NOT MVO_FEL_MATH_ONLY)
     # Le prototype reste hors du build normal ; un paquet Linux exige son
     # attestation numérique. Les autres plateformes restent à valider.
     pkg_check_modules(PLACEBO REQUIRED IMPORTED_TARGET libplacebo>=7.374.0)
-    target_sources(mvo_fel PRIVATE src/gpu_backend.c src/vulkan_loader.cpp)
+    target_sources(mvo_fel PRIVATE src/gpu_backend.c src/gpu_video.c src/vulkan_loader.cpp)
     target_link_libraries(mvo_fel PRIVATE PkgConfig::PLACEBO ${PLACEBO_STATIC_LDFLAGS})
     target_compile_definitions(mvo_fel PRIVATE MVO_FEL_VULKAN_PROTOTYPE=1)
   endif()
@@ -109,6 +109,8 @@ if(BUILD_TESTING)
     add_test(NAME fel_seek COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/seek.py $<TARGET_FILE:mvo_fel>)
     set_tests_properties(fel_seek PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    add_test(NAME fel_decode_policy COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/decode_policy.py $<TARGET_FILE:mvo_fel>)
     add_test(NAME fel_pq_thresholds COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_pq_thresholds.py --check)
     add_executable(fel_certified_dump tests/certified_dump.cpp)

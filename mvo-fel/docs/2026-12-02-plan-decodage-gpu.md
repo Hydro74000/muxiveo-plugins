@@ -51,7 +51,7 @@ Pour un flux HDR10 ou HDR10+ sans Dolby Vision, `a` et `b` sont nuls : la compar
 5. **Cache des verdicts.** Succès et échecs sont gardés par UUID, chemin, piste et mode mono ou bicouche. Jamais en « auto ».
 6. **Budgets figés.**
    - Fils : la moitié du budget va au décodage de la BL en `base` et `mapped`, alors que le décodeur matériel force ensuite son propre `thread_count` à 1.
-   - Mémoire vidéo : 16 surfaces de **réserve supplémentaire par décodeur**, quelle que soit la mémoire du périphérique.
+   - Mémoire vidéo : aucune estimation avant l'ouverture. Rectification (2026-12-31) : les 16 surfaces demandées par `extra_hw_frames` n'étaient jamais réservées, le pool Vulkan de FFmpeg les alloue à la demande (`initial_pool_size` nul).
 
 ## Objectifs
 
@@ -174,30 +174,24 @@ Sans correspondance certaine, le décodeur natif n'est pas utilisé pour ce pér
 - **Attestation qui exige Vulkan Video** : le décodeur effectivement utilisé figure dans le rapport. Sur une configuration compatible (RTX ; Raphael si la sonde passe), un repli CPU fait échouer l'attestation.
 - **Banc proposé**, pas lancé d'office : mesure complète de Frozen MVO (CPU : 204 i/s, environ 30 min), puis Vulkan Video. Mêmes rendu et précision. Comparés : JSONL à l'octet près, débit, charge CPU et GPU, pic de mémoire vidéo.
 
-### D2 — Capacités, cache, statut d'échec, relance, budgets
+### D2 — Capacités, statut d'échec, relance, budgets
 
 - **Capacités par couche** (étape 2) avant la sonde. Un refus déterministe, de profil ou de dimensions, évite la sonde et donne sa raison.
-- **Cache des capacités.**
-  - Clé : décodeur (Vulkan Video, NVDEC, VAAPI, D3D11VA, D3D12VA) + UUID ou LUID réel + version du pilote + version du plugin + paramètres codés de la couche (profil, profondeur, chroma, dimensions, références). Pour un refus lié aux formats ou aux files, la configuration du périphérique logique concernée y entre aussi. Un refus Vulkan n'écarte donc jamais un décodeur natif, ni ne passe du transport direct au NUT.
-  - On n'y garde **que les incompatibilités démontrées** du moteur et du pilote : extension absente, profil ou format refusé.
-  - Jamais les erreurs de lecture, d'allocation ou de rapatriement, ni les divergences.
-  - En mémoire pour le processus ; persistant (dossier de cache fourni par Muxiveo, comme les moteurs TensorRT) pour les mêmes refus seulement.
-  - La sonde G1 n'est jamais sautée pour un décodeur accepté.
+- **Pas de cache des capacités** (révisé le 2026-12-31) : l'interrogation du pilote (`vkGetPhysicalDeviceVideoCapabilitiesKHR`, formats compris) est immédiate et déterministe. Elle est faite à chaque ouverture avec les paramètres exacts de la couche ; un cache n'épargnerait rien et pourrait se périmer.
 - **Statut d'échec négocié (ABI 1 additive).** Les statuts publics vont de 0 à 4, et le transport direct lit déjà 5 comme une fin de flux.
   - **Nouveau statut** `MVO_FEL_DECODE_FAILED = 6`. Il est émis **seulement** si l'appelant l'a activé pour le contexte (`mvo_fel_set_decode_failure_status(ctx, 1)`, symbole facultatif). Sinon, l'erreur reste `MVO_FEL_ERROR`, comme aujourd'hui pour les anciens appelants.
   - **Cas couverts** : erreur de décodage GPU après la sonde ; divergence d'une comparaison G1+ (capture) ; perte du périphérique de décodage. Également la perte du périphérique Vulkan **partagé** avec le rendu (`VK_ERROR_DEVICE_LOST`) détectée au rendu ou au transfert Vulkan → CUDA : le rendu et le filtre CUDA la classent aujourd'hui en échec générique ou en `MVO_FEL_RECOVERABLE`, et la classeront en « périphérique perdu ».
   - **Python** : exception `FelDecodeFailed(FelError)` levée par `measure`, `run` / `run_fd` (producteur NUT, au lieu de « statut inconnu ») et `capture_pair`.
   - **Ouverture d'une capture** (`capture_frame_size` ne renvoie qu'une taille ou 0) : `mvo_fel_last_status(ctx)`, symbole facultatif, donne la cause d'un 0.
   - **Transport direct** :
-    - Muxiveo active l'option seulement si **le filtre réellement exécuté** la déclare : options lues sur le binaire FFmpeg utilisé (aide du filtre `mvo_fel`), ou manifeste attestant ces options pour ce binaire identifié par son empreinte. Le JSON de la bibliothèque ne suffit pas : une bibliothèque récente peut être chargée par un ancien binaire direct. Même contrôle que pour la capacité G0, appliqué à toutes les options de politique du transport direct. Option non activée : le filtre garde `MVO_FEL_RECOVERABLE`, et un ancien lanceur ne voit aucun changement.
-    - Option activée : marqueur dédié `MVO_FEL_DECODE_FAILED` dans le diagnostic.
-    - Le lanceur (`core/runner.py`) le **mémorise dès la lecture de la ligne**, au lieu de le chercher dans les 2 000 derniers caractères, que les messages de fermeture de FFmpeg peuvent repousser. Même traitement pour le marqueur actuel. Le diagnostic de cette première tentative est conservé pour le journal, même si la relance échoue.
-    - **Rejeu sans dépendre de la cause** : le filtre CUDA ne reçoit qu'un code FFmpeg (`AVERROR_EXTERNAL`), qui a perdu le `VkResult`. Tout échec direct de cette classe (`MVO_FEL_DECODE_FAILED`, ou `MVO_FEL_RECOVERABLE` venu du rendu ou du transfert) est donc rejoué en NUT, avec réélection du rendu et décodage CPU. On ne cherche pas à distinguer la perte du périphérique de l'erreur de décodage.
+    - **Filtre inchangé** (révisé le 2026-12-31) : tout échec du transport direct étant rejoué de la même façon quelle que soit sa cause (ci-dessous), un marqueur dédié et sa négociation n'apporteraient rien. `MVO_FEL_RECOVERABLE` suffit, anciens et nouveaux binaires compris.
+    - Le lanceur (`core/runner.py`) le **mémorise dès la lecture de la ligne**, au lieu de le chercher dans les 2 000 derniers caractères, que les messages de fermeture de FFmpeg peuvent repousser. Le diagnostic de cette première tentative est conservé pour le journal, même si la relance échoue.
+    - **Rejeu sans dépendre de la cause** : le filtre CUDA ne reçoit qu'un code FFmpeg (`AVERROR_EXTERNAL`), qui a perdu le `VkResult`. Tout échec direct de cette classe (`MVO_FEL_RECOVERABLE`) est donc rejoué en NUT, avec réélection du rendu et décodage CPU. On ne cherche pas à distinguer la perte du périphérique de l'erreur de décodage.
 - **Relance au niveau du job, en G0**, pas dans le flux : une reprise dans le flux exigerait de reconstruire les références et l'état Dolby hérité des deux couches.
   - **Mesure** : relancée entière en décodage CPU, JSONL partiel jeté. Le rendu est réélu après une perte du périphérique, sinon rendu CPU, pour ne pas rouvrir le GPU perdu (`FelEngine.measure` choisit le rendu à part). Dans `hdr10plus_generation`, cette relance précède le repli actuel vers l'estimation L1.
   - **Capture** : session rouverte en décodage CPU, demande rejouée. Après la perte du Vulkan partagé, le rendu est réélu, sinon rendu CPU, pour ne pas rouvrir le GPU perdu. Avec une bibliothèque sans comparaison G1+, une demande G1+ passe explicitement en G0.
   - **Production** :
-    - `FelDecodeFailed` (ou le marqueur du transport direct) est intercepté **avant** `fallback_video()`, qui retire `fel_context`.
+    - `FelDecodeFailed` (ou l'échec du transport direct) est intercepté **avant** `fallback_video()`, qui retire `fel_context`.
     - Le producteur est recréé avec le même contexte FEL et le décodeur `cpu`.
     - Les sorties de la tentative sont invalidées : vidéo, statistiques (FEL, HDR10+), fichiers de passe.
     - Puis l'étape vidéo est rejouée par les mécanismes de reprise existants : multipiste, NVEncC, transport direct.
@@ -313,16 +307,18 @@ Rappels : le transfert existant de `ffmpeg-fel` va de Vulkan vers CUDA, pas l'in
 - **Compatibilité.** ABI 1 additive, symboles facultatifs, compte rendu en texte libre ; compatibilité croisée testée.
 - **Licences.** En-têtes ffnvcodec (MIT), bibliothèques des pilotes chargées à l'exécution, jamais livrées : à reporter dans `NOTICES.md`.
 
-## Décisions à prendre
+## Décisions prises
 
-1. **D1 seul en correctif rapide** (0.6.3) avant D2–D5 : gain sur les mesures HDR10 partout où Vulkan Video passe la sonde (vérifié aujourd'hui sur la RTX).
-2. **Niveaux de garantie par usage**, en particulier G0 ou G1 pour l'intégration FEL en précision Lent ; G2 (échantillons pendant le job) à concevoir plus tard ou abandonné.
-3. **Réglage « Décodage : Auto / CPU »** visible dans l'interface, ou diagnostic seulement.
-4. **Plate-forme prioritaire pour D3** : Windows (Pascal, Intel Gen9 via D3D11VA) ou Linux (NVDEC pour le rendu CPU, VAAPI pour les iGPU sans Vulkan Video).
+1. **D1 seul en correctif rapide** : publié (0.6.3, 2026-12-02).
+2. **Niveaux de garantie** (2026-12-30) : tableau proposé retenu, et **G1 pour l'intégration FEL en précision Lent**, comme aujourd'hui. G2 abandonné pour l'instant.
+3. **Pas de réglage visible** (2026-12-30) : `MVO_FEL_DECODE` pour le diagnostic seulement.
+4. **D3** (2026-12-30) : Windows d'abord, plus tard et seulement si le besoin apparaît.
 
 ## Avancement
 
 | Lot | État |
 |---|---|
 | D1 | Fait (0.6.3) : comparateur `src/hw_compare.h` (test `fel_compare` sans GPU), sonde sur images admissibles et à la configuration de production, longueurs égales en fin de flux, motifs explicites, test natif `smoke.py:hardware_decode_probe` (mires HDR10 sans RPU et DV à métadonnées héritées ; `MVO_FEL_REQUIRE_VULKAN_VIDEO=1` exige le décodage matériel), attestation `validate_producer.py` avec la même exigence. Mesure rapide de Frozen HDR10 (RTX 4070 Ti SUPER) : 42,1 s en décodage CPU → 7,5 s en Vulkan Video, statistiques identiques à l'octet près ; extrait FEL réel : base, mapped et reconstructed vérifiés en Vulkan Video. EL de la mire (128 × 72) refusée par le décodeur NVIDIA (dimensions minimales) : motif « indisponible » explicite. Sonde : recul de la production reproduit (y compris après la vidange de fin de flux), EL comptée aux rangs livrés, BL seule si aucune EL ne commence ; cache des sondes supprimé (sonde à chaque contexte, ≈ 1 s : une fois par mesure ou par session de capture), identité du fichier (taille, date) relevée avant et après chaque ouverture (job, sonde) — limite acceptée par l'utilisateur : remplacement par un fichier de même taille et de même date, ou échange A → B → A pendant l'ouverture de la sonde ; test du remplacement de fichier. Limite : le recul après vidange n'est couvert que par la relecture et le CPU (EL de la mire non décodable en Vulkan Video sur NVIDIA) ; reconstruction en précision exacte sur l'extrait FEL réel aux départs 0 / 0,5 / 1,5 / 2,5 s : statistiques identiques au CPU |
-| D2–D5 | À faire, après les décisions 2 à 4 |
+| D2, extension | Fait (0.7.0, non publiée) : capacités du pilote interrogées par couche avant la sonde (`src/gpu_video.c`), motif du refus dans le compte rendu ; niveaux G0 / G1 / G1+ ; statut 6 négocié, perte du périphérique signalée ; budget de fils selon le décodeur, étages successifs à 1 ou 2 fils ; mémoire vidéo libre comparée à une estimation (24 surfaces P010 par couche + 256 Mio), sinon CPU ; test natif `decode_policy.py` à pannes injectées (`MVO_FEL_TEST_FAULT`), aussi sur extraits FEL réels en Vulkan Video. Constat annexe : en précision Rapide, la première session après une mise à jour du pilote ou du plugin peut différer d'un code sur quelques centaines d'échantillons (cache de shaders du pilote vide, compilation différente ; 0.6.3 identique) ; Lent reste identique au CPU au bit près |
+| D2 et D5, Muxiveo | En cours |
+| D3, D4 | Reportés (décision 4) |

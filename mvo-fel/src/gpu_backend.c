@@ -164,6 +164,13 @@ static int simulated_overflow(void)
     return getenv("MVO_FEL_TEST_OVERFLOW") != NULL;
 }
 
+/* Périphérique perdu ou inutilisable (libplacebo) : aucun rendu ultérieur possible sur ce contexte. */
+int fel_gpu_failed(const void *context)
+{
+    const struct fel_gpu *p = context;
+    return p && p->vk && pl_gpu_is_failed(p->vk->gpu);
+}
+
 /* Échec du dernier rendu dû à la saturation de la liste des indécises (remis à zéro à la lecture). */
 int fel_gpu_take_overflow(void *context)
 {
