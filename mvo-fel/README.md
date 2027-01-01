@@ -4,13 +4,23 @@ Extension facultative de Muxiveo. Le moteur reconstruit l'apport de la couche FE
 dans les pixels avant les filtres, le tone mapping, l'interpolation et l'encodage,
 indépendamment de la conservation du RPU en sortie.
 
-**Préversion `mvo-fel-v0.6.3`.** Trois précisions : Lent (exact certifié, identique au CPU au bit
+**Préversion `mvo-fel-v0.7.0`.** Trois précisions : Lent (exact certifié, identique au CPU au bit
 près), Standard (≤ 1 code 16 bits) et Rapide (float32). Le Lent en virgule fixe utilise une
 [EOTF à deux niveaux](docs/2026-10-16-eotf-deux-niveaux.md) et une sortie Y'CbCr exacte en
 entiers ; deux images sont en vol par défaut. Paquets : Linux x86_64 GPU (Vulkan, transport direct
 NVIDIA), Windows x86_64 GPU (Vulkan), macOS arm64 CPU. Attestations de schéma 5 sur RTX 4070 Ti
 SUPER, iGPU AMD Raphael, GTX 1070 et Intel UHD 630. L'épinglage dans Muxiveo attend l'accord du
 mainteneur. La lecture sur matériel Dolby Vision reste à valider avant une release générale.
+
+Nouveau en 0.7.0 : décodage choisi et garanti (capacités `decoders`, `decode_guarantees` et
+`decode_failure_status`). Les capacités du pilote sont interrogées avant toute sonde, et la mémoire vidéo
+libre est comparée au besoin estimé : décodage processeur dès le départ si elles ne suffisent pas, avec la
+raison dans le compte rendu. Trois niveaux : `g0` (processeur), `g1` (défaut : décodeur GPU vérifié au
+départ) et `g1+` (chaque capture du FEL Analyzer comparée au décodage processeur). Un décodeur GPU qui
+échoue en cours de traitement est signalé par un statut à part : Muxiveo recommence une fois en décodage
+processeur, sans perdre le FEL. Une erreur de la source n'est jamais prise pour une panne de la carte. Les
+fils de calcul sont répartis selon le décodeur retenu. Ces appels sont facultatifs :
+les versions antérieures de Muxiveo restent compatibles.
 
 Correctif en 0.6.3 : décodage Vulkan Video des flux sans Dolby Vision. La vérification au départ du job
 (deux décodages GPU comparés au logiciel) exigeait un RPU sur chaque image de la couche de base : un flux
@@ -193,7 +203,8 @@ Choix automatique du GPU :
   entiers exacts. Repli en double non certifié pour une géométrie non rationnelle.
 - **Décodage Vulkan Video** : au départ du job, 48 images par couche sont
   décodées deux fois sur le GPU et comparées au décodage logiciel. Au moindre
-  écart, ou sans l'extension, le décodage reste sur CPU.
+  écart, sans l'extension ou faute de mémoire vidéo, le décodage reste sur CPU.
+  Un échec en cours de job rend un statut propre, pour une relance sur CPU.
 - **Sorties** : RGB PQ 16 bits, ou Y'CbCr BT.2020nc limité 4:2:0 (16, 10 ou
   8 bits) sous-échantillonné à la position chroma du BL, avec un tramage
   déterministe (bruit bleu par défaut) identique sur CPU et GPU. Recadrage pair
